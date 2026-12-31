@@ -1,0 +1,13 @@
+{
+  "name": "ucc-party-relay",
+  "version": "10.51.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "dry-run": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  }
+}

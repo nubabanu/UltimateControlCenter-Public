@@ -1,0 +1,848 @@
+[
+  {
+    "id": "lies-of-p",
+    "title": "Lies of P",
+    "match": "(?i)lies\\s*of\\s*p",
+    "engine": "Unreal Engine 4",
+    "source": "BenchmarKing / PC Optimized",
+    "estimatedGain": "+20–35% FPS vs Best",
+    "summary": "Clean UE4 port with native shader pre-compilation. Dropping View Distance, Shadows, Reflections & Fog gives big gains for snappy parrying while keeping Textures/Anisotropy crisp.",
+    "upscalerTip": "FSR 3 Quality (or Native if hitting cap). Keep Frame Gen OFF for crisp parry timing.",
+    "targets": {
+      "desk4k240": "FSR 3 Quality + settings below -> big FPS uplift (limit ~96% of Hz).",
+      "tv4k120": "FSR 3 Quality or Ultra Quality -> smooth locked 116 FPS on 4K 120Hz OLED.",
+      "desk1080p480": "Native 1080p -> easily clears 240+ FPS with minimal latency."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "2",
+        "sg.AntiAliasingQuality": "2",
+        "sg.ShadowQuality": "1",
+        "sg.PostProcessQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.FoliageQuality": "1",
+        "sg.ShadingQuality": "1",
+        "sg.AtmosphereQuality": "1",
+        "sg.AmbientOcclusionQuality": "1",
+        "sg.ReflectionQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Texture Quality", "value": "Best (3)", "impact": "Free (VRAM)", "why": "Virtually zero FPS cost on 12 GB+ VRAM; keeps Krat sharp.", "isFree": true },
+      { "name": "Anisotropic Filtering", "value": "16x / Best (3)", "impact": "Free", "why": "Huge ground/cobblestone sharpness gain at near-zero cost.", "isFree": true },
+      { "name": "View Distance", "value": "High / Med (2)", "impact": "+8–12% FPS", "why": "Biggest free win in tight Victorian streets with little pop-in.", "isBigWin": true },
+      { "name": "Reflections", "value": "Medium (1)", "impact": "+6–10% FPS", "why": "Wet stone/puddle SSR is expensive compared to Medium.", "isBigWin": true },
+      { "name": "Volumetric Fog / Atmosphere", "value": "Medium (1) + Grid 16", "impact": "+6–12% FPS", "why": "Heavy in outdoor vistas; GridPixelSize=16 keeps mood intact.", "isBigWin": true },
+      { "name": "Shadows", "value": "Medium (1) + 3 CSM", "impact": "+5–8% FPS", "why": "Still clean depth in dark alleys while cutting GPU time.", "isBigWin": true },
+      { "name": "Effects & Post-Process", "value": "Medium (1)", "impact": "+4–7% FPS", "why": "Reduces particle spikes on sparks/boss slams.", "isBigWin": false },
+      { "name": "Ambient Occlusion", "value": "Medium (1)", "impact": "+3–5% FPS", "why": "Keeps grounding contact shadows without Best-tier overhead.", "isBigWin": false },
+      { "name": "Motion Blur / DoF / Grain", "value": "OFF", "impact": "Clarity", "why": "Essential for reading fast parry/dodge telegraphs.", "isFree": true }
+    ]
+  },
+  {
+    "id": "black-myth-wukong",
+    "title": "Black Myth: Wukong",
+    "match": "(?i)black\\s*myth|wukong",
+    "engine": "Unreal Engine 5",
+    "source": "Digital Foundry + Hardware Unboxed",
+    "estimatedGain": "+30–45% FPS vs Cinematic",
+    "summary": "DF stresses Ray Tracing is 'all-or-nothing' — low/med RT adds denoising artifacts at massive cost. Hair & Effects at Medium yield big free frames.",
+    "upscalerTip": "FSR 4 INT8 / DLSS at 60–70% scale (Quality). Avoid enabling Frame Gen below 60 base FPS.",
+    "targets": {
+      "desk4k240": "RT OFF + 60% scale (Quality/Balanced) -> smooth high-refresh Lumen.",
+      "tv4k120": "RT OFF + 65% scale -> gorgeous HDR OLED presentation.",
+      "desk1080p480": "RT OFF + 75–100% scale -> fluid boss combat."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "2",
+        "sg.AntiAliasingQuality": "2",
+        "sg.ShadowQuality": "2",
+        "sg.PostProcessQuality": "2",
+        "sg.EffectsQuality": "1",
+        "sg.FoliageQuality": "2",
+        "sg.ShadingQuality": "2",
+        "sg.GlobalIlluminationQuality": "2",
+        "sg.ReflectionQuality": "2"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Ray Tracing", "value": "OFF", "impact": "+30–50% FPS", "why": "Low/Med RT suffers heavy denoising noise & geometry fallbacks (DF).", "isBigWin": true },
+      { "name": "Texture Quality", "value": "Very High / Cinematic", "impact": "Free (VRAM)", "why": "Zero meaningful FPS hit on 12 GB+ VRAM.", "isFree": true },
+      { "name": "Hair Quality", "value": "Medium", "impact": "+8–12% FPS", "why": "Boss/protagonist fur simulation is heavy with negligible visual loss.", "isBigWin": true },
+      { "name": "Visual Effects", "value": "Medium (1)", "impact": "+6–10% FPS", "why": "Prevents spell/particle dips in intense boss fights.", "isBigWin": true },
+      { "name": "Global Illumination", "value": "High (2)", "impact": "+10–15% vs Cinematic", "why": "Avoids Medium Lumen cell-flicker while beating Cinematic.", "isBigWin": true },
+      { "name": "Shadow Quality", "value": "High (2)", "impact": "+5–8% FPS", "why": "Medium turns canopy shadows blocky; High is the DF sweet spot.", "isBigWin": false },
+      { "name": "View Distance / Vegetation", "value": "High (2)", "impact": "+5% FPS", "why": "Prevents aggressive forest LOD pop-in.", "isBigWin": false },
+      { "name": "Reflection Quality", "value": "High (2)", "impact": "+4–6% FPS", "why": "Accurate water/metal without heavy RT cost.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "kingdom-come-deliverance-2",
+    "title": "Kingdom Come: Deliverance II",
+    "match": "(?i)kingdom\\s*come.*(ii|2)",
+    "engine": "CryEngine",
+    "source": "Digital Foundry + BenchmarKing",
+    "estimatedGain": "+25–40% FPS vs Experimental",
+    "summary": "Super clean CryEngine port with almost zero shader stutter. Settlements like Kuttenberg are heavily CPU-bound — lower Object & Vegetation Detail if towns dip.",
+    "upscalerTip": "4K: FSR/DLSS Balanced or Quality | 1080p: Native AA or Quality.",
+    "targets": {
+      "desk4k240": "4K FSR Balanced -> 85–115 FPS open world, smooth towns.",
+      "tv4k120": "4K FSR Quality -> cinematic OLED HDR lock.",
+      "desk1080p480": "1080p Native AA -> CPU-bound in Kuttenberg (~110–160 FPS)."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Textures", "value": "Experimental / Ultra", "impact": "Free (VRAM)", "why": "Almost pure VRAM cost — max out on 12 GB+ cards.", "isFree": true },
+      { "name": "Post Process Quality", "value": "Ultra", "impact": "Free", "why": "Negligible performance hit.", "isFree": true },
+      { "name": "Character Detail", "value": "Ultra", "impact": "Near Free", "why": "Minimal GPU delta; towns are CPU-limited anyway.", "isFree": true },
+      { "name": "Global Illumination", "value": "Medium", "impact": "+10–16% FPS", "why": "Big win under forest canopies and village interiors.", "isBigWin": true },
+      { "name": "Volumetric Effects", "value": "Medium", "impact": "+8–12% FPS", "why": "Fog/godrays in woods are major GPU sinks.", "isBigWin": true },
+      { "name": "Shadows", "value": "Medium / High", "impact": "+8–12% FPS", "why": "CryEngine shadows hit hard; Experimental only fixes distant shimmer.", "isBigWin": true },
+      { "name": "Object Detail", "value": "High", "impact": "+5–10% CPU/GPU", "why": "Relieves Kuttenberg CPU draw calls with low pop-in.", "isBigWin": true },
+      { "name": "Vegetation Detail", "value": "Medium / High", "impact": "+6–10% FPS", "why": "Saves big frames riding through dense forests.", "isBigWin": true },
+      { "name": "Lighting / Shaders", "value": "High", "impact": "+4–6% FPS", "why": "Preserves rich voxel-lighting look.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "lords-of-the-fallen-2023",
+    "title": "Lords of the Fallen (2023)",
+    "match": "(?i)lords\\s*of\\s*the\\s*fallen",
+    "engine": "Unreal Engine 5",
+    "source": "BenchmarKing / DF Analysis",
+    "estimatedGain": "+30–50% FPS vs Ultra",
+    "summary": "Heavy UE5 Lumen/Nanite rendering, especially in the Umbral realm. High/Ultra GI & Reflections enable costly RT Lumen overhead.",
+    "upscalerTip": "DLSS/FSR/XeSS Quality — noticeably cleaner than native smeary TAA.",
+    "targets": {
+      "desk4k240": "FSR Quality + settings below -> stable 90–120 FPS even in Umbral.",
+      "tv4k120": "FSR Quality -> smooth 90–116 FPS on 48\" LG C1.",
+      "desk1080p480": "Native/Quality -> high fluid combat FPS."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "2",
+        "sg.AntiAliasingQuality": "1",
+        "sg.ShadowQuality": "1",
+        "sg.PostProcessQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.FoliageQuality": "1",
+        "sg.GlobalIlluminationQuality": "1",
+        "sg.ReflectionQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Global Illumination", "value": "Medium (1)", "impact": "+15–20% FPS", "why": "Avoids heavy RT Lumen overhead with near-identical lighting.", "isBigWin": true },
+      { "name": "Reflection Quality", "value": "Medium (1)", "impact": "+10–14% FPS", "why": "High/Ultra triggers costly Lumen RT reflections.", "isBigWin": true },
+      { "name": "Shadow Quality", "value": "Medium (1)", "impact": "+8–12% FPS", "why": "Huge UE5 shadow win with minimal visual drop.", "isBigWin": true },
+      { "name": "Visual Effects", "value": "Medium (1)", "impact": "+6–10% FPS", "why": "Stops spell & Umbral particle 1% low drops.", "isBigWin": true },
+      { "name": "Foliage Quality", "value": "Medium (1)", "impact": "+5–8% FPS", "why": "Dense exterior grass taxes GPU heavily.", "isBigWin": false },
+      { "name": "Texture Quality", "value": "High / Ultra", "impact": "Free (VRAM)", "why": "Max out on 8 GB+ / 16 GB VRAM.", "isFree": true },
+      { "name": "View Distance", "value": "Medium / High (2)", "impact": "+5% FPS", "why": "Balances draw calls vs pop-in.", "isBigWin": false },
+      { "name": "Motion Blur / DoF", "value": "OFF", "impact": "Clarity", "why": "Crucial for dodge/parry clarity.", "isFree": true }
+    ]
+  },
+  {
+    "id": "resident-evil-4",
+    "title": "Resident Evil 4 Remake",
+    "match": "(?i)resident\\s*evil\\s*4|\\bre4\\b",
+    "engine": "RE Engine",
+    "source": "Digital Foundry (Alex Battaglia)",
+    "estimatedGain": "+25–40% FPS vs Max",
+    "summary": "Ray Tracing & Hair Strands are major FPS drains with aliasing artifacts. DF warns against exceeding physical VRAM or RE Engine drops mipmaps & stutters.",
+    "upscalerTip": "Prefer REFramework DLSS/XeSS mod or high-res Native; avoid FSR 1 (blocky).",
+    "targets": {
+      "desk4k240": "RT OFF, Hair OFF, 4K -> very high FPS on 16 GB cards.",
+      "tv4k120": "RT OFF, Hair OFF -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "RT OFF, Hair OFF -> 220–300+ FPS."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Ray Tracing", "value": "OFF", "impact": "+20–30% FPS", "why": "Console-grade RT introduces pixelated noise at steep cost (DF).", "isBigWin": true },
+      { "name": "Hair Strands", "value": "OFF", "impact": "+10–18% FPS", "why": "Huge GPU drain for wispy, artifact-prone strands (DF).", "isBigWin": true },
+      { "name": "Screen Space Reflections", "value": "OFF", "impact": "+5–8% FPS", "why": "Removes flickering/aliased wet surface shimmer (DF).", "isBigWin": true },
+      { "name": "Texture Quality", "value": "High (stay under VRAM)", "impact": "Free (VRAM)", "why": "Never exceed GPU VRAM or RE Engine stutters/blurs mipmaps.", "isFree": true },
+      { "name": "Shadow Quality", "value": "High", "impact": "+5–8% FPS", "why": "Max adds almost no visual gain over High (DF).", "isBigWin": false },
+      { "name": "Shadow Cache", "value": "ON", "impact": "Smoother 1% Lows", "why": "Prevents sudden shadow pop-in re-render stutters (DF).", "isFree": true },
+      { "name": "Ambient Occlusion", "value": "FidelityFX CACAO", "impact": "+4% FPS", "why": "Best depth-per-ms balance in RE Engine (DF).", "isBigWin": false },
+      { "name": "Volumetric Lighting", "value": "High", "impact": "+5–8% FPS", "why": "Preserves atmosphere without Max's heavy fog tax.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "atomic-heart",
+    "title": "Atomic Heart",
+    "match": "(?i)atomic\\s*heart",
+    "engine": "Unreal Engine 4",
+    "source": "BenchmarKing / PC Community",
+    "estimatedGain": "+15–30% FPS vs Atomic",
+    "summary": "Well-optimized UE4 shooter. Drop Ambient Occlusion to Medium and Shadows down one tier from Atomic for big outdoor gains while keeping Post-Process & Textures high.",
+    "upscalerTip": "FSR 4 INT8 / DLSS Quality works great at 4K; let initial shader compile finish.",
+    "targets": {
+      "desk4k240": "4K FSR Quality -> high refresh on upper-tier GPUs.",
+      "tv4k120": "4K FSR Quality -> smooth 116 FPS lock.",
+      "desk1080p480": "1080p Native -> 200+ FPS fast robot combat."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ShadowQuality": "2",
+        "sg.PostProcessQuality": "3",
+        "sg.EffectsQuality": "2",
+        "sg.FoliageQuality": "2",
+        "sg.AmbientOcclusionQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16"
+      }
+    },
+    "settings": [
+      { "name": "Ambient Occlusion", "value": "Medium (1)", "impact": "+8–12% FPS", "why": "Atomic/High AO costs heavily indoors/outdoors for minor delta.", "isBigWin": true },
+      { "name": "Shadows", "value": "High (2)", "impact": "+6–10% FPS", "why": "Eases heavy outdoor GPU bottlenecks.", "isBigWin": true },
+      { "name": "Post-Processing", "value": "Ultra (3)", "impact": "Near Free", "why": "Drives color grading & crisp image at low cost.", "isFree": true },
+      { "name": "Texture Quality", "value": "Atomic / Ultra (3)", "impact": "Free (VRAM)", "why": "Zero meaningful penalty on 16 GB VRAM.", "isFree": true },
+      { "name": "Vegetation / 3D Objects", "value": "High (2)", "impact": "+4–7% FPS", "why": "Frees CPU/GPU overhead in sprawling outdoor fights.", "isBigWin": false },
+      { "name": "Storage Speed Option", "value": "SSD", "impact": "Zero Hitching", "why": "Always match NVMe/SATA SSD to stop streaming stutter.", "isFree": true }
+    ]
+  },
+  {
+    "id": "elden-ring",
+    "title": "ELDEN RING",
+    "match": "(?i)elden\\s*ring",
+    "engine": "FromSoftware Dantelion",
+    "source": "Digital Foundry + BenchmarKing",
+    "estimatedGain": "+20–30% GPU Headroom vs Max",
+    "summary": "Natively capped at 60 FPS — tuning avoids dips in heavy bosses & RT traps. Keep RT OFF because FromSoft RT causes heavy CPU/GPU stutter.",
+    "upscalerTip": "Native 4K holds locked 60 FPS effortlessly with RT OFF on upper-tier GPUs.",
+    "targets": {
+      "desk4k240": "Native 4K + RT OFF -> rock-solid 60 FPS cap (FreeSync smooth).",
+      "tv4k120": "Native 4K + RT OFF -> locked 60 FPS cinema HDR.",
+      "desk1080p480": "Native 1080p (locked 60 unless unlocked offline)."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Ray Tracing Quality", "value": "OFF", "impact": "+30–50% FPS", "why": "Post-launch RT hammers CPU & frametimes with stutters (DF).", "isBigWin": true },
+      { "name": "Texture Quality", "value": "Maximum", "impact": "Free (VRAM)", "why": "Pure VRAM cost — max out on 12 GB+.", "isFree": true },
+      { "name": "Antialiasing Quality", "value": "High", "impact": "Near Free", "why": "Kills shimmering on foliage and thin edges.", "isFree": true },
+      { "name": "Shadow Quality", "value": "High", "impact": "+6–8% FPS", "why": "Noticeable savings vs Maximum with zero real loss.", "isBigWin": true },
+      { "name": "Global Illumination", "value": "Medium", "impact": "+6–10% FPS", "why": "One of the heaviest sliders in the game.", "isBigWin": true },
+      { "name": "Reflections", "value": "Low / Medium", "impact": "+5–8% FPS", "why": "Barely visible outside rare water puddles.", "isBigWin": true },
+      { "name": "Effects / Lighting / Shader", "value": "Medium", "impact": "+5–8% FPS", "why": "Prevents dips during intense boss magic spam.", "isBigWin": false },
+      { "name": "Motion Blur & DoF", "value": "OFF", "impact": "Clarity", "why": "Sharper background & cleaner boss dodge reads.", "isFree": true }
+    ]
+  },
+  {
+    "id": "hitman-woa",
+    "title": "HITMAN World of Assassination",
+    "match": "(?i)hitman",
+    "engine": "Glacier 2",
+    "source": "Digital Foundry",
+    "estimatedGain": "+15–20% FPS vs Max (RT OFF)",
+    "summary": "Glacier 2 scales brilliantly on PC. DF found SSAO Medium alone recovers ~16% FPS over Ultra while cleaning up harsh halos!",
+    "upscalerTip": "RT OFF for 120–230 FPS; use FSR 4 INT8 Quality only if enabling RT.",
+    "targets": {
+      "desk4k240": "RT OFF + Native/FSR Quality -> high refresh on 4K 240Hz OLED.",
+      "tv4k120": "RT OFF -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "RT OFF -> 220–300+ FPS CPU-limited in dense crowds."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "SSAO", "value": "Medium", "impact": "+16% FPS", "why": "Huge DF win — beats Ultra performance AND avoids Min artifacts.", "isBigWin": true },
+      { "name": "Ray Tracing", "value": "OFF", "impact": "+40%+ FPS", "why": "Heavy cost even on flagship GPUs; SSR already looks stellar (DF).", "isBigWin": true },
+      { "name": "Anisotropic Filtering", "value": "16x", "impact": "Free", "why": "Zero cost on modern GPUs.", "isFree": true },
+      { "name": "Variable Rate Shading", "value": "Quality", "impact": "+3% Free", "why": "Avoid Performance VRS; Quality is visually lossless (DF).", "isFree": true },
+      { "name": "Shadow Quality", "value": "High", "impact": "+5% FPS", "why": "Matches Series X with less hit than Ultra (DF).", "isBigWin": false },
+      { "name": "Mirrors Reflection Quality", "value": "Medium / High", "impact": "Prevents dips", "why": "Mirrors use extra camera passes in suites/bathrooms.", "isBigWin": true },
+      { "name": "Reflection Quality (SSR)", "value": "High", "impact": "Visual showcase", "why": "Keeps Chongqing/Dubai wet surfaces stunning.", "isFree": false },
+      { "name": "Simulation Quality", "value": "Best", "impact": "CPU (6+ cores)", "why": "Modern 6+ core CPUs handle Best crowd AI cleanly.", "isFree": true }
+    ]
+  },
+  {
+    "id": "bannerlord",
+    "title": "Mount & Blade II: Bannerlord",
+    "match": "(?i)bannerlord|mount\\s*&\\s*blade",
+    "engine": "TaleWorlds Engine",
+    "source": "PC Community Benchmarks",
+    "estimatedGain": "+25–45% FPS in 500+ Battles",
+    "summary": "Massively CPU-bound when 500–1,000 soldiers clash. Static Shadows, capped corpses, and Medium sound channels stop late-battle slideshows.",
+    "upscalerTip": "FSR 4 INT8 Quality for GPU headroom in sieges; CPU governs max troop count.",
+    "targets": {
+      "desk4k240": "FSR Quality + Static Shadows -> smooth 120–180 FPS.",
+      "tv4k120": "FSR Quality -> locked 116 FPS 4K sieges.",
+      "desk1080p480": "CPU-bound by Battle Size (500–600 sweet spot)."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Shadow Type", "value": "Static Only", "impact": "+20–35% FPS", "why": "Skips dynamic shadows on hundreds of moving troops.", "isBigWin": true },
+      { "name": "Number of Corpses", "value": "Low / Medium", "impact": "Stops late dips", "why": "Huge late-battle CPU relief.", "isBigWin": true },
+      { "name": "Sound Channels", "value": "Medium", "impact": "Stops stutter", "why": "Hundreds of sword/scream cues choke CPU threads.", "isBigWin": true },
+      { "name": "Battle Size", "value": "500–600", "impact": "CPU sweet spot", "why": "Epic scale without 1,000-troop slideshow.", "isBigWin": false },
+      { "name": "Texture / Shader Quality", "value": "High", "impact": "Free (VRAM)", "why": "Keeps armor & metal sharp on 16 GB VRAM.", "isFree": true },
+      { "name": "Particle Detail", "value": "Medium", "impact": "+5–8% FPS", "why": "Prevents dust/siege cavalry charge dips.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "tainted-grail",
+    "title": "Tainted Grail: The Fall of Avalon",
+    "match": "(?i)tainted\\s*grail",
+    "engine": "Unity HDRP",
+    "source": "Benchmarks / Steam Community",
+    "estimatedGain": "+25–40% FPS vs Ultra",
+    "summary": "Open-world Unity HDRP game where Vegetation and Fog dominate GPU time and View Distance stresses the CPU in towns.",
+    "upscalerTip": "OptiScaler FSR 4 INT8 Quality (or ~75% render scale) clears up heavy open zones.",
+    "targets": {
+      "desk4k240": "FSR 4 Quality + Fog Low / Veg Med -> smooth 85–120+ FPS.",
+      "tv4k120": "FSR 4 Quality -> crisp dark fantasy HDR.",
+      "desk1080p480": "1080p Quality/Native -> CPU-limited in towns."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Vegetation", "value": "Medium", "impact": "+15–22% FPS", "why": "Single biggest FPS killer in forests for minimal visual loss.", "isBigWin": true },
+      { "name": "Fog Quality", "value": "Low", "impact": "+10–15% FPS", "why": "Volumetric fog taxes open-world regions heavily.", "isBigWin": true },
+      { "name": "View Distance / Shadow Dist.", "value": "80%–85%", "impact": "+6–10% CPU/GPU", "why": "Last 15% barely shows while costing heavy draw calls.", "isBigWin": true },
+      { "name": "Texture Quality", "value": "High", "impact": "Free (VRAM)", "why": "Keep maxed on 8 GB+ VRAM.", "isFree": true },
+      { "name": "SSAO / Contact Shadows / SSS", "value": "ON / High", "impact": "Near Free", "why": "Crucial depth & skin look at tiny cost.", "isFree": true },
+      { "name": "Blur / CA / Vignette", "value": "OFF", "impact": "Clarity", "why": "Much cleaner image in dark ruins.", "isFree": true }
+    ]
+  },
+  {
+    "id": "talos-reawakened",
+    "title": "The Talos Principle: Reawakened",
+    "match": "(?i)talos.*reawakened",
+    "engine": "Unreal Engine 5",
+    "source": "PC Community / UE5 Guide",
+    "estimatedGain": "+25–40% FPS vs Ultra",
+    "summary": "Keep View Distance Far so distant laser puzzles stay visible, while dropping UE5 Lumen GI, Shadows & Foliage to cut micro-stutters.",
+    "upscalerTip": "FSR 3 / XeSS Quality + Sharpness 8–10; keep Frame Gen OFF if base < 60.",
+    "targets": {
+      "desk4k240": "4K Quality -> clean 90–130 FPS.",
+      "tv4k120": "4K Quality -> razor-sharp architectural HDR.",
+      "desk1080p480": "1080p Native/Quality -> smooth 150+ FPS."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "3",
+        "sg.ShadowQuality": "1",
+        "sg.PostProcessQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.FoliageQuality": "1",
+        "sg.GlobalIlluminationQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Global Illumination / RT", "value": "Low / Medium (1)", "impact": "+20–30% FPS", "why": "Single biggest UE5 gain + cuts traversal stutter.", "isBigWin": true },
+      { "name": "View Distance", "value": "High / Far (3)", "impact": "Keep High", "why": "Crucial for seeing distant lasers & puzzle connectors.", "isFree": true },
+      { "name": "Texture Quality", "value": "High / Ultra", "impact": "Free (VRAM)", "why": "Keeps stone & text sharp on 16 GB VRAM.", "isFree": true },
+      { "name": "Shadows & Foliage", "value": "Medium (1)", "impact": "+10–15% FPS", "why": "Cuts GPU load when panning across ruins.", "isBigWin": true },
+      { "name": "Effects & Post-Process", "value": "Medium (1)", "impact": "+4–6% FPS", "why": "Minor visual change.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "indika",
+    "title": "INDIKA",
+    "match": "(?i)\\bindika\\b",
+    "engine": "Unreal Engine 5",
+    "source": "UE5 Optimized Guide",
+    "estimatedGain": "+20–35% FPS vs Epic",
+    "summary": "Atmospheric UE5 narrative game — keep Lumen at Medium/High (never fully off or the mood breaks) and trim Reflections/Shadows.",
+    "upscalerTip": "FSR 4 INT8 / XeSS Quality at 4K; Anti-Lag ON.",
+    "targets": {
+      "desk4k240": "4K FSR Quality -> 85–120 FPS.",
+      "tv4k120": "4K FSR Quality -> cinematic OLED filmic feel.",
+      "desk1080p480": "1080p Native -> high FPS."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "2",
+        "sg.ShadowQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.GlobalIlluminationQuality": "2",
+        "sg.ReflectionQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Reflections", "value": "Medium (1)", "impact": "+10–15% FPS", "why": "Epic Lumen reflections eat massive GPU time.", "isBigWin": true },
+      { "name": "Shadows", "value": "Medium (1)", "impact": "+8–12% FPS", "why": "Low visual delta in snowy/dim exteriors.", "isBigWin": true },
+      { "name": "Global Illumination (Lumen)", "value": "High (2)", "impact": "+8–12% vs Epic", "why": "Preserves surreal mood without Epic overhead.", "isBigWin": true },
+      { "name": "Textures", "value": "High / Ultra", "impact": "Free (VRAM)", "why": "Effortless on 16 GB VRAM.", "isFree": true },
+      { "name": "Motion Blur", "value": "OFF", "impact": "Clarity", "why": "Zero smear on camera pans.", "isFree": true }
+    ]
+  },
+  {
+    "id": "doom-eternal",
+    "title": "DOOM Eternal",
+    "match": "(?i)doom\\s*eternal",
+    "engine": "id Tech 7 (Vulkan)",
+    "source": "Digital Foundry + Hardware Unboxed",
+    "estimatedGain": "Ultra matches Nightmare visually!",
+    "summary": "id Tech 7 is absurdly optimized: Nightmare/Ultra-Nightmare mostly burn VRAM & GPU time with zero visible upgrade over Ultra. Keep RT OFF for 480 Hz mode!",
+    "upscalerTip": "480 Hz: Native 1080p, RT OFF | 4K 240 Hz: RT OFF or FSR Quality.",
+    "targets": {
+      "desk4k240": "Ultra preset, RT OFF -> 190–230 FPS locked.",
+      "tv4k120": "Ultra preset (RT Low/Med optional) -> locked 116 FPS.",
+      "desk1080p480": "1080p High/Ultra, RT OFF -> 380–460 FPS competitive."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Overall Preset", "value": "Ultra (avoid Ultra-Nightmare)", "impact": "+15–25% FPS", "why": "Nightmare/UN add almost zero visible detail over Ultra (DF).", "isBigWin": true },
+      { "name": "Texture Pool Size", "value": "Ultra (8 GB+ VRAM)", "impact": "Free (VRAM)", "why": "Pure VRAM pool — Ultra fits effortlessly on 16 GB.", "isFree": true },
+      { "name": "Ray Tracing Reflections", "value": "OFF (480Hz) / Low (4K)", "impact": "+25–40% FPS", "why": "RT taxes CPU & GPU heavily in frantic arenas (DF).", "isBigWin": true },
+      { "name": "Shadow Quality", "value": "High / Ultra", "impact": "+5–10% vs Nightmare", "why": "Nightmare shadows aren't worth the hit.", "isBigWin": false },
+      { "name": "Motion Blur / DoF / Film Grain", "value": "OFF", "impact": "Clarity", "why": "Already killed in your DOOMEternalConfig.local!", "isFree": true }
+    ]
+  },
+  {
+    "id": "rdr1-2024",
+    "title": "Red Dead Redemption (2024 PC)",
+    "match": "(?i)^red\\s*dead\\s*redemption(?!.*2|\\s*ii)",
+    "engine": "RAGE (Double Eleven PC Port)",
+    "source": "Digital Foundry + PC Guides",
+    "estimatedGain": "Near-free max on RX 6950 XT",
+    "summary": "The 2024 PC port easily clears high refresh rates on modern GPUs. Keep Shadows High (not Ultra) and 16x Anisotropy for razor-sharp desert terrain.",
+    "upscalerTip": "Native 4K holds high refresh effortlessly — skip FSR unless needed.",
+    "targets": {
+      "desk4k240": "Native 4K, Shadows High -> ~120–144 FPS cap.",
+      "tv4k120": "Native 4K -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Native 1080p -> engine-capped / ultra-fast."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Anisotropic Filtering", "value": "16x", "impact": "Free", "why": "Massive desert ground sharpness at zero cost.", "isFree": true },
+      { "name": "Shadow Quality", "value": "High", "impact": "+8–12% FPS", "why": "Ultra adds little over High while Low shimmers.", "isBigWin": true },
+      { "name": "Shadow Softness / Blend", "value": "High / Dithered", "impact": "Near Free", "why": "Clean shadow edges without artifacts.", "isFree": true },
+      { "name": "Anti-Aliasing", "value": "TAA Med/High", "impact": "Clean edges", "why": "Eliminates wire/grass aliasing cleanly.", "isFree": true }
+    ]
+  },
+  {
+    "id": "cyberpunk-2077",
+    "title": "Cyberpunk 2077",
+    "match": "(?i)cyberpunk\\s*2077",
+    "engine": "REDengine 4",
+    "source": "Digital Foundry + Hardware Unboxed",
+    "estimatedGain": "+30–45% FPS vs Ultra (RT OFF)",
+    "summary": "Classic HUB/DF optimized profile: Volumetric Clouds Medium, SSR High, Screen Space Contact Shadows ON, Crowd Density Medium (big CPU 1% low boost).",
+    "upscalerTip": "4K: FSR 4 INT8 / DLSS Quality (RT OFF) or Balanced (light RT).",
+    "targets": {
+      "desk4k240": "RT OFF, FSR Quality -> ~95–125 FPS Night City.",
+      "tv4k120": "RT OFF, FSR Quality -> vibrant OLED HDR.",
+      "desk1080p480": "1080p Quality -> ~140–180 FPS."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Volumetric Clouds", "value": "Medium", "impact": "+8–12% FPS", "why": "Barely distinguishable from Ultra while saving big frames.", "isBigWin": true },
+      { "name": "Volumetric Fog Resolution", "value": "High (Medium @ 4K)", "impact": "+6–10% FPS", "why": "Heavy in neon rain streets.", "isBigWin": true },
+      { "name": "Screen Space Reflections", "value": "High (never Psycho)", "impact": "+10–15% FPS", "why": "Psycho murders FPS on wet roads (HUB).", "isBigWin": true },
+      { "name": "Ambient Occlusion", "value": "Low", "impact": "+5–8% FPS", "why": "Tiny visual delta vs High in Night City.", "isBigWin": true },
+      { "name": "Cascaded Shadows Range/Res", "value": "Medium", "impact": "+5–8% FPS", "why": "Good balance in bright daylight.", "isBigWin": false },
+      { "name": "Crowd Density", "value": "Medium", "impact": "Huge 1% Low CPU", "why": "Keeps city alive while cutting CPU frame dips.", "isBigWin": true },
+      { "name": "Textures / Anisotropy", "value": "High / 16x", "impact": "Free (VRAM)", "why": "Effortless on 16 GB VRAM.", "isFree": true }
+    ]
+  },
+  {
+    "id": "hi-fi-rush",
+    "title": "Hi-Fi RUSH",
+    "match": "(?i)hi-fi\\s*rush",
+    "engine": "Unreal Engine 4",
+    "source": "PC Optimized (Cell-Shaded UE4)",
+    "estimatedGain": "Native 4K 200+ FPS easily",
+    "summary": "Extremely light, gorgeous stylized UE4 — run full Max/Ultra at Native 4K with zero upscaling! Kill blur/CA for razor-sharp cel outlines.",
+    "upscalerTip": "Native 4K (NO upscaling needed — keeps inked outlines crystal sharp).",
+    "targets": {
+      "desk4k240": "Native 4K Max -> ~220–230 FPS locked.",
+      "tv4k120": "Native 4K Max -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Native 1080p Max -> effortless 460 FPS lock."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "3",
+        "sg.ShadowQuality": "3",
+        "sg.EffectsQuality": "3",
+        "sg.PostProcessQuality": "2",
+        "sg.FoliageQuality": "3"
+      }
+    },
+    "settings": [
+      { "name": "All Quality Settings", "value": "High / Ultra", "impact": "Very Light", "why": "Game easily saturates high refresh at Native 4K.", "isFree": true },
+      { "name": "Upscaling", "value": "OFF (Native 4K)", "impact": "Best Image", "why": "Cel-shaded outlines look sharpest natively.", "isFree": true },
+      { "name": "Motion Blur / CA / Grain", "value": "OFF", "impact": "Clarity", "why": "Clean rhythm-action readability.", "isFree": true }
+    ]
+  },
+  {
+    "id": "beamng-drive",
+    "title": "BeamNG.drive",
+    "match": "(?i)beamng",
+    "engine": "Torque3D (DX11 / Vulkan)",
+    "source": "BeamNG Community Benchmarks",
+    "estimatedGain": "+30–60% FPS (Reflections OFF)",
+    "summary": "Dynamic Reflections alone is the #1 FPS killer in BeamNG. Switching to Vulkan also boosts multi-core CPU pacing; traffic count governs CPU limits.",
+    "upscalerTip": "Use Vulkan renderer in launcher + FSR Quality (~50% sharpness) if GPU-limited.",
+    "targets": {
+      "desk4k240": "Vulkan + Dynamic Reflections OFF/1024px -> big uplift.",
+      "tv4k120": "Vulkan + Dynamic Reflections 1024px -> smooth 4K sim driving.",
+      "desk1080p480": "CPU-limited by traffic vehicle count."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Dynamic Reflections", "value": "OFF (or 1024px)", "impact": "+25–45% FPS", "why": "Single biggest FPS killer in BeamNG.", "isBigWin": true },
+      { "name": "Renderer", "value": "Vulkan", "impact": "Better 1% Lows", "why": "Smoother multi-core CPU utilization vs DX11.", "isBigWin": true },
+      { "name": "Lighting Quality", "value": "Normal / Low", "impact": "+10–15% FPS", "why": "Long-distance shadows/lights cost heavily.", "isBigWin": true },
+      { "name": "Shadows / Extended Shadows", "value": "Normal / OFF", "impact": "+10–14% FPS", "why": "High/Ultra shadows drain GPU with minor visible gain.", "isBigWin": true },
+      { "name": "Ambient / Specular Occlusion", "value": "OFF / Low", "impact": "+6–10% FPS", "why": "Cheap extra frames with small visual delta.", "isBigWin": false },
+      { "name": "Mesh / Terrain / Anisotropy", "value": "High / High / 16x", "impact": "Near Free", "why": "Sharp roads & cars at minimal cost.", "isFree": true },
+      { "name": "Grass Density", "value": "75%", "impact": "Smoother panning", "why": "Clears field micro-stutters on Italy/West Coast.", "isBigWin": false },
+      { "name": "Dedicated Vehicle Shadow", "value": "ON", "impact": "Free Realism", "why": "Stops cars looking like they float.", "isFree": true }
+    ]
+  },
+  {
+    "id": "teardown",
+    "title": "Teardown",
+    "match": "(?i)^teardown\\b",
+    "engine": "Custom Voxel Ray-Traced Engine",
+    "source": "PC Community Guide",
+    "estimatedGain": "+20–35% GPU FPS (75% Scale)",
+    "summary": "Custom voxel engine: Render Scale is the #1 GPU knob, while exploding skyscrapers is purely CPU debris physics (no graphics slider fixes huge chain reactions).",
+    "upscalerTip": "Render Scale 100% (or 75% if GPU-bound). Avoid below 75% (pixel shimmer).",
+    "targets": {
+      "desk4k240": "75–100% Render Scale, VSync/Blur/DoF OFF.",
+      "tv4k120": "75–100% Render Scale -> crisp voxel HDR.",
+      "desk1080p480": "100% Render Scale -> CPU physics limited during collapses."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Render Scale", "value": "100% (75% for extra FPS)", "impact": "+25–40% GPU FPS", "why": "Only major GPU lever while keeping UI sharp.", "isBigWin": true },
+      { "name": "Motion Blur / DoF", "value": "OFF", "impact": "Clarity", "why": "Removes blurry panning during fast destruction.", "isFree": true },
+      { "name": "Barrel Distortion / Lens Dirt", "value": "OFF", "impact": "Clarity", "why": "Cleaner image (rename lensdirt.jpg.tde if desired).", "isFree": true },
+      { "name": "V-Sync", "value": "OFF", "impact": "Lower latency", "why": "Use FreeSync/G-Sync instead.", "isFree": true }
+    ]
+  },
+  {
+    "id": "nier-replicant",
+    "title": "NieR Replicant ver.1.22474487139",
+    "match": "(?i)nier\\s*replicant",
+    "engine": "Custom D3D11 (Special K Recommended)",
+    "source": "Special K Wiki + PC Community",
+    "estimatedGain": "Fixes pacing & unlocks >60 FPS",
+    "summary": "Stock port suffers forced VSync & fractional FPS locks (e.g. 48 FPS on 240Hz). Special K ('Radical Replicant') unlocks dynamic high FPS & eliminates micro-stutters.",
+    "upscalerTip": "Native 4K with Special K Present Interval = 0 + Sleepless Render Thread.",
+    "targets": {
+      "desk4k240": "Special K unlocked + cap 116–120 (safe physics ceiling).",
+      "tv4k120": "Special K Present Interval 0 -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Cap at 120–144 FPS to avoid cutscene physics quirks."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Special K Present Interval", "value": "0 (Off)", "impact": "Fixes 48 FPS bug", "why": "Kills broken native VSync lock on 120/240Hz OLEDs.", "isBigWin": true },
+      { "name": "Sleepless Render/Window Thread", "value": "Checked ON", "impact": "Kills stutter", "why": "Stops Windows sleeping threads & spiking 1% lows.", "isBigWin": true },
+      { "name": "Shadow Quality", "value": "High / Medium", "impact": "+10–15% FPS", "why": "Max shadows tax heavily for minimal visible gain.", "isBigWin": true },
+      { "name": "Anti-Aliasing", "value": "Low / Off", "impact": "+5–8% FPS", "why": "Saves FPS cleanly at 4K.", "isFree": true },
+      { "name": "Ambient Occlusion", "value": "ON", "impact": "Essential depth", "why": "Keeps Northern Plains/Facade grounded.", "isFree": true }
+    ]
+  },
+  {
+    "id": "witcher-3-nextgen",
+    "title": "The Witcher 3 (Next-Gen / Complete)",
+    "match": "(?i)witcher\\s*3",
+    "engine": "REDengine 3 (DX12)",
+    "source": "Digital Foundry",
+    "estimatedGain": "+30–50% FPS vs Ultra+ / RT",
+    "summary": "RTGI and Nvidia HairWorks crush FPS and CPU frametimes. High shadows + toned Foliage Visibility/NPC density retain Ultra+ beauty at huge savings.",
+    "upscalerTip": "RT OFF + FSR/DLSS Quality for smooth high-refresh; RTGI only with heavy upscaling.",
+    "targets": {
+      "desk4k240": "RT OFF, HairWorks OFF, FSR Quality -> smooth 110–150+ FPS.",
+      "tv4k120": "RT OFF, FSR Quality -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "1080p Quality -> CPU-bound in Novigrad."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Ray Tracing (RTGI / RT)", "value": "OFF", "impact": "+40–60% FPS", "why": "Extreme CPU + GPU cost in DX12 mode (DF).", "isBigWin": true },
+      { "name": "Nvidia HairWorks", "value": "OFF", "impact": "+15–20% FPS", "why": "Severe hit on AMD/older GPUs for monster/Geralt hair.", "isBigWin": true },
+      { "name": "Foliage Visibility Range", "value": "High (not Ultra+)", "impact": "+10–15% FPS", "why": "Ultra+ draws massive distant tree geometry.", "isBigWin": true },
+      { "name": "Background Characters", "value": "Medium / High", "impact": "Novigrad CPU fix", "why": "Huge relief for city 1% lows.", "isBigWin": true },
+      { "name": "Shadows / SS Shadows", "value": "High", "impact": "+6–8% FPS", "why": "Near-identical to Ultra+ in motion.", "isBigWin": false },
+      { "name": "Textures", "value": "Ultra / Ultra+ (12GB+)", "impact": "Free (VRAM)", "why": "Sharp world detail on 12 GB+ VRAM.", "isFree": true }
+    ]
+  },
+  {
+    "id": "god-of-war-pc",
+    "title": "God of War (2018 / Ragnarök PC)",
+    "match": "(?i)god\\s*of\\s*war",
+    "engine": "Santa Monica Engine",
+    "source": "Digital Foundry (Alex Battaglia)",
+    "estimatedGain": "+20–30% FPS vs Ultra",
+    "summary": "Ultra shadows & atmospherics cost huge frames for little visible upgrade over Original/PS4-equivalent. Textures on Ultra cost only ~1–2 FPS if VRAM fits.",
+    "upscalerTip": "FSR/DLSS Quality at 4K gives massive breathing room with crisp detail.",
+    "targets": {
+      "desk4k240": "FSR Quality + Optimized -> smooth 110–150 FPS.",
+      "tv4k120": "FSR Quality -> locked 116 FPS 4K HDR showcase.",
+      "desk1080p480": "1080p Native -> ultra-fluid combat."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Shadows", "value": "Original (Medium)", "impact": "+10–15% FPS", "why": "Dynamic shadows in Midgard fog hit hard (DF).", "isBigWin": true },
+      { "name": "Atmospherics", "value": "Low / Medium", "impact": "+8–12% FPS", "why": "Big win in volumetric weather scenes.", "isBigWin": true },
+      { "name": "Model Quality", "value": "High / Medium", "impact": "+5–8% FPS", "why": "Only affects distant LODs, not close-ups (DF).", "isBigWin": false },
+      { "name": "Textures", "value": "Ultra", "impact": "Free (VRAM)", "why": "~1–2 FPS delta when VRAM permits (DF).", "isFree": true },
+      { "name": "Anisotropic Filtering / AO", "value": "Original / High", "impact": "Near Free", "why": "Strong depth/sharpness for low cost.", "isFree": true }
+    ]
+  },
+  {
+    "id": "ghost-of-tsushima",
+    "title": "Ghost of Tsushima Director's Cut",
+    "match": "(?i)ghost\\s*of\\s*tsushima",
+    "engine": "Sucker Punch / Nixxes Port",
+    "source": "Digital Foundry",
+    "estimatedGain": "+15–25% FPS vs Very High",
+    "summary": "Exceptional Nixxes PC port with zero shader stutter. High preset matches/exceeds PS5 cleanly; Very High textures need 12 GB+ VRAM at 4K.",
+    "upscalerTip": "FSR Quality/Native AA (note: DF found FSR avoids minor DoF jitter vs DLSS/XeSS).",
+    "targets": {
+      "desk4k240": "High preset + FSR Quality -> crisp 100–140 FPS.",
+      "tv4k120": "High preset + FSR Quality -> stunning HDR OLED showcase.",
+      "desk1080p480": "1080p Native -> super smooth duels."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Base Preset", "value": "High", "impact": "+15–25% FPS", "why": "DF baseline matching/beating PS5 visuals.", "isBigWin": true },
+      { "name": "Texture Quality", "value": "Very High (12GB+ VRAM)", "impact": "Free (VRAM)", "why": "Drop to High on 8GB cards at 1440p/4K.", "isFree": true },
+      { "name": "Anisotropic Filtering", "value": "16x", "impact": "Free", "why": "Crisp grass/dirt angles at zero cost.", "isFree": true },
+      { "name": "Shadows / Screen Space Shadows", "value": "High / Very High", "impact": "Near Free", "why": "Very High cleans shadows cheaply if headroom exists (DF).", "isFree": true },
+      { "name": "Ambient Occlusion", "value": "SSAO Quality", "impact": "Balanced", "why": "Clean grounding without heavy overhead.", "isFree": false }
+    ]
+  },
+  {
+    "id": "rdr2",
+    "title": "Red Dead Redemption 2",
+    "match": "(?i)red\\s*dead\\s*redemption\\s*(2|ii)|\\brdr2\\b",
+    "engine": "RAGE (Vulkan)",
+    "source": "Digital Foundry + BenchmarKing",
+    "estimatedGain": "+25–35% FPS vs Ultra",
+    "summary": "The classic DF optimized guide: maxing sliders halves FPS for almost zero gain. Near Volumetrics Medium, Grass LOD 2–4/10, and Tree Tessellation OFF are huge wins.",
+    "upscalerTip": "Use Vulkan API; Native 4K or FSR Quality (check shimmer on fine foliage).",
+    "targets": {
+      "desk4k240": "Optimized DF + FSR Quality -> ~95–130 FPS.",
+      "tv4k120": "Optimized DF -> silky 4K HDR.",
+      "desk1080p480": "1080p Native -> ~130–170 FPS."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Near Volumetric Resolution", "value": "Medium (Far: Ultra)", "impact": "+10–15% FPS", "why": "Biggest GPU hog in fog & sunshafts (BenchmarKing/DF).", "isBigWin": true },
+      { "name": "Grass Level of Detail", "value": "2–4 / 10", "impact": "+10–15% CPU/GPU", "why": "Setting 10/10 tanks plains FPS for tiny gain.", "isBigWin": true },
+      { "name": "Reflection Quality", "value": "Medium", "impact": "+8–12% FPS", "why": "Huge win with minor difference outside close water.", "isBigWin": true },
+      { "name": "Tree Tessellation", "value": "OFF", "impact": "+6–10% FPS", "why": "Negligible bark relief at high GPU cost.", "isBigWin": true },
+      { "name": "Lighting / GI / Water Physics", "value": "Medium", "impact": "+8–12% FPS", "why": "Saves big frames in campfires & rivers.", "isBigWin": true },
+      { "name": "Textures / Anisotropy", "value": "Ultra / 16x", "impact": "Free (VRAM)", "why": "Essential crispness; free on 12 GB+ VRAM.", "isFree": true },
+      { "name": "Shadow Quality", "value": "High (Far: Low/Med)", "impact": "+5–8% FPS", "why": "Sharp nearby shadows, low CPU draw.", "isBigWin": false }
+    ]
+  },
+  {
+    "id": "mortal-shell-2",
+    "title": "Mortal Shell II",
+    "match": "(?i)mortal\\s*shell\\s*(ii|2)",
+    "engine": "Unreal Engine 5",
+    "source": "UE5 Optimized Guide",
+    "estimatedGain": "+25–40% FPS vs Epic",
+    "summary": "Action Soulslike on UE5 — prioritize responsive dodge/parry frame pacing by dropping Lumen GI/Reflections/Shadows to Medium while keeping Textures maxed.",
+    "upscalerTip": "FSR 3/4 Quality (Frame Gen OFF for parry responsiveness).",
+    "targets": {
+      "desk4k240": "FSR Quality + settings below -> high fluid combat FPS.",
+      "tv4k120": "FSR Quality -> crisp dark OLED contrast.",
+      "desk1080p480": "1080p Native/Quality -> lowest combat latency."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "2",
+        "sg.ShadowQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.GlobalIlluminationQuality": "1",
+        "sg.ReflectionQuality": "1",
+        "sg.FoliageQuality": "1"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Global Illumination & Reflections", "value": "Medium (1)", "impact": "+15–25% FPS", "why": "Biggest UE5 Lumen savings for fast combat.", "isBigWin": true },
+      { "name": "Shadows & Effects", "value": "Medium (1)", "impact": "+8–14% FPS", "why": "Keeps 1% lows tight during heavy boss effects.", "isBigWin": true },
+      { "name": "Texture Quality", "value": "Ultra (3)", "impact": "Free (VRAM)", "why": "Keep sharp on 12 GB+ VRAM.", "isFree": true },
+      { "name": "Motion Blur / DoF / Grain", "value": "OFF", "impact": "Clarity", "why": "Clean telegraph readability.", "isFree": true }
+    ]
+  },
+  {
+    "id": "tropico-6",
+    "title": "Tropico 6",
+    "match": "(?i)tropico\\s*6",
+    "engine": "Unreal Engine 4",
+    "source": "UE4 Strategy Guide",
+    "estimatedGain": "+20–30% Late-Game FPS",
+    "summary": "Late-era islands get CPU/GPU heavy when zoomed out. Lower Shadows, Foliage & Effects to Medium while keeping Textures & View Distance sharp.",
+    "upscalerTip": "Native 4K holds easily early on; keep VSync OFF with FreeSync.",
+    "targets": {
+      "desk4k240": "Native 4K + Shadows/Foliage Med -> silky island camera pans.",
+      "tv4k120": "Native 4K -> crisp city text & buildings.",
+      "desk1080p480": "CPU-bound by late-game population."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "3",
+        "sg.ShadowQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.FoliageQuality": "1",
+        "sg.PostProcessQuality": "1"
+      }
+    },
+    "settings": [
+      { "name": "Shadows & Foliage", "value": "Medium (1)", "impact": "+15–20% FPS", "why": "Huge win zooming across sprawling jungle islands.", "isBigWin": true },
+      { "name": "Effects", "value": "Medium (1)", "impact": "+5–8% FPS", "why": "Reduces smoke/factory haze overhead.", "isBigWin": false },
+      { "name": "View Distance & Textures", "value": "High / Ultra", "impact": "Free (VRAM)", "why": "Keeps buildings & zoomed-out map crisp.", "isFree": true }
+    ]
+  },
+  {
+    "id": "cod-modern-warfare",
+    "title": "Call of Duty (MW / Black Ops Series)",
+    "match": "(?i)call[\\s._-]*of[\\s._-]*duty|modern[\\s._-]*warfare|black[\\s._-]*ops",
+    "engine": "IW Engine",
+    "source": "Competitive / HUB Optimized",
+    "estimatedGain": "+35–55% FPS (Competitive)",
+    "summary": "For fast shooter clarity & 240/480 Hz responsiveness: kill Motion Blur/Film Grain/Depth of Field, drop Volumetrics/Water/SSR, keep Texture Res Normal/High.",
+    "upscalerTip": "480 Hz: Native 1080p or FSR Performance/CAS | 4K 240 Hz: FSR Quality.",
+    "targets": {
+      "desk4k240": "Competitive preset + FSR Quality -> crisp 170–230 FPS.",
+      "tv4k120": "High preset -> locked 116 FPS 4K HDR campaign.",
+      "desk1080p480": "1080p Competitive + CAS -> 250–400+ FPS."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Volumetric Quality & Water Caustics", "value": "Low / OFF", "impact": "+12–18% FPS", "why": "Heavy haze/water tax with zero enemy-visibility benefit.", "isBigWin": true },
+      { "name": "Screen Space Reflections & Shadows", "value": "Low / Normal", "impact": "+12–18% FPS", "why": "Huge FPS gain + cleaner indoor sightlines.", "isBigWin": true },
+      { "name": "Particle Quality & Weather Grid", "value": "Low / OFF", "impact": "+8–12% FPS", "why": "Stops smoke/explosion dips in firefights.", "isBigWin": true },
+      { "name": "Texture Resolution / Anisotropy", "value": "High / High", "impact": "Free (VRAM)", "why": "Crisp weapon/map detail with low FPS cost.", "isFree": true },
+      { "name": "World/Weapon Motion Blur & Film Grain", "value": "OFF / 0.00", "impact": "Essential Clarity", "why": "Mandatory for target tracking at high Hz.", "isFree": true }
+    ]
+  },
+  {
+    "id": "assetto-corsa",
+    "title": "Assetto Corsa",
+    "match": "(?i)assetto[\\s._-]*corsa",
+    "engine": "Kunos Engine (DX11 + CSP)",
+    "source": "Sim Racing Community Guide",
+    "estimatedGain": "Locked 230/460 FPS + Crisp Reflections",
+    "summary": "With Custom Shaders Patch (CSP), Cubemap Faces & Reflection Frequency are the biggest GPU costs while keeping track & cars razor-sharp at 240/480 Hz.",
+    "upscalerTip": "Native 4K (skip FSR in sims for crisp distant braking markers).",
+    "targets": {
+      "desk4k240": "Native 4K, 1–2 Faces/Frame -> 180–230 FPS locked.",
+      "tv4k120": "Native 4K -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Native 1080p -> 300–460 FPS ultra-low latency FFB."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Reflections Rendering Frequency", "value": "1–2 Faces per Frame", "impact": "+20–35% FPS", "why": "6 faces/frame kills FPS for almost zero visible difference.", "isBigWin": true },
+      { "name": "Shadow Resolution", "value": "2048x2048", "impact": "+8–12% FPS", "why": "4096 barely improves cockpit/track shadows.", "isBigWin": true },
+      { "name": "Smoke Generation", "value": "Low / Normal", "impact": "Stops grid dips", "why": "Prevents FPS collapse on race starts & drifts.", "isBigWin": true },
+      { "name": "Anisotropic Filtering / World Detail", "value": "16x / Maximum", "impact": "Free (VRAM)", "why": "Crisp curbs, tarmac & apex markers.", "isFree": true },
+      { "name": "Motion Blur", "value": "OFF", "impact": "Essential", "why": "Never blur braking boards in sims.", "isFree": true }
+    ]
+  },
+  {
+    "id": "achilles-legends-untold",
+    "title": "Achilles: Legends Untold",
+    "match": "(?i)achilles",
+    "engine": "Unreal Engine 4",
+    "source": "UE4 Action-RPG Guide",
+    "estimatedGain": "+20–30% FPS vs Epic",
+    "summary": "Isometric UE4 Soulslike — Shadows & Effects dominate during busy fights while Textures & View Distance stay free on 12 GB+ VRAM.",
+    "upscalerTip": "Native 4K or FSR 3.1/4 Quality (Frame Gen OFF for dodge timing).",
+    "targets": {
+      "desk4k240": "Native/FSR Quality -> smooth 160–230 FPS.",
+      "tv4k120": "Native 4K -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Native 1080p -> 240+ FPS."
+    },
+    "canApplyIni": true,
+    "iniConfig": {
+      "scalability": {
+        "sg.ViewDistanceQuality": "3",
+        "sg.ShadowQuality": "1",
+        "sg.EffectsQuality": "1",
+        "sg.PostProcessQuality": "1",
+        "sg.FoliageQuality": "2"
+      },
+      "engine": {
+        "r.VolumetricFog.GridPixelSize": "16",
+        "r.Shadow.CSM.MaxCascades": "3"
+      }
+    },
+    "settings": [
+      { "name": "Shadows & Effects", "value": "Medium (1)", "impact": "+15–22% FPS", "why": "Biggest win in crowded boss arenas.", "isBigWin": true },
+      { "name": "Textures / View Distance", "value": "Ultra (3)", "impact": "Free (VRAM)", "why": "Sharp isometric terrain & armor.", "isFree": true },
+      { "name": "Motion Blur / DoF", "value": "OFF", "impact": "Clarity", "why": "Clean parry/dodge reads.", "isFree": true }
+    ]
+  },
+  {
+    "id": "prince-of-persia-lost-crown",
+    "title": "Prince of Persia: The Lost Crown",
+    "match": "(?i)prince\\s*of\\s*persia.*lost\\s*crown",
+    "engine": "Unity",
+    "source": "PC Optimized (Ultra-Light)",
+    "estimatedGain": "Effortless Native 4K 230+ FPS",
+    "summary": "Extremely well-optimized Unity 2.5D action platformer. Max everything natively at 4K with VSync OFF & FreeSync cap for razor-sharp parry timing.",
+    "upscalerTip": "Native 4K (zero upscaling needed).",
+    "targets": {
+      "desk4k240": "Native 4K Ultra -> locked 230 FPS.",
+      "tv4k120": "Native 4K Ultra -> locked 116 FPS 4K HDR.",
+      "desk1080p480": "Native 1080p Ultra -> ultra-low latency."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Graphics Quality", "value": "Ultra / High", "impact": "Free", "why": "Tiny GPU cost; hits full monitor refresh natively.", "isFree": true },
+      { "name": "V-Sync / Motion Blur", "value": "OFF", "impact": "Lowest Latency", "why": "Crisp platforming & parry response.", "isFree": true }
+    ]
+  },
+  {
+    "id": "wwe-2k24",
+    "title": "WWE 2K24",
+    "match": "(?i)wwe[\\s._-]*2k24",
+    "engine": "Visual Concepts Custom Engine",
+    "source": "PC Community Guide",
+    "estimatedGain": "Eliminates Crowd & Entrance Dips",
+    "summary": "Arena lighting, crowd density & shadows drive frame drops during entrances and multi-man matches. Textures stay maxed cleanly on 12 GB+ VRAM.",
+    "upscalerTip": "Native 4K with Audience Density dialed back slightly if multi-man dips.",
+    "targets": {
+      "desk4k240": "Shadows/Reflections Med -> locked 60 (engine-paced matches).",
+      "tv4k120": "Shadows/Reflections Med -> silky couch 4K.",
+      "desk1080p480": "Engine-locked match pacing."
+    },
+    "canApplyIni": false,
+    "settings": [
+      { "name": "Shadows & Reflections", "value": "Medium / High", "impact": "+15–20% FPS", "why": "Heavy arena spotlight & mat reflections.", "isBigWin": true },
+      { "name": "Audience Density", "value": "Medium (60–75%)", "impact": "CPU 1% Lows", "why": "Prevents dips in Royal Rumble / entrances.", "isBigWin": true },
+      { "name": "Textures / Shader Quality", "value": "High / Ultra", "impact": "Free (VRAM)", "why": "Sharp superstar models & ringside graphics.", "isFree": true },
+      { "name": "Motion Blur / DoF", "value": "OFF", "impact": "Clarity", "why": "Cleaner fast reversal animations.", "isFree": true }
+    ]
+  }
+]

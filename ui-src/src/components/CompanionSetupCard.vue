@@ -1,0 +1,544 @@
+<script setup>
+import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { api, notify, openExternalUrl } from '../stores/appStore';
+import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
+import { askConfirm } from '../composables/useConfirm';
+import BreezeIcon from './BreezeIcon.vue';
+
+const state = ref(null);
+const loading = ref(false);
+const configBusyId = ref('');
+const autoConfigAllBusy = ref(false);
+const selectedToolIds = ref([]);
+const job = ref({ running: false, currentId: '', currentTool: '', completed: 0, total: 0, logs: [], results: [] });
+let pollTimer = null;
+
+function stopPolling() {
+  if (pollTimer) {
+    pollTimer.stop();
+    pollTimer = null;
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = startVisibilityAwarePoll(async () => {
+    try {
+      const r = await api('/api/setup/status');
+      if (r?.ok && r.job) {
+        const wasRunning = job.value.running;
+        job.value = r.job;
+        if (wasRunning && !r.job.running) {
+          stopPolling();
+          await loadState(true);
+          const okCnt = (r.job.results || []).filter(x => x.ok).length;
+          const failCnt = (r.job.results || []).length - okCnt;
+          notify(failCnt === 0
+            ? `Setup complete! ${okCnt} tool(s) ready & pc-profile.json refreshed.`
+            : `Setup finished: ${okCnt} succeeded, ${failCnt} failed (see log below).`, failCnt > 0);
+        }
+      }
+    } catch {}
+  }, 1200);
+}
+
+async function loadState(forceRefresh = false) {
+  loading.value = true;
+  try {
+    const r = await api(forceRefresh ? '/api/setup/companions?refresh=1' : '/api/setup/companions');
+    if (r?.ok) {
+      state.value = r;
+      if (r.job) {
+        job.value = r.job;
+        if (r.job.running) startPolling();
+      }
+    }
+  } catch {
+    notify('Could not scan companion tools.', true);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function installTool(item) {
+  const r = await api('/api/setup/install', { id: item.id });
+  notify(r?.message || 'Install started.', !r?.ok);
+  if (r?.started) {
+    job.value = { ...job.value, running: true, currentId: item.id, currentTool: item.name, completed: 0, total: 1 };
+    startPolling();
+  }
+}
+
+async function installAllMissing() {
+  const r = await api('/api/setup/install-all', {});
+  notify(r?.message || 'Install queue started.', !r?.ok);
+  if (r?.started) {
+    job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
+    startPolling();
+  }
+}
+
+function toggleToolSelect(id) {
+  const i = selectedToolIds.value.indexOf(id);
+  if (i >= 0) selectedToolIds.value.splice(i, 1);
+  else selectedToolIds.value.push(id);
+}
+
+async function installBatchIds(ids) {
+  if (!ids?.length) { notify('Select at least 1 missing tool first.', true); return; }
+  const r = await api('/api/setup/install-batch', { ids });
+  notify(r?.message || 'Batch install started.', !r?.ok);
+  if (r?.started) {
+    selectedToolIds.value = [];
+    job.value = { ...job.value, running: true, completed: 0, total: r.count || ids.length };
+    startPolling();
+  }
+}
+
+async function updateInstalledTools(ids = []) {
+  const r = await api('/api/setup/update-installed', ids.length ? { ids } : {});
+  notify(r?.message || 'Update queue started.', !r?.ok);
+  if (r?.started) {
+    job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
+    startPolling();
+  }
+}
+
+async function uninstallTool(item) {
+  if (!(await askConfirm(`Uninstall '${item.name}' via winget?`, `Uninstall ${item.name}`))) return;
+  configBusyId.value = item.id;
+  try {
+    const r = await api('/api/setup/uninstall', { id: item.id });
+    notify(r?.message || `Uninstalled ${item.name}.`, !r?.ok);
+    await loadState();
+  } finally {
+    configBusyId.value = '';
+  }
+}
+
+async function installStarterPack(pack) {
+  const r = await api('/api/setup/install-pack', { packId: pack.id });
+  notify(r?.message || `Starting ${pack.name}…`, !r?.ok);
+  if (r?.started) {
+    job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
+    startPolling();
+  } else {
+    await loadState();
+  }
+}
+
+async function configureTool(item) {
+  configBusyId.value = item.id;
+  try {
+    const r = await api('/api/setup/configure', { id: item.configAction || item.id });
+    notify(r?.message || `Configured ${item.name}.`, !r?.ok);
+    await loadState();
+  } finally {
+    configBusyId.value = '';
+  }
+}
+
+async function autoConfigureAllInstalled() {
+  autoConfigAllBusy.value = true;
+  try {
+    const r = await api('/api/setup/auto-configure-all', {});
+    notify(r?.message || 'Auto-configured all installed tools!', !r?.ok);
+    await loadState();
+  } finally {
+    autoConfigAllBusy.value = false;
+  }
+}
+
+async function applyMpvTier(tier) {
+  autoConfigAllBusy.value = true;
+  try {
+    const r = await api('/api/setup/mpv-tier', { tier, forceRewrite: true });
+    notify(r?.message || `Updated mpv shader preset (${tier}).`, !r?.ok);
+    await loadState();
+  } finally {
+    autoConfigAllBusy.value = false;
+  }
+}
+
+async function launchCompanion(item, folder = false) {
+  const r = await api('/api/setup/launch', { id: item.id, folder });
+  notify(r?.message || 'Launched.', !r?.ok);
+}
+
+function methodLabel(item) {
+  if (item.installMethod === 'github_zip') return 'Auto-Install (GitHub)';
+  if (item.installMethod === 'direct_installer') return 'Download & Run Setup';
+  if (item.installMethod === 'pip_venv') return 'Install (Python)';
+  return state.value?.wingetAvailable ? 'Install (winget)' : 'Download';
+}
+
+const grouped = computed(() => {
+  const items = state.value?.items || [];
+  const order = ['Core', 'Friends & Multiplayer', 'Gaming & Perf', 'Audio & Co-Op', 'Cinema & Music', 'Displays', 'AI & Smart Hub'];
+  const map = new Map();
+  for (const cat of order) map.set(cat, []);
+  for (const it of items) {
+    if (!map.has(it.category)) map.set(it.category, []);
+    map.get(it.category).push(it);
+  }
+  return Array.from(map.entries()).filter(([, list]) => list.length > 0);
+});
+
+const failedResults = computed(() => (job.value.results || []).filter(r => !r.ok));
+const progressPct = computed(() => job.value.total > 0 ? Math.round((job.value.completed / job.value.total) * 100) : 0);
+
+function onLiveEventRefresh(e) {
+  const targets = e?.detail?.refreshTargets;
+  if (Array.isArray(targets) && targets.includes('companions')) {
+    loadState();
+  }
+}
+
+onMounted(() => {
+  loadState();
+  window.addEventListener('ucc-live-event', onLiveEventRefresh);
+});
+onUnmounted(() => {
+  stopPolling();
+  window.removeEventListener('ucc-live-event', onLiveEventRefresh);
+});
+</script>
+
+<template>
+  <div class="card accent-cyan" style="margin-bottom:16px;">
+    <div class="card-title">
+      <span>Companion Setup Hub (Auto-Installer &amp; Quick Launcher)</span>
+      <div class="btn-row" style="gap:6px;">
+        <span v-if="state" class="badge" :class="state.installedCount === state.totalCount ? 'badge-emerald' : 'badge-cyan'">
+          {{ state.installedCount }} / {{ state.totalCount }} Installed
+        </span>
+        <span v-if="state" class="badge badge-gold">
+          {{ state.bundledScriptsCount }} Bundled Scripts
+        </span>
+        <button
+          v-if="state"
+          class="btn btn-sm btn-teal"
+          :disabled="autoConfigAllBusy || job.running"
+          title="Auto-configure mpv 4K HDR shaders, qBittorrent WebUI+No-Seed, Ludusavi Save Vault, HWiNFO Shared Memory & RTSS"
+          @click="autoConfigureAllInstalled"
+        >
+          <BreezeIcon name="zap" :size="12" /> {{ autoConfigAllBusy ? 'Configuring…' : 'Auto-Configure & Connect All' }}
+        </button>
+        <button
+          v-if="selectedToolIds.length > 0"
+          class="btn btn-sm btn-lime"
+          :disabled="job.running"
+          @click="installBatchIds(selectedToolIds)"
+        >
+          Install Selected ({{ selectedToolIds.length }})
+        </button>
+        <button
+          v-if="state && (state.updatesAvailableCount || 0) > 0"
+          class="btn btn-sm btn-indigo"
+          :disabled="job.running"
+          @click="updateInstalledTools([])"
+          title="Runs winget upgrade on all outdated companion tools"
+        >
+          Update Outdated ({{ state.updatesAvailableCount }})
+        </button>
+        <span
+          v-else-if="state && state.installedCount > 0"
+          class="badge badge-emerald"
+          title="Verified against WinGet — 0 pending companion updates"
+        >
+          All Up to Date ✓
+        </span>
+        <button
+          v-if="state && state.missingCount > 0"
+          class="btn btn-sm btn-emerald"
+          :disabled="job.running"
+          @click="installAllMissing"
+        >
+          {{ job.running ? `Installing (${job.completed}/${job.total})…` : `Install All Missing (${state.missingCount})` }}
+        </button>
+        <button class="btn btn-sm btn-cyan" :disabled="loading" @click="loadState(true)">
+          <BreezeIcon name="refresh" :size="12" /> {{ loading ? 'Checking…' : 'Check Updates / Rescan' }}
+        </button>
+      </div>
+    </div>
+    <div class="card-sub">
+      Runs <code>winget.exe</code> directly with live in-app progress, automatically configures newly installed tools (<code>mpv</code> GPU-tier-matched shaders &amp; <code>mpv.conf</code>, <code>qBittorrent</code> WebUI + Zero-Seed, <code>Ludusavi</code> Save Vault, <code>RTSS</code> tray start, and <code>llama.cpp</code> multi-release Vulkan/CUDA downloads), refreshes <code>pc-profile.json</code> with zero restart, and shows live connection status on every tool.
+    </div>
+
+    <!-- Configurable Hardware-Matched mpv Cinema Quality Tier Selector -->
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:7px 10px;border-radius:8px;background:var(--surface-subtle);border:1px solid var(--border-subtle);margin-bottom:10px;">
+      <span style="font-size:11.3px;color:var(--text-muted);">
+        <strong style="color:var(--text-main);">mpv Cinema Quality Preset:</strong> Auto-matched to GPU VRAM (change anytime, backs up prior <code>mpv.conf</code>):
+      </span>
+      <div class="btn-row" style="gap:5px;">
+        <button class="btn btn-sm btn-emerald" :disabled="autoConfigAllBusy" @click="applyMpvTier('auto')">Auto-Match My GPU</button>
+        <button class="btn btn-sm btn-copper" :disabled="autoConfigAllBusy" @click="applyMpvTier('ultra')">Ultra Neural (10+ GB)</button>
+        <button class="btn btn-sm btn-cyan" :disabled="autoConfigAllBusy" @click="applyMpvTier('balanced')">Balanced (6–9 GB)</button>
+        <button class="btn btn-sm btn-teal" :disabled="autoConfigAllBusy" @click="applyMpvTier('smooth_laptop')">Smooth Laptop / iGPU</button>
+      </div>
+    </div>
+
+    <!-- 4 Curated 1-Click Friend Starter Packs -->
+    <div v-if="state?.starterPacks?.length" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:12px;">
+      <div
+        v-for="pack in state.starterPacks"
+        :key="pack.id"
+        style="padding:9px 11px;border-radius:8px;background:var(--surface-row);border:1px solid var(--border-subtle);display:flex;flex-direction:column;justify-content:space-between;gap:6px;"
+      >
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong style="font-size:12px;color:var(--text-main);">{{ pack.name }}</strong>
+            <span class="badge" :class="pack.allReady ? 'badge-emerald' : 'badge-cyan'" style="font-size:10px;">
+              {{ pack.installedCount }}/{{ pack.totalCount }}
+            </span>
+          </div>
+          <div style="font-size:10.8px;color:var(--text-muted);margin-top:3px;line-height:1.35;">{{ pack.description }}</div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-size:10.2px;color:var(--text-dim);">{{ pack.badge }}</span>
+          <button
+            class="btn btn-sm"
+            :class="pack.allReady ? 'btn-teal' : 'btn-emerald'"
+            :disabled="job.running"
+            style="padding:2px 8px;font-size:10.8px;"
+            @click="installStarterPack(pack)"
+          >
+            {{ pack.missingCount > 0 ? `1-Click Install (${pack.missingCount})` : (pack.needsConfigCount > 0 ? `Auto-Config (${pack.needsConfigCount})` : 'Ready ✓ Sync') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Install Queue / Progress / Error Log -->
+    <div v-if="job.running || (job.logs && job.logs.length > 0)" class="job-panel" :class="{ running: job.running }">
+      <div class="job-head">
+        <strong>
+          <template v-if="job.running">Installing {{ job.currentTool }} ({{ job.completed }} / {{ job.total }})</template>
+          <template v-else>Last Setup Run ({{ job.results?.filter(r => r.ok).length || 0 }} succeeded, {{ failedResults.length }} failed)</template>
+        </strong>
+        <span v-if="job.running" class="badge badge-cyan">{{ progressPct }}%</span>
+        <button v-else class="btn btn-sm btn-rose" style="padding:1px 7px;font-size:10.5px;" @click="job.logs = []; job.results = []">Dismiss</button>
+      </div>
+      <div v-if="job.running" class="bar-track" style="margin:6px 0 8px;">
+        <div class="bar-fill" :style="{ width: Math.max(4, progressPct) + '%' }"></div>
+      </div>
+      <div v-if="failedResults.length" class="fail-list">
+        <div v-for="fr in failedResults" :key="fr.id" class="fail-row">
+          <span><strong>{{ fr.name }}:</strong> {{ fr.message }}</span>
+          <button v-if="fr.officialUrl" class="btn btn-sm btn-cyan" style="padding:1px 7px;font-size:10.5px;" @click="openExternalUrl(fr.officialUrl)">Official Page</button>
+        </div>
+      </div>
+      <pre class="job-log">{{ (job.logs || []).slice(-10).join('\n') }}</pre>
+    </div>
+
+    <div v-if="!state" style="font-size:12px;color:var(--text-muted);padding:6px 0;">
+      Scanning installed companion tools…
+    </div>
+
+    <div v-else class="setup-groups">
+      <div v-for="[cat, list] in grouped" :key="cat" class="setup-group">
+        <div class="setup-group-title">
+          <span>{{ cat }}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button
+              v-if="list.some(x => !x.installed)"
+              class="btn btn-sm btn-cyan"
+              style="padding:1px 7px;font-size:10px;"
+              :disabled="job.running"
+              @click="installBatchIds(list.filter(x => !x.installed).map(x => x.id))"
+            >
+              Install {{ cat }} Missing ({{ list.filter(x => !x.installed).length }})
+            </button>
+            <span class="setup-group-cnt">{{ list.filter(x => x.installed).length }}/{{ list.length }}</span>
+          </div>
+        </div>
+        <div class="setup-grid">
+          <div v-for="item in list" :key="item.id" class="setup-row" :class="{ installed: item.installed, active: job.running && job.currentId === item.id }">
+            <div style="min-width:0;display:flex;align-items:flex-start;gap:7px;">
+              <input v-if="!item.installed" type="checkbox" :checked="selectedToolIds.includes(item.id)" @change="toggleToolSelect(item.id)" style="margin-top:3px;" />
+              <div style="min-width:0;">
+                <div class="setup-name">
+                  <span>{{ item.name }}</span>
+                  <span v-if="item.installed && item.installedVersion && !item.updateAvailable" class="badge badge-cyan" style="font-size:9.8px;padding:1px 5px;">v{{ item.installedVersion.replace(/^v/i, '') }}</span>
+                  <span v-if="item.installed && item.updateAvailable" class="badge badge-gold" style="font-size:9.8px;padding:1px 6px;">
+                    v{{ (item.installedVersion || '?').replace(/^v/i, '') }} → v{{ (item.availableVersion || 'New').replace(/^v/i, '') }}
+                  </span>
+                  <span v-if="item.installed && item.configured" class="badge badge-emerald" style="font-size:10px;padding:1px 6px;">{{ item.configStatus || 'Installed' }}</span>
+                  <span v-else-if="item.installed && !item.configured" class="badge badge-amber" style="font-size:10px;padding:1px 6px;">{{ item.configStatus || 'Needs Config' }}</span>
+                </div>
+                <div class="setup-desc">{{ item.description }}</div>
+              </div>
+            </div>
+            <div class="setup-actions">
+              <template v-if="!item.installed">
+                <button
+                  class="btn btn-sm btn-cyan"
+                  :disabled="job.running"
+                  @click="installTool(item)"
+                >
+                  {{ job.running && job.currentId === item.id ? 'Installing…' : methodLabel(item) }}
+                </button>
+              </template>
+              <template v-else>
+                <div class="btn-row" style="gap:4px;">
+                  <button
+                    v-if="item.configAction"
+                    class="btn btn-sm"
+                    :class="item.configured ? 'btn-teal' : 'btn-amber'"
+                    style="padding:3px 7px;font-size:10.5px;"
+                    :disabled="configBusyId === item.id || job.running"
+                    @click="configureTool(item)"
+                  >
+                    {{ configBusyId === item.id ? '…' : (item.configured ? 'Re-Cfg' : 'Configure') }}
+                  </button>
+                  <button
+                    v-if="item.updateAvailable"
+                    class="btn btn-sm btn-indigo"
+                    style="padding:3px 8px;font-size:10.5px;"
+                    :disabled="job.running"
+                    :title="`Upgrade ${item.name} to ${item.availableVersion || 'latest version'} via winget upgrade`"
+                    @click="updateInstalledTools([item.id])"
+                  >Update</button>
+                  <button
+                    class="btn btn-sm btn-emerald"
+                    style="padding:3px 8px;font-size:10.5px;"
+                    @click="launchCompanion(item, item.isCliOnly)"
+                  >
+                    {{ item.isCliOnly ? 'CLI' : 'Open' }}
+                  </button>
+                  <button
+                    v-if="!item.isCliOnly"
+                    class="btn btn-sm btn-cyan"
+                    style="padding:3px 6px;"
+                    title="Open install folder"
+                    @click="launchCompanion(item, true)"
+                  >
+                    <BreezeIcon name="folder" :size="11" />
+                  </button>
+                  <button
+                    v-if="item.installMethod === 'winget'"
+                    class="btn btn-sm btn-rose"
+                    style="padding:3px 6px;"
+                    :disabled="configBusyId === item.id || job.running"
+                    title="Uninstall this companion via winget"
+                    @click="uninstallTool(item)"
+                  >
+                    <BreezeIcon name="trash" :size="11" />
+                  </button>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.job-panel {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+}
+.job-panel.running {
+  border-color: rgba(61, 174, 233, 0.45);
+}
+.job-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-main);
+  margin-bottom: 4px;
+}
+.fail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 6px;
+}
+.fail-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-rose);
+  background: rgba(218, 68, 83, 0.08);
+  border: 1px solid rgba(218, 68, 83, 0.28);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.job-log {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 130px;
+  overflow-y: auto;
+}
+.setup-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.setup-group-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+.setup-group-cnt {
+  color: var(--text-cyan);
+  font-variant-numeric: tabular-nums;
+}
+.setup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));
+  gap: 8px;
+}
+.setup-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface-row);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.setup-row.installed {
+  border-color: rgba(39, 174, 96, 0.28);
+}
+.setup-row.active {
+  border-color: rgba(61, 174, 233, 0.6);
+}
+.setup-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  flex-wrap: wrap;
+}
+.setup-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.setup-actions {
+  flex-shrink: 0;
+}
+</style>

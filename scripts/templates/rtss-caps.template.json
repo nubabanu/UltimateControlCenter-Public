@@ -1,0 +1,859 @@
+{
+  "schema": 1,
+  "description": "RTSS frame-rate limit per game and display mode, applied by Set-RtssCaps.ps1 (same folder) through the scheduled task GameTools-RtssCaps. Convention: 230 / 460 / 116 (about 4 percent under the refresh rate), lowered to the game\u0027s own safe maximum where that is smaller; games locked at 60 stay at 60. A limit that is none of the three values or an alsoKnown value counts as customised and is left alone. File = exe name \u002B .cfg in the RTSS Profiles folder; a missing file is created as a copy of the Global profile. To add a game: add a block here (this folder needs admin rights to save), then run Match-GamesToDisplay.ps1.",
+  "caps": [
+    {
+      "file": "swfoc.exe.cfg",
+      "game": "Star Wars: Empire at War - Forces of Corruption",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (main session, suggested by res4k2): no limiter; measured 704 fps uncapped at its start test, 87 % of frames never shown."
+    },
+    {
+      "file": "sweaw.exe.cfg",
+      "game": "Star Wars: Empire at War",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (main session): same engine as Forces of Corruption."
+    },
+    {
+      "file": "DOOMEternalx64vk.exe.cfg",
+      "game": "DOOM Eternal",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "No persistent in-game limiter. Engine cap 1000 FPS, no physics coupling (PCGamingWiki)."
+    },
+    {
+      "file": "Dusk.exe.cfg",
+      "game": "DUSK and DUSK HD",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        460,
+        470,
+        477,
+        480
+      ],
+      "why": "Uncapped in the two monitor modes on the owner\u0027s request, 2026-11-30 (0 = no limit; was 230 / 460); the TV keeps 116. Runs uncapped; PCGamingWiki advises against the in-game limiter and names the driver limiter or RTSS."
+    },
+    {
+      "file": "ULTRAKILL.exe.cfg",
+      "game": "ULTRAKILL",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        460,
+        470,
+        477,
+        480
+      ],
+      "why": "Uncapped in the two monitor modes on the owner\u0027s request, 2026-11-30 (0 = no limit; was 230 / 460); the TV keeps 116. Added 2026-11-30. Fast shooter; its own frame limit is a menu setting. An external cap is harmless if the game limits itself lower."
+    },
+    {
+      "file": "Metal.exe.cfg",
+      "game": "Metal: Hellsinger",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30. FPSTarget is -1 (no cap) and V-Sync is off in its settings file."
+    },
+    {
+      "file": "crueltysquad.exe.cfg",
+      "game": "Cruelty Squad",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "No limiter and no V-Sync option in the game (PCGamingWiki)."
+    },
+    {
+      "file": "SniperElite4_DX11.exe.cfg",
+      "game": "Sniper Elite 4 (DX11)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "The game has no frame cap (PCGamingWiki); V-Sync off, borderless."
+    },
+    {
+      "file": "SniperElite4_DX12.exe.cfg",
+      "game": "Sniper Elite 4 (DX12)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Same game, second executable."
+    },
+    {
+      "file": "THUMPER_win8.exe.cfg",
+      "game": "Thumper (DX11)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "No frame cap (PCGamingWiki); stored setting is FRAME_RATE_UNCAPPED."
+    },
+    {
+      "file": "THUMPER_dx9.exe.cfg",
+      "game": "Thumper (DX9 legacy exe)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30. Second launch entry of Thumper."
+    },
+    {
+      "file": "Void Bastards.exe.cfg",
+      "game": "Void Bastards",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30. Uncapped frame rate (PCGamingWiki); research advice: V-Sync off plus an external cap."
+    },
+    {
+      "file": "Hollow Knight Silksong.exe.cfg",
+      "game": "Hollow Knight: Silksong",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30. V-Sync is on by default (the game then sits exactly at the refresh rate) and its own frame-cap list ends at 240; the outside cap keeps it just under the refresh rate in every mode."
+    },
+    {
+      "file": "hollow_knight.exe.cfg",
+      "game": "Hollow Knight",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (agent library480; game was still downloading, exe name from Steam\u0027s app information). The game\u0027s own cap is about 400 or off."
+    },
+    {
+      "file": "DevilMayCry5.exe.cfg",
+      "game": "Devil May Cry 5",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (agent library480; game was still downloading, exe name from Steam\u0027s app information). In-game frame rate is only Variable (no cap) or 60 (PCGamingWiki)."
+    },
+    {
+      "file": "dd.exe.cfg",
+      "game": "Devil Daggers",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (agent library480; game was still downloading, exe name from Steam\u0027s app information). Its max-FPS slider (60 to 5000) is stored in a binary config and cannot follow the mode."
+    },
+    {
+      "file": "hyperdemon.exe.cfg",
+      "game": "HYPER DEMON",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (agent library480; game was still downloading, exe name from Steam\u0027s app information). Same developer as Devil Daggers, binary config."
+    },
+    {
+      "file": "aimlab_tb.exe.cfg",
+      "game": "Aimlabs",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 300,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240
+      ],
+      "why": "Added 2026-11-30 (agent library480; game was still downloading, exe name from Steam\u0027s app information). The game caps itself at 300 FPS (PCGamingWiki), so the 480 Hz mode needs nothing lower."
+    },
+    {
+      "file": "DDDA.exe.cfg",
+      "game": "Dragon\u0027s Dogma: Dark Arisen",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        150,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 on request of agent fpsunlock: DDDAFix raises the game\u0027s Variable cap from 150 to 1000 FPS, so the game has no usable limiter of its own. Nothing documented above 150 FPS: if something misbehaves, set all three to 150 (116 on the TV)."
+    },
+    {
+      "file": "PlagueProject-Win64-Shipping.exe.cfg",
+      "game": "Thymesia",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        144,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-11-30 (suggestion of agent fpsunlock). The game\u0027s own limit stays at its top menu step 144 (116 on the TV), so this row changes nothing until Unlimited is picked in the game\u0027s menu; from then on this limit keeps the game just under the refresh rate."
+    },
+    {
+      "file": "StormGame-Win64-Shipping.exe.cfg",
+      "game": "Bulletstorm: Full Clip Edition",
+      "limits": {
+        "4K240": 144,
+        "FHD480": 144,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120
+      ],
+      "why": "Added 2026-11-30. Movement drifts above 144 FPS (PCGamingWiki); the game has no user config yet to hold its own cap."
+    },
+    {
+      "file": "LEGOLCUR_DX11.exe.cfg",
+      "game": "LEGO City Undercover",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 230,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240
+      ],
+      "why": "Added 2026-11-30. The game is started with MAXFPS 240 (Playnite play action); this keeps it inside the refresh range on the 120 Hz TV as well. Nothing is documented above 240 FPS, so the 480 Hz mode stays at 230."
+    },
+    {
+      "file": "LEGOLCU_DX11.exe.cfg",
+      "game": "LEGO City Undercover (second exe name)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 230,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240
+      ],
+      "why": "Added 2026-11-30. Same game."
+    },
+    {
+      "file": "Drop-Win64-Shipping.exe.cfg",
+      "game": "Gravitas",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Uncapped since the 62 FPS smoothing cap was removed. Nothing documented above 240 FPS: if it misbehaves in the 480 Hz mode, set FHD480 to 230."
+    },
+    {
+      "file": "Exocolonist.exe.cfg",
+      "game": "I Was a Teenage Exocolonist",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "V-Sync off, no limiter. Nothing documented above 240 FPS: if it misbehaves in the 480 Hz mode, set FHD480 to 230."
+    },
+    {
+      "file": "Dig2.exe.cfg",
+      "game": "SteamWorld Dig 2",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "V-Sync off, no limiter. Own engine, nothing documented above 240 FPS: if it misbehaves in the 480 Hz mode, set FHD480 to 230."
+    },
+    {
+      "file": "pipepushparadise.exe.cfg",
+      "game": "Pipe Push Paradise",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "V-Sync off, no limiter. Nothing documented above 240 FPS: if it misbehaves in the 480 Hz mode, set FHD480 to 230."
+    },
+    {
+      "file": "Retrowave.exe.cfg",
+      "game": "Retrowave",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Launcher V-Sync off, no limiter. Nothing documented above 240 FPS: if it misbehaves in the 480 Hz mode, set FHD480 to 230."
+    },
+    {
+      "file": "WatchDogs2.exe.cfg",
+      "game": "Watch_Dogs 2",
+      "limits": {
+        "4K240": 120,
+        "FHD480": 120,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117
+      ],
+      "why": "Physics built for 60 FPS, ragdoll glitches at clearly higher rates; research cap 120 (PCGamingWiki)."
+    },
+    {
+      "file": "mgsvtpp.exe.cfg",
+      "game": "Metal Gear Solid V: The Phantom Pain",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Changed 2026-11-30 on request of agent fpsunlock: MGSVFix removed the 60 FPS cap and names no upper limit for The Phantom Pain (the earlier research had suggested 120). Not verified above 240 FPS: if the 480 Hz mode shows physics oddities, set FHD480 to 230."
+    },
+    {
+      "file": "CastlevaniaLoSUE.exe.cfg",
+      "game": "Castlevania: Lords of Shadow - Ultimate Edition",
+      "limits": {
+        "4K240": 120,
+        "FHD480": 120,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117
+      ],
+      "why": "120 FPS is the highest rate documented as supported (PCGamingWiki)."
+    },
+    {
+      "file": "NNT.exe.cfg",
+      "game": "Oddworld: New \u0027n\u0027 Tasty",
+      "limits": {
+        "4K240": 120,
+        "FHD480": 120,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117
+      ],
+      "why": "Correct gameplay documented only up to 120 FPS. Not installed at the moment."
+    },
+    {
+      "file": "DaveTheDiver.exe.cfg",
+      "game": "DAVE THE DIVER",
+      "limits": {
+        "4K240": 50,
+        "FHD480": 50,
+        "TV120": 50
+      },
+      "alsoKnown": [
+        60
+      ],
+      "why": "Added 2026-11-30 (main session, from definitive-r3): PCGamingWiki \u0027Smoothness fix\u0027: the game updates at 50 Hz but is hard-capped at 60 FPS, which makes scrolling judder; a 50 FPS limit shows every update exactly once (100/200 cannot be reached). 50 is inside the variable-refresh range of the monitor and the TV."
+    },
+    {
+      "file": "game.exe.cfg",
+      "game": "Castlevania Advance Collection, Contra Anniversary Collection (also any other game.exe)",
+      "limits": {
+        "4K240": 60,
+        "FHD480": 60,
+        "TV120": 60
+      },
+      "why": "Emulator speed follows the presented frames; must stay at 60."
+    },
+    {
+      "file": "SkyrimSE.exe.cfg",
+      "game": "Skyrim Special Edition",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 230,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        60,
+        117,
+        120,
+        237,
+        240
+      ],
+      "why": "SSE Display Tweaks (start-tested 2026-11-30 07:25 and 08:21 through skse64_loader.exe -forcesteamloader) fixes the physics above 60; its own FramerateLimit is 230. 230 also in the 480 Hz mode (CPU-bound game). Back to 60/60/60 if Skyrim is started without the loader."
+    },
+    {
+      "file": "sonic2app.exe.cfg",
+      "game": "Sonic Adventure 2",
+      "limits": {
+        "4K240": 60,
+        "FHD480": 60,
+        "TV120": 60
+      },
+      "why": "Game speed is tied to 60 FPS."
+    },
+    {
+      "file": "manhunt.exe.cfg",
+      "game": "Manhunt",
+      "limits": {
+        "4K240": 60,
+        "FHD480": 60,
+        "TV120": 60
+      },
+      "why": "AI glitches above 60 FPS."
+    },
+    {
+      "file": "b1-Win64-Shipping.exe.cfg",
+      "game": "Black Myth: Wukong",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: hardware-level RTSS VRR frame pacing alongside GameUserSettings.ini FrameRateLimit."
+    },
+    {
+      "file": "BeamNG.drive.x64.exe.cfg",
+      "game": "BeamNG.drive",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        117,
+        120,
+        237,
+        240,
+        470,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: VRR frame cap across Desk 4K 240 Hz, FHD 480 Hz, and Couch LG TV 4K 120 Hz."
+    },
+    {
+      "file": "LOP-Win64-Shipping.exe.cfg",
+      "game": "Lies of P",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: dynamic VRR cap across 4K240 / FHD480 / TV120."
+    },
+    {
+      "file": "HellIsUs-Win64-Shipping.exe.cfg",
+      "game": "Hell is Us",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: prevents 300 FPS menu/gameplay overshoot outside VRR ceiling."
+    },
+    {
+      "file": "LOTF2-Win64-Shipping.exe.cfg",
+      "game": "Lords of the Fallen (2023)",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: UE5 dynamic VRR cap."
+    },
+    {
+      "file": "NieR Replicant ver.1.22474487139.exe.cfg",
+      "game": "NieR Replicant ver.1.22474487139",
+      "limits": {
+        "4K240": 120,
+        "FHD480": 120,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: NieR Replicant game speed/physics safe ceiling (\u003C=120 FPS)."
+    },
+    {
+      "file": "P5R.exe.cfg",
+      "game": "Persona 5 Royal",
+      "limits": {
+        "4K240": 120,
+        "FHD480": 120,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: Persona 5 Royal engine ceiling (120 FPS max; 116 FPS on 120 Hz TV VRR)."
+    },
+    {
+      "file": "GTAIV.exe.cfg",
+      "game": "Grand Theft Auto IV: The Complete Edition",
+      "limits": {
+        "4K240": 116,
+        "FHD480": 116,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        60,
+        116,
+        117,
+        120,
+        230,
+        237,
+        240,
+        300,
+        460,
+        477,
+        480
+      ],
+      "why": "Added 2026-12-19: GTA IV bike/helicopter/final-mission QTE physics break above ~120 FPS."
+    },
+    {
+      "file": "STRAFTAT.exe.cfg",
+      "game": "STRAFTAT",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "alsoKnown": [
+        0,
+        116,
+        230,
+        460
+      ]
+    },
+    {
+      "file": "SOR4.exe.cfg",
+      "game": "Streets of Rage 4",
+      "limits": {
+        "4K240": 230,
+        "FHD480": 460,
+        "TV120": 116
+      },
+      "why": "Configured in Ultimate Control Center"
+    }
+  ]
+}

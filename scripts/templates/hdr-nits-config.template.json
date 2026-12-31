@@ -1,0 +1,10 @@
+{
+    "AutoHdrGuardOnBoot":  true,
+    "AutoSyncOnDisplaySwitch":  true,
+    "Desk32PeakNits":  1200,
+    "Desk480PeakNits":  500,
+    "Tv48PeakNits":  800,
+    "LastSyncedTarget":  "32\" XG32UCWMG 4K 240Hz (Gaming HDR) (1200 nits)",
+    "LastSyncedAt":  "2026-12-23 14:20",
+    "LastSyncedFileCount":  0
+}

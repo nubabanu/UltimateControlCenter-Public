@@ -1,0 +1,26 @@
+{
+  "name": "ultimate-control-center-ui",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "eslint src --max-warnings=999",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "echarts": "^6.1.0",
+    "livekit-client": "^2.26.3",
+    "vue": "^3.5.48"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.66.1",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "eslint": "^10.17.0",
+    "eslint-plugin-vue": "^10.14.0",
+    "globals": "^17.15.1",
+    "vite": "^8.4.6"
+  }
+}

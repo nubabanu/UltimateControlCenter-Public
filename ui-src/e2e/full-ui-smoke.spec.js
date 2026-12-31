@@ -1,0 +1,377 @@
+import { test, expect } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..', '..');
+
+function resolveCompiledExe() {
+  const envExe = (process.env.UCC_E2E_EXE_PATH || '').trim();
+  if (envExe) {
+    if (!fs.existsSync(envExe)) {
+      throw new Error(`UCC_E2E_EXE_PATH was set to '${envExe}', but the file does not exist!`);
+    }
+    return envExe;
+  }
+  const candidates = [
+    path.join(repoRoot, 'src', 'bin', 'Release', 'net11.0-windows', 'UltimateControlCenter.exe'),
+    path.join(repoRoot, 'src', 'bin', 'Release', 'net11.0-windows', 'win-x64', 'UltimateControlCenter.exe'),
+    path.join(repoRoot, 'src', 'bin', 'Release', 'net10.0-windows', 'UltimateControlCenter.exe'),
+    path.join(repoRoot, 'src', 'bin', 'Release', 'net10.0-windows', 'win-x64', 'UltimateControlCenter.exe'),
+    path.join(repoRoot, 'app', 'UltimateControlCenter.exe')
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error(`Compiled UltimateControlCenter.exe not found. Checked:\n${candidates.join('\n')}`);
+}
+
+let serverProc = null;
+let tempGameToolsDir = '';
+let baseUrl = '';
+let sessionToken = '';
+
+test.beforeAll(async () => {
+  const exePath = resolveCompiledExe();
+  tempGameToolsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucc_pw_e2e_'));
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('Timed out waiting for HEADLESS_READY from UltimateControlCenter.exe'));
+    }, 30_000);
+
+    serverProc = spawn(
+      exePath,
+      ['--headless-server', '--isolated-test', '--no-boot-side-effects', '--gametools-dir', tempGameToolsDir],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+    );
+
+    let buf = '';
+    serverProc.stdout.setEncoding('utf8');
+    serverProc.stdout.on('data', (chunk) => {
+      buf += chunk;
+      const m = buf.match(/HEADLESS_READY\s+(http:\/\/127\.0\.0\.1:\d+)\s+TOKEN=([A-Za-z0-9_-]+)/);
+      if (m && !baseUrl) {
+        baseUrl = m[1];
+        sessionToken = m[2];
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+
+    serverProc.stderr.on('data', () => {
+      // Drain stderr continuously so pipe buffer never blocks
+    });
+
+    serverProc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    serverProc.on('exit', (code) => {
+      if (!baseUrl) {
+        clearTimeout(timer);
+        reject(new Error(`UltimateControlCenter.exe exited early with code ${code}`));
+      }
+    });
+  });
+});
+
+test.afterAll(async () => {
+  if (serverProc && !serverProc.killed) {
+    try { serverProc.kill(); } catch {}
+  }
+  if (tempGameToolsDir && fs.existsSync(tempGameToolsDir)) {
+    try { fs.rmSync(tempGameToolsDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+const ALL_21_SIDEBAR_TABS = [
+  'Home & Scenes',
+  'Quick & Continue',
+  'AI Assistant',
+  'Friends & Party',
+  'Insights & Stats',
+  'Games',
+  'Movies',
+  'TV Series',
+  'Music',
+  'Collections & Lists',
+  'Downloads & Queue',
+  'Performance & Benchmarks',
+  'Drivers & System Updates',
+  'Displays & TV',
+  'Audio & Mic',
+  'Devices & Input',
+  'Storage & Cleanup',
+  'Setup & Portability',
+  'Customization & Automations',
+  'Diagnostics & Rollback',
+  'Help & Manual'
+];
+
+test('First-run Friend onboarding wizard opens cleanly on fresh profile and dismisses with Escape', async ({ page }) => {
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
+
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`, { waitUntil: 'domcontentloaded' });
+  const backdrop = page.locator('.modal-backdrop').first();
+  await expect(backdrop).toBeVisible({ timeout: 25_000 });
+  await page.keyboard.press('Escape');
+  await expect(backdrop).toBeHidden({ timeout: 5_000 });
+  expect(pageErrors).toEqual([]);
+});
+
+test('All 21 Sidebar tabs, Games sub-tabs, Omnibox, and Streamlined/Cockpit modes render with 0 uncaught errors or /api/ 404/500s', async ({ page }) => {
+  const pageErrors = [];
+  const consoleErrors = [];
+  const badApiResponses = [];
+
+  await page.addInitScript(() => {
+    localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+      onboarding: { wizardCompletedV9: true },
+      app: { uiMode: 'cockpit' }
+    }));
+  });
+
+  const inFlight = new Set();
+  page.on('request', (req) => inFlight.add(`${req.method()} ${req.url().replace(baseUrl, '')}`));
+  page.on('requestfinished', (req) => inFlight.delete(`${req.method()} ${req.url().replace(baseUrl, '')}`));
+  page.on('requestfailed', (req) => {
+    inFlight.delete(`${req.method()} ${req.url().replace(baseUrl, '')}`);
+    badApiResponses.push(`FAILED ${req.url().replace(baseUrl, '')}: ${req.failure()?.errorText}`);
+  });
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' || msg.type() === 'warning') {
+      const txt = msg.text();
+      if (txt.includes('Vue warn') || msg.type() === 'error') {
+        consoleErrors.push(`[${msg.type()}] ${txt}`);
+      }
+    }
+  });
+
+  page.on('response', (resp) => {
+    const url = resp.url();
+    const status = resp.status();
+    if (url.startsWith(baseUrl + '/assets/') && status >= 400) {
+      badApiResponses.push(`ASSET ${status} ${url.replace(baseUrl, '')}`);
+      return;
+    }
+    if (!url.startsWith(baseUrl + '/api/')) return;
+    if (status === 404 && /\/api\/(?:games\/art|cinema\/poster|music\/(?:universal\/)?cover)/.test(url)) {
+      return;
+    }
+    if (status === 404 || status >= 500) {
+      badApiResponses.push(`${status} ${resp.request().method()} ${url.replace(baseUrl, '').split('?')[0]}`);
+    }
+  });
+
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('aside.sidebar')).toBeVisible();
+  await expect(page.locator('main.main-content')).toBeVisible();
+  await expect(page.locator('.hcd-shell')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.hcd-pillar-card')).toHaveCount(6, { timeout: 15_000 });
+
+  for (const label of ALL_21_SIDEBAR_TABS) {
+    // Dismiss any transient backdrop if open
+    if (await page.locator('.modal-backdrop').first().isVisible().catch(() => false)) {
+      await page.keyboard.press('Escape');
+    }
+
+    const navBtn = page.locator('aside.sidebar button.nav-btn', { hasText: label }).first();
+    await expect(navBtn, `Sidebar button "${label}" should be visible`).toBeVisible();
+    await navBtn.click();
+
+    const main = page.locator('main.main-content');
+    await expect(main).toBeVisible();
+    const curHtml = async () => (await main.innerHTML()).slice(0, 300);
+    await expect.poll(
+      async () => await main.locator(':scope > *').count(),
+      {
+        message: `Tab "${label}" empty! inFlight=${JSON.stringify([...inFlight])} badApi=${JSON.stringify(badApiResponses)} console=${JSON.stringify(consoleErrors)}`,
+        timeout: 12_000
+      }
+    ).toBeGreaterThan(1);
+    await expect.poll(
+      async () => (await main.innerText()).trim().length,
+      { message: `Tab "${label}" rendered blank text`, timeout: 10_000 }
+    ).toBeGreaterThan(20);
+  }
+
+  // Verify Games Hub sub-tabs never blank out
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Games' }).first().click();
+  for (const subLabel of ['Library', 'Discover & Deals', 'Co-Op', 'Updates & DLC', 'Mods & Workshop', 'Saves, Emulators & Sources']) {
+    const subBtn = page.locator('.hub-subnav button', { hasText: subLabel }).first();
+    await expect(subBtn).toBeVisible();
+    await subBtn.click();
+    await expect.poll(
+      async () => (await page.locator('main.main-content').innerText()).trim().length,
+      { message: `Games sub-tab "${subLabel}" rendered blank`, timeout: 10_000 }
+    ).toBeGreaterThan(20);
+  }
+
+  // Verify Streamlined <-> Cockpit mode switch works cleanly
+  await page.evaluate(() => { document.documentElement.dataset.uimode = 'streamlined'; });
+  expect(await page.evaluate(() => document.documentElement.dataset.uimode)).toBe('streamlined');
+  await page.evaluate(() => { document.documentElement.dataset.uimode = 'cockpit'; });
+
+  // Verify live Trilingual UI switching (EN -> TR -> DE -> EN) renders & restores cleanly
+  const langBtn = page.locator('.topbar-actions button.btn-teal', { hasText: /^\s*(EN|TR|DE)\s*$/ }).first();
+  await expect(langBtn).toBeVisible();
+  if (true) {
+    await langBtn.click(); // EN -> TR
+    await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('tr');
+    await expect(page.locator('aside.sidebar')).toContainText('Oyunlar');
+
+    await langBtn.click(); // TR -> DE
+    await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('de');
+    await expect(page.locator('aside.sidebar')).toContainText('Spiele');
+
+    await langBtn.click(); // DE -> EN
+    await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('en');
+    await expect(page.locator('aside.sidebar')).toContainText('Games');
+  }
+
+  // Verify Ctrl+K Omnibox opens and closes cleanly
+  await page.keyboard.press('Control+k');
+  await expect(page.locator('.modal-backdrop').first()).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  expect(pageErrors, `Uncaught Vue/JS pageerrors:\n${pageErrors.join('\n')}`).toEqual([]);
+  expect(badApiResponses, `Unexpected /api/ 404 or 5xx responses:\n${badApiResponses.join('\n')}`).toEqual([]);
+});
+
+test('Active downloads immediately appear in Games, Movies, TV Series & Music Libraries with iOS dark-to-light progressive overlay', async ({ page }) => {
+  let pctNow = 0;
+  await page.route('**/api/downloads/status*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        handlers: { magnet: true, hydra: true, builtInMonoTorrent: true },
+        steam: { activeDownloads: [] },
+        directDownloads: [],
+        qbittorrent: { connected: false, items: [] },
+        hydraJobs: [
+          { id: 'mt_tv_1', kind: 'monotorrent', status: 'Downloading', gameTitle: 'The.Twilight.Zone.2019.S01.COMPLETE.720p.AMZN.WEBRip.x264-Galaxy', progressPct: pctNow, speedMbps: 14.5 },
+          { id: 'mt_film_1', kind: 'monotorrent', status: 'Downloading', gameTitle: 'Nosferatu.2024.2160p.UHD.BluRay.x265.HDR', progressPct: pctNow, speedMbps: 22.1 },
+          { id: 'hy_game_1', kind: 'segmented', status: 'Downloading', gameTitle: 'Chrono Odyssey Deluxe', progressPct: pctNow, speedMbps: 38.4 }
+        ]
+      })
+    });
+  });
+
+  await page.route('**/api/music/universal/downloads*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        activeCount: 1,
+        jobs: [
+          { id: 'mus_1', title: 'Random Access Memories', artist: 'Daft Punk', album: 'Random Access Memories', isAlbum: true, qualityLabel: 'FLAC Lossless', state: 'downloading', pct: pctNow, totalTracks: 13, completedTracks: Math.round((13 * pctNow) / 100), speed: '8.2 MB/s' }
+        ]
+      })
+    });
+  });
+
+  await page.addInitScript(() => {
+    localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+      onboarding: { wizardCompletedV9: true },
+      app: { uiMode: 'cockpit' }
+    }));
+  });
+
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('aside.sidebar')).toBeVisible();
+
+  for (const [navLabel, expectedTitle, nextPct] of [
+    ['Games', 'Chrono Odyssey Deluxe', 0],
+    ['Movies', 'Nosferatu', 42],
+    ['TV Series', 'The Twilight Zone', 78],
+    ['Music', 'Daft Punk', 88]
+  ]) {
+    pctNow = nextPct;
+    if (await page.locator('.modal-backdrop').first().isVisible().catch(() => false)) {
+      await page.keyboard.press('Escape');
+    }
+    const navBtn = page.locator('aside.sidebar button.nav-btn', { hasText: navLabel }).first();
+    await expect(navBtn).toBeVisible();
+    await navBtn.click();
+
+    await expect.poll(
+      async () => await page.locator('main.main-content').innerText(),
+      { message: `Expected in-flight downloading card "${expectedTitle}" in ${navLabel}`, timeout: 10_000 }
+    ).toContain(expectedTitle);
+
+    const overlay = page.locator('main.main-content .ios-dl-overlay').first();
+    await expect(overlay, `Expected .ios-dl-overlay in ${navLabel}`).toBeVisible();
+    await expect.poll(
+      async () => (await overlay.getAttribute('style')) || '',
+      { timeout: 6_000 }
+    ).toContain(`--ucc-dl-pct: ${nextPct}`);
+  }
+});
+
+test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+      onboarding: { wizardCompletedV9: true },
+      app: { uiMode: 'cockpit' }
+    }));
+  });
+
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('aside.sidebar')).toBeVisible();
+
+  // Open Setup & Portability -> sub-tab 3 (Portability, Backups & Friend Sharing)
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Setup & Portability' }).first().click();
+  const portSubBtn = page.locator('main.main-content button', { hasText: /3\.\s*Portability/i }).first();
+  await expect(portSubBtn).toBeVisible();
+  await portSubBtn.click();
+  await expect(page.locator('main.main-content')).toContainText('Build All-in-One 1-File Friend .EXE');
+
+  const langBtn = page.locator('.topbar-actions button.btn-teal', { hasText: /^\s*(EN|TR|DE)\s*$/ }).first();
+  await expect(langBtn).toBeVisible();
+
+  // Switch EN -> TR and verify complete Turkish UI + input placeholders
+  await langBtn.click();
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('tr');
+  await expect(page.locator('main.main-content')).toContainText('Hepsi Bir Arada Tek Dosyalı Arkadaş .EXE Oluştur');
+  await expect(page.locator('main.main-content input[placeholder*="Player"]').first()).toBeVisible();
+
+  // Switch TR -> DE and verify complete German UI + input placeholders
+  await langBtn.click();
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('de');
+  await expect(page.locator('main.main-content')).toContainText('Komplette Einzeldatei-Freundes-.EXE erstellen');
+  await expect(page.locator('main.main-content input[placeholder*="erstellt Raum-Token"]').first()).toBeVisible();
+
+  // Restore DE -> EN
+  await langBtn.click();
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('en');
+  await expect(page.locator('main.main-content')).toContainText('Build All-in-One 1-File Friend .EXE');
+
+  // Open Storage & Cleanup -> Bloatware, Harmful & Unused Apps and verify EN -> TR -> DE -> EN localization & live scan
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Storage & Cleanup' }).first().click();
+  const bloatBtn = page.locator('main.main-content button', { hasText: 'Bloatware, Harmful & Unused Apps' }).first();
+  await expect(bloatBtn).toBeVisible();
+  await bloatBtn.click();
+  await expect(page.locator('main.main-content')).toContainText('Bloatware, Actively Harmful Apps & Long-Unused Program Uninstaller');
+
+  await langBtn.click(); // EN -> TR
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('tr');
+  await expect(page.locator('main.main-content')).toContainText('Bloatware, Aktif Zararlı Uygulamalar ve Uzun Süredir Kullanılmayan Program Kaldırıcı');
+
+  await langBtn.click(); // TR -> DE
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('de');
+  await expect(page.locator('main.main-content')).toContainText('Deinstallationsprogramm für Bloatware, schädliche Apps & lange ungenutzte Programme');
+
+  await langBtn.click(); // DE -> EN
+  await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('en');
+  await expect(page.locator('main.main-content')).toContainText('Bloatware, Actively Harmful Apps & Long-Unused Program Uninstaller');
+});

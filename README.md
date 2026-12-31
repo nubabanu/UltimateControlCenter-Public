@@ -1,0 +1,35 @@
+# Ultimate Control Center
+
+**Standard Edition for Windows x64** · [Download the latest release](https://github.com/nubabanu/UltimateControlCenter-Public/releases/latest) · [Report a problem](https://github.com/nubabanu/UltimateControlCenter-Public/issues)
+
+UCC brings game libraries, media playback, display switching and audio controls into one Windows desktop app. Set up a desk or couch profile, choose the right display and audio output, and open a game or film. The interface supports English, German and Turkish.
+
+## Get started
+
+1. Download the **Clean-Friend-Portable.zip** asset and **SHA256SUMS.txt** from the same release. The automatically generated source archives contain the code.
+2. In PowerShell, run `Get-FileHash .\UltimateControlCenter-*-Clean-Friend-Portable.zip -Algorithm SHA256` and compare the result with the ZIP entry in the checksum file.
+3. Extract the entire ZIP into a new writable folder and run `UltimateControlCenter.exe`. The app includes the .NET runtime and uses Microsoft Edge WebView2 for its interface. If Windows reports a security warning, stop and verify the download.
+4. Choose your library folders and devices. Review changes before applying system tuning or enabling network services.
+
+Windows sign-in startup is optional and opens Standard Edition in the system tray. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
+
+## Build from source
+
+Use Windows x64 with the .NET 11 SDK, Node.js 24 and PowerShell 7. Run these commands from the repository root.
+
+```powershell
+npm.cmd --prefix ui-src ci
+npm.cmd --prefix ui-src run lint
+npm.cmd --prefix ui-src run build
+dotnet test --project tests/UltimateControlCenter.Tests -c Release
+dotnet publish src/UltimateControlCenter.csproj -c Release -r win-x64 --self-contained true -p:DebugType=none -p:DebugSymbols=false -o dist
+pwsh -NoProfile -File scripts/Test-ReleasePurity.ps1 -PublishedDir .\dist
+```
+
+The Vue build generates `src/wwwroot`. Rebuild it after changing the interface. The publish command places the executable and its supporting files in `dist`. The optional relay in `cloud-relay` is separate from the desktop build.
+
+## Contributing
+
+Open a small pull request against `main` and describe what you tested. Keep device identifiers, personal settings, API keys, logs and invitation links out of commits and issue reports.
+
+UCC is distributed under the [MIT license](LICENSE). Third-party dependencies retain their respective licenses.

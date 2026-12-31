@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+    base_branches:
+      - ".*"
+  path_instructions:
+    - path: "src/**/*.cs"
+      instructions: |
+        Enforce Ultimate Control Center architectural invariants:
+        1. Never instantiate per-request `new HttpClient()` — always reuse a `static readonly HttpClient` with `SocketsHttpHandler`.
+        2. Never pass `-EncodedCommand` to PowerShell (use UTF-8 `.ps1` temp scripts or native C# APIs).
+        3. Never use C# custom numeric format `:0.1` or `:0.2` (use `:0.0` / `:0.00`).
+        4. Never call bare `new WaveOutEvent()` without explicit `DeviceNumber`; prefer `WasapiOut` in shared `MixFormat`.
+        5. Never hardcode owner hardware names, personal paths, or raw API keys/secrets; persist JSON state atomically via `AtomicJsonStore`.
+        6. Every cloud feature must degrade gracefully to a 100% local/offline fallback without throwing unhandled exceptions.
+    - path: "ui-src/src/**/*.{vue,js}"
+      instructions: |
+        Enforce Vue 3 UI guardrails:
+        1. Never call browser `confirm()` or `window.confirm()` — always use `await askConfirm(...)`.
+        2. Every async button handler setting a `*Busy.value = true` flag must reset it inside a `finally` block.
+        3. Verify all `<BreezeIcon name="..." />` static names exist in `BreezeIcon.vue`.
+    - path: "cloud-relay/**"
+      instructions: |
+        Verify Cloudflare Worker & SQLite Durable Object best practices:
+        1. Validate `X-Room-Token` / Unkey auth and monthly/burst quota caps before invoking upstream paid or AI bindings.
+        2. Preserve CORS headers and zero-key fallbacks across all `/turbo/*` endpoints.
+chat:
+  auto_reply: true
