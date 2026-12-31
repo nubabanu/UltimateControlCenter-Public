@@ -385,6 +385,24 @@ public sealed partial class CinemaAndSystemService
             ScanFilmDirectoryRecursive(root, badge, list, seenPaths);
         }
 
+        foreach(string configured in PcProfileManager.Current.MovieDriveRoots)
+        {
+            if(string.IsNullOrWhiteSpace(configured) || !Path.IsPathFullyQualified(configured))continue;
+            string root=Path.GetFullPath(configured);
+            string? drive=Path.GetPathRoot(root);
+            if(string.IsNullOrEmpty(drive) || drive.Length!=3 || UniversalPlatformResolver.ShouldSkipSleepingStorage(root))continue;
+            string badge=drive.TrimEnd('\\')+" Local";
+            bool top=string.Equals(root,drive,StringComparison.OrdinalIgnoreCase);
+            if(!Directory.Exists(root) || File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint))continue;
+            ScanFilmDirectoryRecursive(root,badge,list,seenPaths,top,true);
+            if(!top)continue;
+            try
+            {
+                foreach(string child in Directory.EnumerateDirectories(root,"*",new EnumerationOptions{AttributesToSkip=FileAttributes.System|FileAttributes.Hidden|FileAttributes.ReparsePoint}))
+                    if(IsMovieFolderName(Path.GetFileName(child)))ScanFilmDirectoryRecursive(child,badge,list,seenPaths,false,true);
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException){ /* Removable drive changed. */ }
+        }
         // 2. Z_Root_Films on C:\ NVMe (107 items):
         //    If deepScanArchiveHdd == false, read top-level junction folder names & .strm pointers on C:\ WITHOUT touching Z:\ platters!
         string archRoot = PcProfileManager.Current.ArchiveFilmRoot;
@@ -1954,13 +1972,24 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
 </svg>";
     }
 
-    private static void ScanFilmDirectoryRecursive(string root, string badge, List<FilmEntry> list, HashSet<string> seen)
+    internal static bool IsDriveExtra(string path)=>Regex.IsMatch(path,
+        @"(?i)(?:^|[\s._\\/-])(?:extras|sample)(?:$|[\s._\\/()-])");
+    internal static bool IsMovieFolderName(string name) =>
+        !Regex.IsMatch(name,@"(?i)^(?:\$|photos?|fotos?|dcim|camera|personal|private|system volume information|recycler|windows|users|games|videos?)(?:\W|$)") &&
+        Regex.IsMatch(name,@"(?i)(?:^|[ ._\[(\-])(?:[1-4]\d{3}p|720p|blu-?ray|web-?dl|bdrip|x26[45]|(?:19|20)\d{2})(?=$|[\W_])");
+
+    private static void ScanFilmDirectoryRecursive(string root, string badge, List<FilmEntry> list, HashSet<string> seen,bool top=false,bool localDrive=false)
     {
         try
         {
-            foreach (var f in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
+            var files=localDrive?Directory.EnumerateFiles(root,"*",new EnumerationOptions{RecurseSubdirectories=!top,IgnoreInaccessible=true,
+                AttributesToSkip=FileAttributes.ReparsePoint|FileAttributes.Hidden|FileAttributes.System}):Directory.EnumerateFiles(root,"*.*",SearchOption.AllDirectories);
+            foreach (var f in files)
             {
+                if(top && !IsMovieFolderName(Path.GetFileName(f)))continue;
+                if(localDrive && IsDriveExtra(f))continue;
                 string ext = Path.GetExtension(f);
+                if(localDrive && ext.Equals(".strm",StringComparison.OrdinalIgnoreCase))continue;
                 if (ext.Equals(".strm", StringComparison.OrdinalIgnoreCase))
                 {
                     string target = File.ReadAllText(f).Trim();
@@ -2945,6 +2974,7 @@ end)
             var german = effSubLang is "de" or "deu" or "ger" ? GermanSidecar(videoFile) : null;
             var measured = KnownTiming(avKey, videoFile, german);
             var options = AvOptions(media, activeScreen, policy with {Timing="off"}, null, false, subDelayMs, audioDelayMs);
+            string inputArgs=options.Remove("vf-add",out string? filter)?" --vf-add="+filter:"";
             string delayArgs = string.Concat(options.Select(opt => $" --{opt.Key}={opt.Value}"));
             if (outputs.Any(o=>o.Id==policy.Route) && WasapiRoute(policy.Route) is {} route)
                 delayArgs += " --audio-device=" + route;
@@ -2954,7 +2984,7 @@ end)
             string native4KShaderOverride = ShaderPolicy(policy, media, activeScreen, playState.MpvUpscaler);
 
             string scriptArg = File.Exists(luaPath) ? $" --script=\"{luaPath}\" --script-opts=ucc_out=\"{telDir}\"{extAudioOpt}{secSubOpt}" : "";
-            string mpvArgs = $"\"{videoFile}\" --fullscreen --d3d11-flip=no --video-sync=audio --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --resume-playback=yes --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
+            string mpvArgs = $"--{{ \"{videoFile}\"{inputArgs} --}} --reset-on-next-file=vf --fullscreen --d3d11-flip=no --video-sync=audio --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --resume-playback=yes --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
             _runner.LaunchDetached(mpvExe, mpvArgs);
             _ = FollowPlaybackAsync(videoFile, media, activeScreen, german, german!=null && measured==null && media.Subs.Length>0, subDelayMs, audioDelayMs, measured);
 

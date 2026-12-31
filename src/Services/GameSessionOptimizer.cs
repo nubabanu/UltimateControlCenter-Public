@@ -98,6 +98,42 @@ public static class GameSessionOptimizer
     }
 }
 
+// RTSS persists profile changes even when they are requested for one session.
+internal static class SessionCapRecovery
+{
+    internal sealed record Entry(string Exe,int Original,int Temporary);
+    internal static string Journal=>Path.Combine(ProcessRunner.GameToolsDir,"ControlCenter","av-recovery","session-cap.json");
+    internal static bool Stage(string path,Entry item)
+    {
+        if(File.Exists(path))return false;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        AtomicJsonStore.WriteJson(path,item,UccJson.Web);
+        return JsonSerializer.Deserialize<Entry>(File.ReadAllText(path),UccJson.Web)==item;
+    }
+    internal static bool Recover(string path,Func<string,int?> read,Func<string,int,int,bool> restore)
+    {
+        try
+        {
+            if(!File.Exists(path))return true;
+            var prior=JsonSerializer.Deserialize<Entry>(File.ReadAllText(path),UccJson.Web);
+            if(prior==null || string.IsNullOrWhiteSpace(prior.Exe) || Path.GetFileName(prior.Exe)!=prior.Exe
+                || !prior.Exe.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) || prior.Original is <1 or >1000
+                || prior.Temporary<1 || prior.Temporary>=prior.Original)return false;
+            var current=read(prior.Exe);
+            if(current==null)return false;
+            if(current==prior.Temporary && (!restore(prior.Exe,prior.Original,prior.Temporary) ||
+                read(prior.Exe)!=prior.Original))return false;
+            // Keep a later user or display-sync edit intact.
+            File.Delete(path);
+            return true;
+        }
+        catch{return false;}
+    }
+    internal static bool Recover()=>Recover(Journal,
+        exe=>GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(exe,out int value)?value:null,
+        (exe,value,expected)=>GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,value,false,expected));
+}
+
 // One lease per foreground process. On focus loss, restore only settings which are still ours.
 internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
 {
@@ -114,7 +150,17 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     private string _file="",_key="",_display="";
     private AvGamePlan? _plan;
     private bool _speed,_priority;
-    private int _priorCap,_cap;
+    private int _cap;
+    private long _retryAfter;
+    private bool _restored=SessionCapRecovery.Recover();
+    private void TryRecover()
+    {
+        if(!_restored && _cap==0 && Environment.TickCount64>=_retryAfter)
+        {
+            _restored=SessionCapRecovery.Recover();
+            if(!_restored)_retryAfter=Environment.TickCount64+15000;
+        }
+    }
     private static bool ReadPower(Process p,out Power v)
     {
         v=new Power{Version=1};
@@ -126,12 +172,14 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
         {
             if(!allow || pid<=0 || !Path.IsPathFullyQualified(file) || !GameSessionOptimizer.Allowed(name,file))
             {Release();return;}
+            TryRecover();
             var display=CinemaAndSystemService.ScreenNow();
             var settings=GameSessionOptimizer.Settings(file,display);
             var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(Path.GetFileName(file));
             var plan=GameSessionOptimizer.Build(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy);
             if(!plan.Allowed){Release();return;}
-            if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan)return;
+            if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan &&
+               (_retryAfter==0 || Environment.TickCount64<_retryAfter))return;
             Release();
             _file=file;
             _key=CinemaAndSystemService.AvKey("game",file);
@@ -140,6 +188,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             var process=_process;
             if(!string.Equals(process.MainModule?.FileName,file,StringComparison.OrdinalIgnoreCase)){Release();return;}
             _plan=plan;
+            _retryAfter=0;
             string power="unavailable",priority="unchanged",pace=plan.Pacing;
             if(ReadPower(process,out _before))
             {
@@ -159,20 +208,26 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             }
             if(pace=="existing-rtss")
             {
-                pace="no-eligible-profile";
+                pace=_restored?"no-eligible-profile":"pending-cap-recovery";
                 string exe=Path.GetFileName(file);
-                if(hook==true && ActiveProcessSnapshotService.IsProcessRunning("RTSS") &&
+                if(_restored && hook==true && ActiveProcessSnapshotService.IsProcessRunning("RTSS") &&
                     GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(exe,out int old) && old is >0 and <=1000)
                 {
                     int cap=Math.Min(old,plan.TargetFps);
                     pace="kept-existing";
                     if(cap!=old)
                     {
-                        _priorCap=old;_cap=cap;
-                        pace=GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,cap,false,old)?"verified-cap-"+cap:"unverified-cap";
+                        if(SessionCapRecovery.Stage(SessionCapRecovery.Journal,new(exe,old,cap)))
+                        {
+                            _cap=cap;
+                            _restored=false;
+                            pace=GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,cap,false,old)?"verified-cap-"+cap:"unverified-cap";
+                        }
+                        else pace="pending-cap-recovery";
                     }
                 }
             }
+            if(pace is "no-eligible-profile" or "unverified-cap" or "pending-cap-recovery")_retryAfter=Environment.TickCount64+15000;
             GameSessionOptimizer.Last=new(_key,"foreground",pid,_display,power,priority,pace,DateTime.UtcNow);
             runner.Log("AV",$"{name} • {_display} • {plan.Strategy} • QoS {power} • priority {priority} • pacing {pace}");
         }
@@ -186,15 +241,14 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     public void Release()
     {
         var p=_process;
-        if(p==null)return;
+        if(p==null){TryRecover();return;}
         bool ok=true;
         try
         {
             if(_cap>0)
             {
-                string exe=Path.GetFileName(_file);
-                if(!GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(exe,out int now))ok=false;
-                else if(now==_cap)ok=GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,_priorCap,false,_cap);
+                _restored=SessionCapRecovery.Recover();
+                ok=_restored;
             }
         }
         catch{ok=false;}

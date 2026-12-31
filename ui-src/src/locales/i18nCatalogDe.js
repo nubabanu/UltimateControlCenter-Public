@@ -3,6 +3,8 @@ export const EXTENDED_PHRASES_DE = {
   "Session watcher or CPU boost is off. Check Automations.": "Spielsitzungsüberwachung oder CPU-Boost ist aus. Automatisierungen prüfen.",
   "Profile source": "Profilquelle",
   "Apply Unity resolution?": "Unity-Auflösung anwenden?",
+  "Keep current settings and archive the Unity backup?": "Aktuelle Einstellungen behalten und Unity-Sicherung archivieren?",
+  "Keep current settings": "Aktuelle Einstellungen behalten",
   "Restore Unity resolution?": "Unity-Auflösung wiederherstellen?",
   "Recorded mod files": "Erfasste Mod-Dateien",
   "Disk evidence only": "Nur Dateinachweis",

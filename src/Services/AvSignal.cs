@@ -9,7 +9,7 @@ public sealed partial class CinemaAndSystemService
     {
         if(!profile.Valid())throw new InvalidDataException("Invalid colour profile");
         bool unknown=media.Transfer is "unknown" or "";
-        bool wide=media.DolbyVision || media.Primaries=="bt2020" || media.Matrix.StartsWith("bt2020",StringComparison.Ordinal);
+        bool wide=media.DolbyVision || media.Primaries is "bt2020" or "smpte431" or "smpte432" || media.Matrix.StartsWith("bt2020",StringComparison.Ordinal);
         bool canEstimate=unknown && !wide && media.Width>0 && media.Height>0 && media.PixelFormat.StartsWith("yuv",StringComparison.Ordinal);
         bool sd=media.Width<1280 && media.Height<=576;
         bool pal=media.Height==576 || media.Rate is "25/1" or "50/1" or "25/2";

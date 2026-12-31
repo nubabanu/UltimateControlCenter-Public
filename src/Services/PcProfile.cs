@@ -30,6 +30,7 @@ public sealed class PcProfile
     public List<string> ExtraGameVaults { get; set; } = new();
     public string PrimaryFilmDir { get; set; } = "";
     public List<string> FilmRoots { get; set; } = new();
+    public List<string> MovieDriveRoots { get; set; } = new();
     public List<string> ExtraFilmVaults { get; set; } = new();
     public string ArchiveFilmRoot { get; set; } = "";
     public List<string> SeriesRoots { get; set; } = new();
@@ -367,6 +368,7 @@ public static class PcProfileManager
             ExtraGameVaults = new List<string>(Current.ExtraGameVaults),
             PrimaryFilmDir = Current.PrimaryFilmDir,
             FilmRoots = new List<string>(Current.FilmRoots),
+            MovieDriveRoots = new List<string>(Current.MovieDriveRoots),
             ExtraFilmVaults = new List<string>(Current.ExtraFilmVaults),
             ArchiveFilmRoot = Current.ArchiveFilmRoot,
             SeriesRoots = new List<string>(Current.SeriesRoots),
@@ -807,7 +809,8 @@ public static class PcProfileManager
 
             if (string.IsNullOrWhiteSpace(p.ArchiveFilmRoot))
             {
-                var hddRoot = readyDrives.FirstOrDefault(UniversalPlatformResolver.IsMechanicalHardDrive);
+                var hddRoot = readyDrives.FirstOrDefault(d=>!p.MovieDriveRoots.Any(r=>string.Equals(Path.GetPathRoot(r),Path.GetPathRoot(d),StringComparison.OrdinalIgnoreCase))
+                    && UniversalPlatformResolver.IsMechanicalHardDrive(d));
                 if (hddRoot != null) p.ArchiveFilmRoot = Path.Combine(hddRoot, "films");
             }
 

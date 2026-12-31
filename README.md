@@ -55,3 +55,7 @@ The [commit review workflow](.github/workflows/coderabbit.yml) runs on branch pu
 For local review, [install the CodeRabbit CLI](https://docs.coderabbit.ai/cli/windows), run `coderabbit auth login`, and inspect the scripts in `.githooks`. To opt in on a clean clone, run `git config --local core.hooksPath .githooks`. This replaces any hooks path set for that clone. After a commit the CLI reviews the recorded change. Before a push it reviews the checked-out branch update. These local reviews are advisory and report when unavailable.
 
 UCC is distributed under the [MIT license](LICENSE). Third-party dependencies retain their respective licenses.
+
+### Local movie drives and recovery
+In the PC profile, `MovieDriveRoots` accepts absolute folders or drive roots. An explicit folder is scanned recursively. At drive level the scanner matches film-style release names and skips hidden, system and linked entries. Add an exact folder for a title without release markers. Keep personal directories outside the selected folders. The sleeping-drive policy still applies. Use Allow Wake for a normal movie drive. Refresh the film library after changing the profile.
+UCC records optional session caps before writing them and checks the current cap before recovery. Existing Windows efficiency settings stay in effect. If a Unity restore conflicts with a later edit, Keep current settings archives the old backup and keeps the new values.

@@ -65,6 +65,12 @@ public static partial class UnityResolution
             }
             if(!writing)return Result(null);
             if(token!=revision)return Result("stale-preview");
+            if(action=="unity-keep")
+            {
+                if(prior?.Location!=location || prior.Values==null)return Result("restore-conflict");
+                File.Move(backup,backup+"."+Guid.NewGuid().ToString("N")+".kept");
+                return new(location,[..before],revision,false,"kept-current");
+            }
             if(action=="unity-restore")
             {
                 if(prior?.Location!=location || prior.Values==null || !prior.Values.All(x=>before.Any(b=>b.Name==x.Name &&

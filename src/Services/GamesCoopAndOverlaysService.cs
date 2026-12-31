@@ -1085,7 +1085,7 @@ public sealed class GamesCoopAndOverlaysService
                     string? replacement=null;
                     if(!present && !disabled && optiList.Contains(mod) && Path.GetFileName(path).Equals("d3d12.dll",StringComparison.OrdinalIgnoreCase))
                     {
-                        string alternate=Path.Combine(folder,"dxgi.dll");
+                        string alternate=Path.Combine(Path.GetDirectoryName(path)??folder,"dxgi.dll");
                         try
                         {
                             if(File.Exists(alternate) && System.Diagnostics.FileVersionInfo.GetVersionInfo(alternate).ProductName?.Equals("OptiScaler",StringComparison.OrdinalIgnoreCase)==true)

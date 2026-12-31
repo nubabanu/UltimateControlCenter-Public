@@ -69,8 +69,8 @@ async function run(action='inspect'){
   const turn=generation;
   msg.value='';
   try{
-    if(['apply','restore','reset','unity-apply','unity-restore'].includes(action) && !await askConfirm({
-      title:tr(action==='unity-apply'?'Apply Unity resolution?':action==='unity-restore'?'Restore Unity resolution?':action==='reset'?'Remove this override?':action==='apply'?'Apply the listed changes?':'Restore the latest game backup?'),
+    if(['apply','restore','reset','unity-apply','unity-restore','unity-keep'].includes(action) && !await askConfirm({
+      title:tr(action==='unity-keep'?'Keep current settings and archive the Unity backup?':action==='unity-apply'?'Apply Unity resolution?':action==='unity-restore'?'Restore Unity resolution?':action==='reset'?'Remove this override?':action==='apply'?'Apply the listed changes?':'Restore the latest game backup?'),
       message:current.value.name+' · '+(mode.value||tr('All displays'))+' · '+current.value.file,danger:true}))return;
     if(action==='capture'){
       for(let n=5;n>0;n--){
@@ -251,6 +251,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                     <div class="av-row">
                       <button class="btn" :disabled="changed||unity.backup||r.running||!unity.values.some(v=>v.original!==v.target)" @click="run('unity-apply')">{{tr('Apply Unity resolution')}}</button>
                       <button class="btn" :disabled="changed||!unity.backup||r.running" @click="run('unity-restore')">{{tr('Restore Unity resolution')}}</button>
+                      <button class="btn" :disabled="changed||!unity.backup||r.running" @click="run('unity-keep')">{{tr('Keep current settings')}}</button>
                     </div>
                   </details>
                   <p v-if="r.evidence?.sessionReading">{{tr('Last session')}} · {{r.evidence.sessionReading.state}} · {{r.evidence.sessionReading.power}} · {{r.evidence.sessionReading.pace}}</p>

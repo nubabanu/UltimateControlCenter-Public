@@ -3735,17 +3735,6 @@ Write-Output 'LEGACY_ENABLED'
                         }
                     }
 
-                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive && !onUnpluggedLaptopBattery
-                        && !UniversalPlatformResolver.HasActiveKernelAntiCheat(running);
-                    bool exact=matchedLibGame!=null && matchedIsForeground &&
-                        string.Equals(matchedLibGame.FullExePath,matchedProcExePath,StringComparison.OrdinalIgnoreCase);
-                    if(exact && eligibleSession)
-                        sessionLease.Update((int)fgPid,matchedProcExePath,matchedLibGame!.GameName,matchedLibGame.Competitive,matchedLibGame.Legacy,true);
-                    else sessionLease.Release();
-
-                    // Match only the foreground library executable. A filename can belong to multiple processes.
-                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(sessionLease.Active);
-
                     // A5) Display-Aware RTSS Per-Game & Global VRR Cap Auto-Sync (Auto VRR | Uncapped Safe/All | Custom FPS | PassiveWait=0)
                     if (cfg.AutoRtssDisplaySync)
                     {
@@ -3764,6 +3753,7 @@ Write-Output 'LEGACY_ENABLED'
                                     int wantCap = ExpectedGlobalVrrCapForToken(effTok);
                                     shouldSync = rtssSnap.RtssInstalled && (rtssSnap.CurrentGlobalCap != wantCap || (wantCap > 0 && (rtssSnap.CurrentPassiveWait ?? 0) != 0));
                                 }
+                                if (shouldSync) sessionLease.Release();
                                 if (shouldSync && TryTriggerRtssCapsSyncTask(effTok))
                                 {
                                     _runner.Log("RTSS VRR Sync", $"Synced Global + per-game RTSS caps & PassiveWait=0 for mode {effTok}");
@@ -3771,6 +3761,17 @@ Write-Output 'LEGACY_ENABLED'
                             }
                         }
                     }
+
+                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive && !onUnpluggedLaptopBattery
+                        && !UniversalPlatformResolver.HasActiveKernelAntiCheat(running);
+                    bool exact=matchedLibGame!=null && matchedIsForeground &&
+                        string.Equals(matchedLibGame.FullExePath,matchedProcExePath,StringComparison.OrdinalIgnoreCase);
+                    if(exact && eligibleSession)
+                        sessionLease.Update((int)fgPid,matchedProcExePath,matchedLibGame!.GameName,matchedLibGame.Competitive,matchedLibGame.Legacy,true);
+                    else sessionLease.Release();
+
+                    // Match only the foreground library executable. A filename can belong to multiple processes.
+                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(sessionLease.Active);
 
                     // B) Dark-Room Cinema Lighting & LG TV Filmmaker Mode
                     bool movieOpen = cfg.MoviePlayers.Any(running.Contains);

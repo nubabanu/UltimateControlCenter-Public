@@ -892,7 +892,8 @@ public sealed class UniversalAutoOptimizerService : IDisposable
 
         // Key pre-launch cache by exePath + file length + mtime so freshly patched/updated game .exes are ALWAYS re-checked!
         var fi = new FileInfo(exePath);
-        string cacheKey = $"{exePath}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+        var policy=GameSessionOptimizer.Settings(exePath,CinemaAndSystemService.ScreenNow());
+        string cacheKey = $"{exePath}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{policy.Gpu}|{policy.Session}|{cfg.PinAllGamesToDiscreteGpu}";
         if (_preLaunchCheckedCache.TryGetValue(cacheKey, out var last) && (DateTime.UtcNow - last).TotalMinutes < 10)
             return;
         _preLaunchCheckedCache[cacheKey] = DateTime.UtcNow;

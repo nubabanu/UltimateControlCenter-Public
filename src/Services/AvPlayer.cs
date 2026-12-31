@@ -23,7 +23,7 @@ public sealed partial class CinemaAndSystemService
         {
             bool hdr=p.Picture!="sdr" && (p.Picture=="hdr" || hdrSource) && display.Hdr==true;
             bool ambiguous=media.Width==0 || media.DolbyVision && media.Transfer!="smpte2084"
-                || input.Curve is "unknown" or "" && (media.Primaries=="bt2020" || media.Matrix.StartsWith("bt2020",StringComparison.Ordinal)
+                || input.Curve is "unknown" or "" && (media.Primaries is "bt2020" or "smpte431" or "smpte432" || media.Matrix.StartsWith("bt2020",StringComparison.Ordinal)
                     || !media.PixelFormat.StartsWith("yuv",StringComparison.Ordinal)) || display.Hdr==null && hdrSource;
             bool auto=p.Picture=="auto" && ambiguous;
             options["target-colorspace-hint"]="yes";

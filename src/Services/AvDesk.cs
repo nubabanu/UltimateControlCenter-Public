@@ -34,6 +34,21 @@ public sealed partial class CinemaAndSystemService
         }
     }
 
+    private static bool GameMayBeOpen(string file)
+    {
+        bool open=false;
+        foreach(var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(file)))
+        {
+            using(p)
+            try
+            {
+                string? current=p.MainModule?.FileName;
+                if(string.IsNullOrEmpty(current) || string.Equals(current,file,StringComparison.OrdinalIgnoreCase))open=true;
+            }
+            catch(Exception){open=true;}
+        }
+        return open;
+    }
     private static HashSet<int> MatchingProcesses(string file)
     {
         var ids=new HashSet<int>();
@@ -80,7 +95,7 @@ public sealed partial class CinemaAndSystemService
         bool film=kind=="film";
         if(kind is not ("game" or "film") || request.Mode is not ("" or "global" or "4K240" or "FHD480" or "TV120")
             || request.Device==null || request.Device.Length>200 || action is not ("inspect" or "save" or "undo" or "reset" or
-                "sample" or "measure" or "live" or "preview" or "apply" or "restore" or "capture" or "devices" or "unity-apply" or "unity-restore"))
+                "sample" or "measure" or "live" or "preview" or "apply" or "restore" or "capture" or "devices" or "unity-apply" or "unity-restore" or "unity-keep"))
             return Error("Unknown request.");
         if(action=="devices")return new {ok=true,screen=ScreenNow(),outputs=Outputs()};
         ct.ThrowIfCancellationRequested();
@@ -129,11 +144,11 @@ public sealed partial class CinemaAndSystemService
             (profile,source,local)=ResolveRules(key,mode,device);
             revision=Digest(new {key,mode,device,policy=profile,source,local});
         }
-        if(action is "preview" or "apply" or "live" or "restore" or "unity-apply" or "unity-restore")
+        if(action is "preview" or "apply" or "live" or "restore" or "unity-apply" or "unity-restore" or "unity-keep")
         {
             if(request.Revision!=revision)return Error("Settings changed. Refresh first.");
-            if(action is not ("preview" or "restore" or "unity-restore") && (selected!=active || device!="" && primary!=device))return Error("Select the active display and default audio device.");
-            if(action is not ("preview" or "restore" or "unity-restore") && ActiveRules(titleKey,active,outputs)!=profile)
+            if(action is not ("preview" or "restore" or "unity-restore" or "unity-keep") && (selected!=active || device!="" && primary!=device))return Error("Select the active display and default audio device.");
+            if(action is not ("preview" or "restore" or "unity-restore" or "unity-keep") && ActiveRules(titleKey,active,outputs)!=profile)
                 return Error("A more specific profile takes priority. Select the active display and device.");
         }
         ct.ThrowIfCancellationRequested();
@@ -161,7 +176,7 @@ public sealed partial class CinemaAndSystemService
         object? plan=null;
         if(game!=null && action is "preview" or "apply" or "restore")
         {
-            if(action!="preview" && ids.Count>0)return Error("Close this game first.");
+            if(action!="preview" && (ids.Count>0 || GameMayBeOpen(file)))return Error("Close this game first.");
             if(action!="restore" && profile.TargetFps>selected.Hz)return Error("FPS exceeds display refresh rate.");
             plan=GamePlan(game,selected,profile,tuning,titleKey,request);
         }
@@ -170,8 +185,8 @@ public sealed partial class CinemaAndSystemService
         UnityProposal? unity=null;
         if(game!=null)
         {
-            bool writing=action is "unity-apply" or "unity-restore";
-            if(writing && ids.Count>0)return Error("Close this game first.");
+            bool writing=action is "unity-apply" or "unity-restore" or "unity-keep";
+            if(writing && (ids.Count>0 || GameMayBeOpen(file)))return Error("Close this game first.");
             try
             {
                 unity=UnityResolution.Inspect(file,profile,selected,action,request.Note);

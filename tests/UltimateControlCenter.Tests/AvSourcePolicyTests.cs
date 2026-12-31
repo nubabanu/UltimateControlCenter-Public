@@ -78,6 +78,55 @@ public sealed class AvSourcePolicyTests
         }
         finally{File.Delete(path);}
     }
+    [Theory]
+    [InlineData("smpte431")]
+    [InlineData("smpte432")]
+    public void UntaggedWideSourcesRemainAutomatic(string primaries)
+    {
+        var media=Untagged(1920,1080) with {Primaries=primaries, Matrix="bt709"};
+        var opts=CinemaAndSystemService.AvOptions(media,new("4K240",240,1000,true),new(),null,false);
+        Assert.False(opts.ContainsKey("vf-add"));
+        Assert.Equal("auto",opts["target-trc"]);
+    }
+    [Theory]
+    [InlineData("Example (1998) [1080p]",true)]
+    [InlineData("Example.2006.REMASTERED.720p",true)]
+    [InlineData("Photos 2020",false)]
+    [InlineData("DCIM",false)]
+    [InlineData("$RECYCLE.BIN",false)]
+    [InlineData("Drive rescue",false)]
+    public void MovieRootDiscovery(string input,bool match)=>Assert.Equal(match,CinemaAndSystemService.IsMovieFolderName(input));
+    [Fact]
+    public void IgnoreBonusDirectoriesAndSampleSuffixes()
+    {
+        Assert.True(CinemaAndSystemService.IsDriveExtra(@"D:\Film\Criterion Extras\interview.mkv"));
+        Assert.True(CinemaAndSystemService.IsDriveExtra(@"D:\Film\Some.Film.Extras-ABC\outtake.mkv"));
+        Assert.True(CinemaAndSystemService.IsDriveExtra(@"D:\Film\Release.sample.mp4"));
+        Assert.False(CinemaAndSystemService.IsDriveExtra(@"D:\Film\Release.1080p.mkv"));
+    }
+    [Fact]
+    public void InterruptedCapWritesRestoreWithCompareBeforeWrite()
+    {
+        string path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".json");
+        try
+        {
+            var entry=new SessionCapRecovery.Entry("Example.exe",137,60);
+            Assert.True(SessionCapRecovery.Stage(path,entry));
+            Assert.False(SessionCapRecovery.Stage(path,entry));
+            Assert.False(SessionCapRecovery.Recover(path,_=>null,(_,_,_)=>false));
+            Assert.False(SessionCapRecovery.Recover(path,_=>60,(_,_,_)=>false));
+            int current=60;
+            Assert.True(SessionCapRecovery.Recover(path,_=>current,(name,original,expected)=>{
+                if(name!="Example.exe" || current!=expected)return false;
+                current=original;return true;
+            }));
+            Assert.Equal(137,current);
+            Assert.True(SessionCapRecovery.Stage(path,entry));
+            Assert.True(SessionCapRecovery.Recover(path,_=>70,(_,_,_)=>throw new Exception("Do not overwrite a later edit")));
+            Assert.False(File.Exists(path));
+        }
+        finally{File.Delete(path);}
+    }
     [Fact]
     public void RejectsNestedPublisherAndProductPaths()
     {

@@ -3,6 +3,8 @@ export const EXTENDED_PHRASES_TR = {
   "Session watcher or CPU boost is off. Check Automations.": "Oturum izleyicisi veya CPU desteği kapalı. Otomasyonları kontrol edin.",
   "Profile source": "Profil kaynağı",
   "Apply Unity resolution?": "Unity çözünürlüğü uygulansın mı?",
+  "Keep current settings and archive the Unity backup?": "Mevcut ayarlar korunsun ve Unity yedeği arşivlensin mi?",
+  "Keep current settings": "Mevcut ayarları koru",
   "Restore Unity resolution?": "Unity çözünürlüğü geri yüklensin mi?",
   "Recorded mod files": "Kayıtlı mod dosyaları",
   "Disk evidence only": "Yalnızca dosya kanıtı",
