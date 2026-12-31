@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
-import { store, api, notify, openExternalUrl } from '../stores/appStore';
+import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
+import { store, api, notify, sendHostMsg, openExternalUrl } from '../stores/appStore';
 import { askConfirm } from '../composables/useConfirm';
 import BreezeIcon from './BreezeIcon.vue';
 import Wave5CloudPerksStudioPanel from './Wave5CloudPerksStudioPanel.vue';
@@ -68,7 +69,7 @@ async function loadAll() {
       if (typeof m.config?.eventSoundVolumePct === 'number') fsVol.value = m.config.eventSoundVolumePct;
     }
     if (t?.ok) telemetry.value = t;
-    if (u?.ok) updater.value = u;
+    if (u?.ok) { updater.value = u; checkRes.value = u.lastCheck; transfer.value = u.transfer; }
   } catch {}
 }
 
@@ -406,20 +407,43 @@ async function checkUpdates() {
     notify(r?.message || 'Update check complete.', !r?.ok);
   } finally { checkingUpd.value = false; }
 }
-async function applyUpdate(dryRunOnly = true) {
-  const r = await api('/api/ecosystem/updater/apply', {
-    zipPath: checkRes.value?.localZipPath || '',
-    downloadUrl: checkRes.value?.downloadUrl || '',
-    expectedSha256: checkRes.value?.expectedSha256 || '',
-    dryRunOnly
-  });
-  notify(r?.message || 'Update action finished.', !r?.ok);
+const transfer = ref(null);
+const actionBusy = ref(false);
+const transferred = computed(() => transfer.value?.received ? (transfer.value.received / 1048576).toFixed(1) + ' MB' : '');
+const transferring = computed(() => ['preparing', 'downloading', 'verifying', 'extracting', 'restarting'].includes(transfer.value?.phase));
+let updateTimer;
+async function readTransfer() {
+  if (sub.value !== 'updates') return;
+  try {
+    const data = await api('/api/ecosystem/updater/progress');
+    if (data?.ok) {
+      transfer.value = data.transfer;
+      if (!checkingUpd.value && data.lastCheck) checkRes.value = data.lastCheck;
+    }
+  } catch { /* UCC may be restarting. */ }
 }
-async function rollbackPreviousBuild() {
-  if (!(await askConfirm('Roll back Ultimate Control Center to the previous saved build? All profiles, rules, and saves stay untouched.', 'Roll Back App Build'))) return;
-  const r = await api('/api/ecosystem/updater/rollback', {});
-  notify(r?.message || 'Rollback started.', !r?.ok);
+async function updateAction(mode) {
+  if (actionBusy.value || transferring.value) return;
+  const rollback = mode === 'rollback';
+  if (mode !== 'stage' && !(await askConfirm(rollback
+    ? 'Restore the previous build and restart UCC now? Save your work first.'
+    : 'Install the checked release and restart UCC now? Save your work first.'))) return;
+  actionBusy.value = true;
+  try {
+    const result = rollback ? await api('/api/ecosystem/updater/rollback', {}) : await api('/api/ecosystem/updater/apply', {
+      zipPath: checkRes.value?.localZipPath || '',
+      downloadUrl: checkRes.value?.downloadUrl || '',
+      expectedSha256: checkRes.value?.expectedSha256 || '',
+      dryRunOnly: mode === 'stage'
+    });
+    notify(result?.message || 'Update action finished.', !result?.ok);
+    if (result?.ok && result.restarting) sendHostMsg('QUIT_APP');
+    else await readTransfer();
+  } catch (error) { notify(error.message || 'Update failed.', true); }
+  finally { actionBusy.value = false; }
 }
+onMounted(() => { updateTimer = startVisibilityAwarePoll(readTransfer, 1200); });
+onUnmounted(() => updateTimer?.stop());
 
 onMounted(loadAll);
 </script>
@@ -778,9 +802,10 @@ onMounted(loadAll);
       </div>
 
       <div class="card accent-teal">
-        <div style="font-weight:700;font-size:14px;margin-bottom:6px;">In-App Silent Self-Updater (v{{ updater.currentVersion }})</div>
+        <div style="font-weight:700;font-size:14px;margin-bottom:6px;">Update Center · v{{ updater.currentVersion }}</div>
         <div style="font-size:12px;opacity:.8;margin-bottom:8px;">
-          Checks your Cloudflare Friend Portal (works even while GitHub is PRIVATE!) &rarr; falls back to GitHub Releases or a Local/LAN Update Folder. Always preserves your profile, rules &amp; saves.
+          {{ updater.edition }} · {{ updater.config.sourceMode === 'github_releases' ? 'GitHub Releases' : updater.config.sourceMode === 'local_folder' ? 'Local folder' : 'Friend portal' }}
+          <p>Downloads are staged separately. Installation and rollback require confirmation.</p>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;margin-bottom:8px;">
           <label><input type="checkbox" v-model="updater.config.enabled" /> Updater Enabled</label>
@@ -790,14 +815,14 @@ onMounted(loadAll);
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <select v-model="updater.config.sourceMode" class="inp">
-            <option value="cloudflare_portal">Cloudflare Friend Portal (Private-Repo Friendly)</option>
+            <option value="cloudflare_portal">Cloudflare Friend Portal</option>
             <option value="github_releases">GitHub Releases</option>
             <option value="local_folder">100% Offline Local / LAN Folder</option>
           </select>
           <select v-model="updater.config.mode" class="inp">
             <option value="notify">Notify Only</option>
             <option value="manual">Manual Check Only</option>
-            <option value="auto">1-Click Auto Stage</option>
+            <option value="auto">Download automatically, ask before installing</option>
           </select>
         </div>
         <input v-model="updater.config.portalReleaseUrl" class="inp" style="margin-bottom:6px;" placeholder="Portal Release JSON URL" />
@@ -805,9 +830,21 @@ onMounted(loadAll);
         <div class="btn-row">
           <button class="btn btn-sm btn-emerald" @click="saveUpdater">Save Updater</button>
           <button class="btn btn-sm btn-cyan" :disabled="checkingUpd" @click="checkUpdates">{{ checkingUpd ? 'Checking…' : 'Check for Updates' }}</button>
-          <button v-if="checkRes?.updateAvailable" class="btn btn-sm btn-pink" @click="applyUpdate(false)">Verify SHA-256 &amp; Apply</button>
-          <button v-if="updater.hasRollbackBackup" class="btn btn-sm btn-rose" @click="rollbackPreviousBuild">1-Click Rollback</button>
+          <template v-if="checkRes?.updateAvailable && checkRes.directDownloadAvailable">
+            <button class="btn btn-sm btn-cyan" :disabled="checkingUpd || actionBusy || transferring" @click="updateAction('stage')">Download and check</button>
+            <button class="btn btn-sm btn-emerald" :disabled="checkingUpd || actionBusy || transferring" @click="updateAction('install')">Install and restart</button>
+          </template>
+          <button v-if="updater.hasRollbackBackup" class="btn btn-sm btn-rose" :disabled="actionBusy || transferring" @click="updateAction('rollback')">Roll back</button>
         </div>
+        <div v-if="transfer && transfer.phase !== 'idle'" class="sub-box" role="status" style="margin-top:10px">
+          <strong>{{ transfer.phase }} {{ transferred }}</strong>
+          <progress v-if="transferring" style="width:100%" :max="transfer.total || 1" :value="transfer.total ? transfer.received : undefined" aria-label="Download progress"></progress>
+          <div v-if="transfer.message">{{ transfer.message }}</div>
+        </div>
+        <details v-if="checkRes?.releaseNotes" style="margin-top:10px" :open="checkRes.updateAvailable">
+          <summary>Release notes · v{{ checkRes.latestVersion }}</summary>
+          <p style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:210px;overflow:auto">{{ checkRes.releaseNotes }}</p>
+        </details>
         <div v-if="checkRes" class="sub-box" style="margin-top:8px;font-size:12px;">
           <strong>{{ checkRes.sourceUsed }}</strong>: {{ checkRes.message }}
         </div>

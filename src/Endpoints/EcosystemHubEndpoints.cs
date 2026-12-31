@@ -25,6 +25,9 @@ public static class EcosystemHubEndpoints
         app.MapPost("/api/ecosystem/telemetry/clear", (SentryTelemetryAndUpdaterService svc) =>
             Results.Json(svc.ClearLocalTraces()));
 
+        app.MapGet("/api/ecosystem/updater/progress", (SentryTelemetryAndUpdaterService svc) =>
+            Results.Json(svc.GetTransfer()));
+
         app.MapGet("/api/ecosystem/updater/status", (SentryTelemetryAndUpdaterService svc) =>
             Results.Json(svc.GetUpdaterStatus()));
 

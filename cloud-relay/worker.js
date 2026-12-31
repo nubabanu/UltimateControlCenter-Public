@@ -2,17 +2,17 @@
 
 const RELEASE_META = {
   ok: true,
-  version: "10.51.2",
-  tag: "v10.51.2",
-  publishedAt: "2026-12-31T12:50:48Z",
-  downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v10.51.2/UltimateControlCenter-v10.51.2-Clean-Friend-Portable.zip",
-  sha256: "5ed9730cae26bc4e983c05c048bba84db5fba6e3264123cf1573ff17dd1ee7e8",
-  exeSha256: "ace7b7ddd20e99bcca2a14b4dd59115c4f4b8da5d9ee092d6543832ee81e287e",
+  version: "10.51.3",
+  tag: "v10.51.3",
+  publishedAt: "2026-12-31T13:26:36Z",
+  downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v10.51.3/UltimateControlCenter-v10.51.3-Clean-Friend-Portable.zip",
+  sha256: "3fb050c2a20797f4732f498ecd57cfaf9f28cd9cbc3bf35ccbfa4f169bc7e317",
+  exeSha256: "c6b31763163ecde6ed105c72d570a6efc081019c92fe065900837045978d8887",
   primaryDomain: "https://ucc.zuhal.dev",
   secondaryDomain: "https://ucc.zuhalkaradavut.me",
   fallbackOrigin: "https://ucc-party-relay.sicimzuhal.workers.dev",
   portalUrl: "https://ucc.zuhal.dev",
-  notes: "Ultimate Control Center v10.51.2 Standard Edition for Windows x64."
+  notes: "Ultimate Control Center v10.51.3 Standard Edition for Windows x64."
 };
 
 function getRoomStub(ns, name) {
@@ -183,6 +183,27 @@ async function handlePrivateReleaseDownload(request, env, ctx = null) {
         return new Response(cachedResp.body, { status: 200, headers: hitHeaders });
       }
     } catch {}
+  }
+
+  // The public ZIP is immutable. Keep the existing authenticated download route for older clients.
+  const publicDownload = 'https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/' +
+    RELEASE_META.tag + '/' + expectedZipName;
+  if (RELEASE_META.downloadUrl === publicDownload) {
+    const response = await fetch(publicDownload, {
+      headers: { 'User-Agent': 'UCC-Standard-Release' },
+      redirect: 'follow'
+    });
+    if (!response.ok || !response.body) return jsonResp({ ok: false, error: 'Release download unavailable.' }, 502);
+    return new Response(response.body, {
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="' + expectedZipName + '"',
+        'X-Release-Version': RELEASE_META.version,
+        'X-Release-Sha256': RELEASE_META.sha256,
+        'X-Release-Source': 'github-public'
+      }
+    });
   }
 
   // Tier 2: Private GitHub Release Asset Stream (zero memory buffering via ReadableStream pass-through)

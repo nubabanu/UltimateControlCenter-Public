@@ -8,6 +8,7 @@ import SystemSettingsOmnisearchBar from '../components/SystemSettingsOmnisearchB
 import ConfigDiffAndCheckpointsModal from '../components/ConfigDiffAndCheckpointsModal.vue';
 import LiveConfigJsonInspectorDrawer from '../components/LiveConfigJsonInspectorDrawer.vue';
 
+const SystemHealthPanel = defineAsyncComponent(() => import('../components/SystemHealthPanel.vue'));
 const SelfDoctorPanel = defineAsyncComponent(() => import('../components/SelfDoctorPanel.vue'));
 const Wave7PortabilityStudioPanel = defineAsyncComponent(() => import('../components/Wave7PortabilityStudioPanel.vue'));
 const GuidesSystemView = defineAsyncComponent(() => import('./GuidesSystemView.vue'));
@@ -31,7 +32,7 @@ const jsonInspector = ref({ open: false, configId: 'notification-policy' });
 
 watch(() => store.pendingNav, (nav) => {
   if (!nav || nav.tab !== 'tab-doctor') return;
-  if (nav.subTab && ['doctor', 'telemetry', 'rollback', 'updater'].includes(nav.subTab)) {
+  if (nav.subTab && ['doctor', 'telemetry', 'rollback', 'updater', 'health'].includes(nav.subTab)) {
     section.value = nav.subTab;
   }
   store.pendingNav = null;
@@ -206,14 +207,18 @@ onUnmounted(() => {
         <BreezeIcon name="undo" :size="13" /> 3. Undo Ledger, Pop-Up Policy &amp; Logs
       </button>
       <button class="btn btn-sm btn-purple" :class="section === 'updater' ? 'tab-active' : 'tab-idle'" @click="section = 'updater'">
-        <BreezeIcon name="refresh" :size="13" /> 4. App Self-Updater &amp; Opt-In Telemetry
+        <BreezeIcon name="refresh" :size="13" /> 4. Update Center
+      </button>
+      <button class="btn btn-sm btn-emerald" :class="section === 'health' ? 'tab-active' : 'tab-idle'" @click="section = 'health'">
+        <BreezeIcon name="shield" :size="13" /> 5. System Health
       </button>
     </div>
 
     <!-- =================================================================== -->
     <!-- 1. CRASH DOCTOR, 10-PROBE BIST, WORKBENCH & WAVE 7 PATH DOCTOR      -->
     <!-- =================================================================== -->
-    <div v-if="section === 'doctor'">
+    <SystemHealthPanel v-if="section === 'health'" @backups="checkpointsModal = { open: true, mode: 'checkpoints' }" />
+    <div v-else-if="section === 'doctor'">
       <Wave7PortabilityStudioPanel display-mode="path_doctor_only" />
       <SelfDoctorPanel />
     </div>

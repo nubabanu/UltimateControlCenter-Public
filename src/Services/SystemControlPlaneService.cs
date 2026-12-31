@@ -35,7 +35,7 @@ public sealed class SystemControlPlaneService
     private static readonly DateTime ProcessBootUtc = DateTime.UtcNow;
     private readonly ConcurrentDictionary<string, long> _bootStageMs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _watcherLastToggleIso = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Lock _checkpointLock = new();
+    private static readonly Lock _checkpointLock = new();
 
     private readonly ProcessRunner _runner;
     private readonly CompanionSetupService _companions;
@@ -53,6 +53,7 @@ public sealed class SystemControlPlaneService
     // Strict whitelist of inspectable & checkpointed configuration files (excludes multi-MB scrape caches)
     public static readonly ConfigWhitelistEntry[] KnownConfigs =
     {
+        new("self-updater-config", "self-updater-config.json", "cc", "Updates", "Release source and update preferences", "Object", Array.Empty<string>()),
         new("pc-profile", "pc-profile.json", "root", "Hardware & Paths", "Detected GPU/CPU/OLED profile, peak nits, and vault library directories.", "Object", new[] { "gameToolsDir", "peakNitsDesk4k" }),
         new("user-customization", "user-customization.json", "cc", "Customization & Rules", "Household profile, TopBar/Utility buttons, endpoints, Torznab indexers, custom tweaks, and IF->THEN rules.", "Object", new[] { "profile", "endpoints", "services" }),
         new("user-ui-prefs", "user-ui-prefs.json", "cc", "Appearance & UI", "Active theme, Cockpit/Streamlined mode, language, pinned shortcuts, and per-view UI preferences.", "Object", Array.Empty<string>()),
@@ -142,7 +143,7 @@ public sealed class SystemControlPlaneService
     private static string CcDir => Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
     private static string CheckpointsRoot => Path.Combine(CcDir, "checkpoints");
 
-    private static string ResolveConfigDiskPath(ConfigWhitelistEntry entry) =>
+    internal static string ResolveConfigDiskPath(ConfigWhitelistEntry entry) =>
         entry.Location == "root"
             ? Path.Combine(ProcessRunner.GameToolsDir, entry.FileName)
             : Path.Combine(CcDir, entry.FileName);
@@ -1059,7 +1060,7 @@ public sealed class SystemControlPlaneService
         items = ListCheckpointsInternal()
     };
 
-    private List<Dictionary<string, object?>> ListCheckpointsInternal()
+    internal static List<Dictionary<string, object?>> ListCheckpointsInternal()
     {
         var list = new List<Dictionary<string, object?>>();
         if (!Directory.Exists(CheckpointsRoot)) return list;
@@ -1097,16 +1098,22 @@ public sealed class SystemControlPlaneService
     }
 
     public Dictionary<string, object?> CreateCheckpoint(string label, string reason = "manual")
+        => SaveSnapshot(label, reason);
+
+    internal static Dictionary<string, object?> SaveSnapshot(string label, string reason, string? protect = null)
     {
         lock (_checkpointLock)
         {
             Directory.CreateDirectory(CheckpointsRoot);
             string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff");
             string id = $"ckpt_{stamp}";
+            while (Directory.Exists(Path.Combine(CheckpointsRoot, id)))
+                id = $"ckpt_{stamp}_{Guid.NewGuid():N}";
             string dir = Path.Combine(CheckpointsRoot, id);
             Directory.CreateDirectory(dir);
 
             var capturedIds = new List<string>();
+            var failures = new List<string>();
             foreach (var entry in KnownConfigs)
             {
                 string srcPath = ResolveConfigDiskPath(entry);
@@ -1117,7 +1124,7 @@ public sealed class SystemControlPlaneService
                     File.Copy(srcPath, dstPath, overwrite: true);
                     capturedIds.Add(entry.Id);
                 }
-                catch { }
+                catch (Exception) { failures.Add(entry.Id); }
             }
 
             var manifest = new
@@ -1127,6 +1134,7 @@ public sealed class SystemControlPlaneService
                 reason,
                 createdAtIso = DateTime.UtcNow.ToString("O"),
                 appVersion = AppVersionInfo.Version,
+                failed = failures,
                 files = capturedIds
             };
             AtomicJsonStore.WriteText(Path.Combine(dir, "manifest.json"), JsonSerializer.Serialize(manifest, PrettyJsonOpts));
@@ -1134,7 +1142,8 @@ public sealed class SystemControlPlaneService
             // Keep rolling 30 checkpoints max
             var allDirs = Directory.GetDirectories(CheckpointsRoot, "ckpt_*")
                 .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
-                .Skip(30)
+                .Where(d => Path.GetFileName(d) != protect && d != dir)
+                .Skip(protect == null ? 29 : 28)
                 .ToList();
             foreach (var old in allDirs)
             {
@@ -1143,14 +1152,15 @@ public sealed class SystemControlPlaneService
 
             return new Dictionary<string, object?>
             {
-                ["ok"] = true,
+                ["ok"] = failures.Count == 0,
+                ["failed"] = failures,
                 ["id"] = id,
                 ["label"] = manifest.label,
                 ["reason"] = reason,
                 ["fileCount"] = capturedIds.Count,
                 ["files"] = capturedIds,
                 ["createdAtIso"] = manifest.createdAtIso,
-                ["message"] = $"Saved configuration checkpoint '{manifest.label}' ({capturedIds.Count} config files)."
+                ["message"] = failures.Count > 0 ? $"Could not copy {failures.Count} settings files." : $"Saved configuration checkpoint '{manifest.label}' ({capturedIds.Count} config files)."
             };
         }
     }
@@ -1172,6 +1182,40 @@ public sealed class SystemControlPlaneService
     }
 
     public object RestoreCheckpoint(string checkpointId, IReadOnlyCollection<string>? selectedConfigIds = null, bool createPreRestoreBackup = true)
+        => RestoreSnapshot(checkpointId, selectedConfigIds, createPreRestoreBackup, ReloadInMemoryServicesAfterConfigWrite);
+
+    internal static object RestoreSnapshot(string checkpointId, IReadOnlyCollection<string>? selectedConfigIds = null,
+        bool createPreRestoreBackup = true, Action<IEnumerable<string>>? reload = null)
+    {
+        lock (_checkpointLock)
+            return RestoreLocked(checkpointId, selectedConfigIds, createPreRestoreBackup, reload);
+    }
+
+    internal static IReadOnlyList<(ConfigWhitelistEntry Entry, string Content)> ReadSnapshot(
+        string dir, IReadOnlyCollection<string>? selectedConfigIds)
+    {
+        using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+        var files = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Select(f => f.GetString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (manifest.RootElement.TryGetProperty("failed", out var failed) && failed.GetArrayLength() > 0)
+            throw new InvalidDataException("This backup was incomplete.");
+        var ids = selectedConfigIds is { Count: > 0 } ? selectedConfigIds : files;
+        var pending = new List<(ConfigWhitelistEntry Entry, string Content)>();
+        foreach (var id in ids.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var entry = KnownConfigs.FirstOrDefault(e => e.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+            if (entry == null || !files.Contains(id)) throw new InvalidDataException("Unknown settings section.");
+            string content = File.ReadAllText(Path.Combine(dir, $"{entry.Id}.cfg.json"));
+            using var doc = JsonDocument.Parse(content);
+            if (!doc.RootElement.ValueKind.ToString().Equals(entry.RootKind, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unexpected settings format.");
+            pending.Add((entry, content));
+        }
+        return pending;
+    }
+
+    private static object RestoreLocked(string checkpointId, IReadOnlyCollection<string>? selectedConfigIds,
+        bool createPreRestoreBackup, Action<IEnumerable<string>>? reload)
     {
         string cleanId = SanitizeCheckpointId(checkpointId);
         if (string.IsNullOrEmpty(cleanId))
@@ -1181,36 +1225,38 @@ public sealed class SystemControlPlaneService
         if (!Directory.Exists(dir))
             return new { ok = false, message = $"Checkpoint '{cleanId}' not found." };
 
+        IReadOnlyList<(ConfigWhitelistEntry Entry, string Content)> pending;
+        try { pending = ReadSnapshot(dir, selectedConfigIds); }
+        catch (Exception)
+        {
+            return new { ok = false, message = "Backup is incomplete or invalid. No settings were changed." };
+        }
+        if (pending.Count == 0) return new { ok = false, message = "No matching settings in this checkpoint." };
         Dictionary<string, object?>? safetyCkpt = null;
         if (createPreRestoreBackup)
-            safetyCkpt = CreateCheckpoint($"Auto-Backup Before Restoring {cleanId}", "pre_restore");
+            safetyCkpt = SaveSnapshot($"Before restoring {cleanId}", "pre_restore", cleanId);
+        if (safetyCkpt?["ok"] is false)
+            return new { ok = false, message = "Could not back up current settings. Restore cancelled." };
 
-        var filter = selectedConfigIds != null && selectedConfigIds.Count > 0
-            ? new HashSet<string>(selectedConfigIds, StringComparer.OrdinalIgnoreCase)
-            : null;
-
-        int restored = 0;
         var restoredIds = new List<string>();
-        foreach (var entry in KnownConfigs)
+        foreach (var (entry, content) in pending)
         {
-            if (filter != null && !filter.Contains(entry.Id)) continue;
-            string snapFile = Path.Combine(dir, $"{entry.Id}.cfg.json");
-            if (!File.Exists(snapFile)) continue;
             try
             {
-                string content = File.ReadAllText(snapFile);
-                using var _ = JsonDocument.Parse(content); // verify valid JSON before restoring
                 string targetPath = ResolveConfigDiskPath(entry);
                 Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
                 AtomicJsonStore.WriteText(targetPath, content);
-                restored++;
                 restoredIds.Add(entry.Id);
             }
-            catch { }
+            catch (Exception)
+            {
+                return new { ok = false, restoredIds, safetyCheckpointId = safetyCkpt?["id"],
+                    message = $"Restore stopped at {entry.Id} after {restoredIds.Count} files. Check folder permissions." };
+            }
         }
-
-        ReloadInMemoryServicesAfterConfigWrite(restoredIds);
-
+        int restored = restoredIds.Count;
+        reload?.Invoke(restoredIds);
+        if (reload != null)
         LiveEventBus.Emit(
             category: "action_applied",
             title: "Restored Configuration Checkpoint",
@@ -1225,7 +1271,7 @@ public sealed class SystemControlPlaneService
             restoredCount = restored,
             restoredIds,
             safetyCheckpointId = safetyCkpt?["id"],
-            message = $"Restored {restored} config section(s) from checkpoint '{cleanId}'!"
+            message = $"Restored {restored} config section(s) from checkpoint '{cleanId}'. Restart UCC to load all restored settings."
         };
     }
 

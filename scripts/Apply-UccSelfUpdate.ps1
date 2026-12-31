@@ -76,19 +76,14 @@ function Clear-DirExceptTools([string]$DirPath) {
     }
 }
 
-# 1. Wait cleanly for parent process to exit (only if ParentPid > 0 and matches expected process name!)
+# Wait for the user-confirmed, graceful exit. Never replace files while UCC is active.
 if ($ParentPid -gt 0) {
-    try {
-        $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+    $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+    if ($proc) {
         $expectedBase = [System.IO.Path]::GetFileNameWithoutExtension($ExecutableName)
-        if ($proc -and ($proc.ProcessName -ieq $expectedBase -or $ExecutableName -ieq 'UltimateControlCenter.exe' -and $proc.ProcessName -ieq 'UltimateControlCenter')) {
-            $null = $proc.CloseMainWindow()
-            if (-not $proc.WaitForExit(6000)) {
-                & taskkill.exe /PID $ParentPid /T /F 2>$null | Out-Null
-                Start-Sleep -Milliseconds 800
-            }
-        }
-    } catch {}
+        if ($proc.ProcessName -ine $expectedBase) { throw 'Unexpected parent process. Update cancelled.' }
+        if (-not $proc.WaitForExit(60000)) { throw 'UCC is still running. No files replaced.' }
+    }
 }
 
 # 2. Preserve user-local tools folder inside app\ if present

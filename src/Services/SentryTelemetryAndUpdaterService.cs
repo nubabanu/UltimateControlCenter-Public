@@ -112,7 +112,53 @@ public sealed class SentryTelemetryAndUpdaterService
     private long _sentrySentCount;
     private long _sentryFailCount;
     private string _lastSentryStatus = "Opt-in disabled (local offline trace log active)";
-    private UpdateCheckResult? _lastUpdateCheck;
+    private volatile UpdateCheckResult? _lastUpdateCheck;
+    private readonly SemaphoreSlim _stageGate = new(1, 1);
+    private sealed record Transfer(string Phase, long Received = 0, long? Total = null, string? Message = null);
+    private volatile Transfer _transfer = new("idle");
+    private Process? _installer;
+
+    private void EndTransfer(bool restarting)
+    {
+        var installer = Interlocked.Exchange(ref _installer, null);
+        if (!restarting || installer == null)
+        {
+            installer?.Dispose();
+            _stageGate.Release();
+            return;
+        }
+        // On success this process exits first. A helper that exits while UCC is
+        // still running cancelled the swap, so let the user retry from this session.
+        _ = ObserveInstallerAsync(installer);
+    }
+
+    private async Task ObserveInstallerAsync(Process installer)
+    {
+        try { await installer.WaitForExitAsync(); }
+        catch (InvalidOperationException) { }
+        finally
+        {
+            installer.Dispose();
+            _transfer = new("failed", Message: "The installer stopped before UCC closed. Save your work and try again.");
+            _stageGate.Release();
+        }
+    }
+
+    public object GetTransfer() => new { ok = true, transfer = _transfer, lastCheck = _lastUpdateCheck };
+
+    internal static void MigrateReleaseSource(SelfUpdaterConfig cfg)
+    {
+        // Preserve custom sources and LAN installations. Only migrate the old project default.
+        if (string.Equals(cfg.GitHubRepo, "nubabanu/" + "UltimateControlCenter", StringComparison.OrdinalIgnoreCase))
+        {
+            cfg.GitHubRepo = "nubabanu/UltimateControlCenter-Public";
+            cfg.GitHubToken = "";
+            if (cfg.SourceMode == "cloudflare_portal" &&
+                string.Equals(cfg.PortalReleaseUrl, new SelfUpdaterConfig().PortalReleaseUrl, StringComparison.OrdinalIgnoreCase))
+                cfg.SourceMode = "github_releases";
+        }
+    }
+
     private Func<(string PrimaryRelay, string SecondaryRelay, string RoomId, string RoomToken)>? _relayCredsResolver;
 
     public void AttachCloudParty(CloudPartyAndSyncService cloudParty)
@@ -135,6 +181,7 @@ public sealed class SentryTelemetryAndUpdaterService
             _updaterCfg.PortalReleaseUrl = "https://ucc.zuhal.dev/api/release/latest";
         if (string.IsNullOrWhiteSpace(_updaterCfg.SecondaryPortalReleaseUrl))
             _updaterCfg.SecondaryPortalReleaseUrl = "https://ucc.zuhalkaradavut.me/api/release/latest";
+        MigrateReleaseSource(_updaterCfg);
         LoadRecentLocalSpans();
     }
 
@@ -536,6 +583,8 @@ public sealed class SentryTelemetryAndUpdaterService
             hasRollbackBackup = Directory.Exists(rollbackDir),
             rollbackDir,
             lastCheck = _lastUpdateCheck,
+            transfer = _transfer,
+            edition = FileVersionInfo.GetVersionInfo(typeof(AppVersionInfo).Assembly.Location).ProductName,
             config = new
             {
                 enabled = cfg.Enabled,
@@ -620,7 +669,7 @@ public sealed class SentryTelemetryAndUpdaterService
         }
 
         const string PrivateZipDistributionMsg =
-            "Version check succeeded; binary is distributed privately via portable ZIP / LAN Pack — pick a local release .zip to apply in-place";
+            "No installable ZIP in this release. Choose a local Standard Edition ZIP or try again later.";
 
         var order = new List<string> { cfg.SourceMode };
         if (cfg.AutoFallbackSources)
@@ -648,14 +697,15 @@ public sealed class SentryTelemetryAndUpdaterService
                     if (src == "cloudflare_portal" && string.IsNullOrWhiteSpace(res.DownloadUrl))
                     {
                         bool resolvedViaGitHub = false;
-                        if (!string.IsNullOrWhiteSpace(cfg.GitHubToken))
+                        if (!string.IsNullOrWhiteSpace(cfg.GitHubRepo))
                         {
                             try
                             {
                                 var ghRes = await CheckGitHubReleasesAsync(cfg, cur, ct);
-                                if (ghRes.Ok && !string.IsNullOrWhiteSpace(ghRes.DownloadUrl))
+                                if (ghRes.Ok && !string.IsNullOrWhiteSpace(ghRes.DownloadUrl) && CompareSemVer(ghRes.LatestVersion, res.LatestVersion) >= 0)
                                 {
                                     res.DownloadUrl = ghRes.DownloadUrl;
+                                    res.ExpectedSha256 = ghRes.ExpectedSha256;
                                     res.DirectDownloadAvailable = true;
                                     res.UsedFallbackSource = true;
                                     res.SourceUsed = $"{res.SourceUsed} + github_releases";
@@ -665,7 +715,7 @@ public sealed class SentryTelemetryAndUpdaterService
                                         res.UpdateAvailable = ghRes.UpdateAvailable;
                                     }
                                     res.Message = res.UpdateAvailable
-                                        ? $"Update v{res.LatestVersion} available via authenticated GitHub Releases!"
+                                        ? $"Update v{res.LatestVersion} available via GitHub Releases!"
                                         : $"Up to date (v{cur} matches v{res.LatestVersion}).";
                                     resolvedViaGitHub = true;
                                 }
@@ -755,7 +805,7 @@ public sealed class SentryTelemetryAndUpdaterService
                     PublishedAt = pub,
                     Message = hasDirectDl
                         ? (newer ? $"Update v{latest} available via {host}!" : $"Up to date (v{cur} matches {host} v{latest}).")
-                        : "Version check succeeded; binary is distributed privately via portable ZIP / LAN Pack — pick a local release .zip to apply in-place"
+                        : "No installable ZIP in this release. Choose a local Standard Edition ZIP or try again later."
                 };
             }
             catch (Exception ex)
@@ -777,7 +827,7 @@ public sealed class SentryTelemetryAndUpdaterService
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.GitHubToken.Trim());
         using var resp = await SharedHttp.SendAsync(req, cts.Token);
         if (!resp.IsSuccessStatusCode)
-            return new UpdateCheckResult { Ok = false, Message = $"GitHub API HTTP {(int)resp.StatusCode} (private repo needs optional token or Friend Portal)" };
+            return new UpdateCheckResult { Ok = false, Message = $"GitHub API HTTP {(int)resp.StatusCode}" };
         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(cts.Token));
         var r = doc.RootElement;
         string tag = r.TryGetProperty("tag_name", out var t) ? (t.GetString() ?? cur) : cur;
@@ -816,7 +866,7 @@ public sealed class SentryTelemetryAndUpdaterService
             PublishedAt = r.TryGetProperty("published_at", out var p) ? (p.GetString() ?? "") : "",
             Message = hasDirectDl
                 ? (newer ? $"Update v{latest} available on GitHub Releases!" : $"Up to date (v{cur} matches GitHub v{latest}).")
-                : "Version check succeeded; binary is distributed privately via portable ZIP / LAN Pack — pick a local release .zip to apply in-place"
+                : "No installable ZIP in this release. Choose a local Standard Edition ZIP or try again later."
         };
     }
 
@@ -858,6 +908,30 @@ public sealed class SentryTelemetryAndUpdaterService
 
     public async Task<object> ApplyStagedUpdateAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly = false, CancellationToken ct = default)
     {
+        if (!await _stageGate.WaitAsync(0, ct))
+            return new { ok = false, message = "Another update is already in progress." };
+        bool restarting = false;
+        try
+        {
+            _transfer = new("preparing");
+            var result = await StageCoreAsync(zipPathOverride, downloadUrlOverride, expectedSha256, dryRunOnly, ct);
+            var info = JsonSerializer.SerializeToElement(result);
+            restarting = info.TryGetProperty("restarting", out var r) && r.GetBoolean();
+            bool success = info.TryGetProperty("ok", out var ok) && ok.GetBoolean();
+            _transfer = new(success ? (restarting ? "restarting" : "ready") : "failed",
+                Message: info.TryGetProperty("message", out var msg) ? msg.GetString() : null);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _transfer = new("failed", Message: $"Update stopped ({ex.GetType().Name}). Retry when ready.");
+            return new { ok = false, message = _transfer.Message };
+        }
+        finally { EndTransfer(restarting); }
+    }
+
+    private async Task<object> StageCoreAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly = false, CancellationToken ct = default)
+    {
         SelfUpdaterConfig cfg;
         lock (_lock) cfg = _updaterCfg;
 
@@ -865,7 +939,15 @@ public sealed class SentryTelemetryAndUpdaterService
         Directory.CreateDirectory(stageRoot);
         string targetZip = Path.Combine(stageRoot, "ucc-update.zip");
 
-        if (!string.IsNullOrWhiteSpace(zipPathOverride) && File.Exists(zipPathOverride))
+        bool fromWeb = !string.IsNullOrWhiteSpace(downloadUrlOverride) && string.IsNullOrWhiteSpace(zipPathOverride);
+        if (fromWeb && cfg.VerifySha256 && !Regex.IsMatch(expectedSha256 ?? "", "^[a-fA-F0-9]{64}$"))
+            return new { ok = false, message = "The release has no valid SHA-256 checksum. Download cancelled." };
+        if (fromWeb && !string.IsNullOrEmpty(expectedSha256) && File.Exists(targetZip)
+            && ComputeFileSha256(targetZip).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            _transfer = new("verifying");
+        }
+        else if (!string.IsNullOrWhiteSpace(zipPathOverride) && File.Exists(zipPathOverride))
         {
             File.Copy(zipPathOverride, targetZip, overwrite: true);
         }
@@ -923,7 +1005,18 @@ public sealed class SentryTelemetryAndUpdaterService
                     }
                     await using (var fs = File.Create(targetZip))
                     {
-                        await resp.Content.CopyToAsync(fs, ct);
+                        long received = 0;
+                        long? total = resp.Content.Headers.ContentLength;
+                        _transfer = new("downloading", 0, total);
+                        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                        byte[] buffer = new byte[81920];
+                        int n;
+                        while ((n = await stream.ReadAsync(buffer.AsMemory(), ct)) != 0)
+                        {
+                            await fs.WriteAsync(buffer.AsMemory(0, n), ct);
+                            received += n;
+                            _transfer = new("downloading", received, total);
+                        }
                     }
                     downloaded = true;
                     break;
@@ -942,16 +1035,18 @@ public sealed class SentryTelemetryAndUpdaterService
             return new { ok = false, message = "Provide either a local release ZIP path or a verified https:// downloadUrl." };
         }
 
+        _transfer = new("verifying");
         string actualSha = ComputeFileSha256(targetZip);
         if (cfg.VerifySha256 && !string.IsNullOrWhiteSpace(expectedSha256)
             && !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             try { File.Delete(targetZip); } catch { }
-            return new { ok = false, message = $"SHA-256 verification FAILED! Expected {expectedSha256[..12]}..., got {actualSha[..12]}.... Aborted safely." };
+            return new { ok = false, message = $"SHA-256 verification FAILED! Got {actualSha[..12]}.... Aborted safely." };
         }
 
         string extractDir = Path.Combine(stageRoot, "extracted");
         if (Directory.Exists(extractDir)) Directory.Delete(extractDir, true);
+        _transfer = new("extracting");
         ZipFile.ExtractToDirectory(targetZip, extractDir, true);
 
         string? foundExe = Directory.EnumerateFiles(extractDir, "UltimateControlCenter.exe", SearchOption.AllDirectories).FirstOrDefault();
@@ -980,12 +1075,27 @@ public sealed class SentryTelemetryAndUpdaterService
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        Process.Start(psi);
-        _runner.Log("Self-Updater", $"Launched atomic update swapper (SHA-256 {actualSha[..12]}...). App will restart in 2 seconds.");
-        return new { ok = true, sha256 = actualSha, restarting = true, message = "Verified SHA-256 & started atomic update swapper — Ultimate Control Center will restart cleanly with all settings preserved!" };
+        _installer = Process.Start(psi) ?? throw new InvalidOperationException("Installer did not start.");
+        _runner.Log("Self-Updater", $"Launched atomic update swapper (SHA-256 {actualSha[..12]}...). Waiting for graceful shutdown.");
+        return new { ok = true, sha256 = actualSha, restarting = true, message = "The update is ready. UCC will restart after closing." };
     }
 
     public object RollbackToPreviousVersion()
+    {
+        if (!_stageGate.Wait(0)) return new { ok = false, message = "Update already in progress." };
+        bool restarting = false;
+        try
+        {
+            object result = StartRollback();
+            var info = JsonSerializer.SerializeToElement(result);
+            restarting = info.TryGetProperty("restarting", out var r) && r.GetBoolean();
+            if (restarting) _transfer = new("restarting");
+            return result;
+        }
+        finally { EndTransfer(restarting); }
+    }
+
+    private object StartRollback()
     {
         string rollbackDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "app_prev_rollback");
         string rollbackExe = Path.Combine(rollbackDir, "UltimateControlCenter.exe");
@@ -1011,7 +1121,7 @@ public sealed class SentryTelemetryAndUpdaterService
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            Process.Start(psi);
+            _installer = Process.Start(psi) ?? throw new InvalidOperationException("Installer did not start.");
             _runner.Log("Self-Updater", "Started 1-click rollback to previous Ultimate Control Center build.");
             return new { ok = true, restarting = true, message = "Restoring previous build — Ultimate Control Center will restart in 2 seconds with all settings intact." };
         }

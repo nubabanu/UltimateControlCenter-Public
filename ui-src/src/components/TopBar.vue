@@ -11,6 +11,16 @@ const autoHideHardwarePills = useViewPref('layout', 'autoHideHardwarePills', tru
 const hiddenTopActions = useViewPref('layout', 'hiddenTopActions', []);
 const omniboxSearchKey = useViewPref('shortcuts', 'omniboxSearchKey', 'Ctrl+K');
 const crestOpen = ref(false);
+const releaseVersion = ref('');
+let releasePoll = null;
+async function readReleaseNotice() {
+  try {
+    const data = await api('/api/ecosystem/updater/progress');
+    const next = data?.lastCheck?.updateAvailable ? data.lastCheck.latestVersion : '';
+    if (next && next !== releaseVersion.value) notify('UCC v' + next + ' is available in Update Center.');
+    releaseVersion.value = next;
+  } catch { /* Optional, retried when the window is visible. */ }
+}
 const appVersionLabel = computed(() => {
   const version = store.dash?.appVersion;
   return [version && 'v' + version].filter(Boolean).join(' · ');
@@ -218,6 +228,7 @@ onMounted(() => {
   applyTheme(activeTheme.value || 'breeze-dark');
   pollControllersAndUndo();
   loadHouseholdPill();
+  releasePoll = startVisibilityAwarePoll(readReleaseNotice, 20000);
   batTimer = startVisibilityAwarePoll(pollControllersAndUndo, 15000);
   window.addEventListener('keydown', onGlobalKeyNav);
   window.addEventListener('mouseup', onGlobalMouseNav);
@@ -226,6 +237,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  releasePoll?.stop();
   batTimer?.stop();
   batTimer = null;
   window.removeEventListener('keydown', onGlobalKeyNav);
@@ -389,6 +401,9 @@ function onTopbarPointerDown(e) {
     </div>
 
     <div class="topbar-actions">
+      <button v-if="releaseVersion" class="btn btn-sm btn-emerald" title="Update Center" @click="navigateToFeature({ tab: 'tab-doctor', subTab: 'updater' })">
+        <BreezeIcon name="download" :size="13" /> v{{ releaseVersion }}
+      </button>
       <button
         type="button"
         class="btn btn-sm"

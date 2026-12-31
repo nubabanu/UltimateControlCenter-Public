@@ -1,0 +1,24 @@
+#!/bin/sh
+# Review the exact ref updates being pushed. Never include uncommitted changes.
+set -eu
+if ! command -v coderabbit >/dev/null 2>&1; then
+  echo 'CodeRabbit push review skipped. Install the CodeRabbit CLI and sign in to enable it.' >&2
+  exit 0
+fi
+zero=0000000000000000000000000000000000000000
+head=$(git rev-parse HEAD)
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
+  [ "$local_sha" != "$zero" ] || continue
+  if [ "$local_sha" != "$head" ]; then
+    echo "CodeRabbit local push review skipped for $remote_ref because it is not checked out." >&2
+    continue
+  fi
+  if [ "$remote_sha" = "$zero" ]; then
+    remote_sha=$(git symbolic-ref --quiet "refs/remotes/$1/HEAD" || git rev-parse --verify HEAD^1) || continue
+    remote_sha=$(git merge-base "$head" "$remote_sha") || continue
+  fi
+  if ! coderabbit review --committed --base-commit "$remote_sha" --agent </dev/null; then
+    echo "CodeRabbit could not review $remote_ref. Check coderabbit auth status." >&2
+  fi
+done

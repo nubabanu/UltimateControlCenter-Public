@@ -13,7 +13,13 @@ UCC brings game libraries, media playback, display switching and audio controls 
 
 Windows sign-in startup is optional and opens Standard Edition in the system tray. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
 
+## Recovery and updates in v10.51.3
+
+Open **Diagnostics & Rollback** for **System Health** and **Update Center**. Create a settings backup before changing devices. If the normal window fails to open, close UCC and run `UltimateControlCenter.exe --safe-mode` to restore settings without starting integrations. See the [release notes](releases/v10.51.3.md) for details.
+
 ## Build from source
+
+To test the app and create a portable archive in a new directory, run `pwsh -NoProfile -File ./Build-Standard.ps1 -Destination ../ucc-dist`. The interface tests require Microsoft Edge or a Playwright Chromium installation.
 
 Use Windows x64 with the .NET 11 SDK, Node.js 24 and PowerShell 7. Run these commands from the repository root.
 

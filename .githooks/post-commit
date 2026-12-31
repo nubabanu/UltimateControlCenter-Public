@@ -1,0 +1,14 @@
+#!/bin/sh
+# Review the recorded commit only. A post-commit hook cannot reject the commit.
+set -eu
+if ! command -v coderabbit >/dev/null 2>&1; then
+  echo 'CodeRabbit local review skipped. Install the CodeRabbit CLI and sign in to enable it.' >&2
+  exit 0
+fi
+parent=$(git rev-parse --verify HEAD^1 2>/dev/null) || {
+  echo 'CodeRabbit local review skipped. This commit has no parent.' >&2
+  exit 0
+}
+if ! coderabbit review --committed --base-commit "$parent" --agent </dev/null; then
+  echo 'CodeRabbit did not finish. Check coderabbit auth status and retry the review.' >&2
+fi

@@ -83,7 +83,8 @@ internal static class Program
         // Initialize portable PC profile BEFORE any service static fields read ProcessRunner.GameToolsDir
         PcProfileManager.Initialize(gameToolsArg, workspaceArg, profileArg, isolatedTest, shadowReadOnlyCatalog);
         SubsystemFaultBus.InstallGlobalTraps();
-        UniversalPlatformResolver.DisableProcessEcoQosAndBoostCurrentProcess();
+        bool safeMode = MaintenanceCenter.IsSafeLaunch(args, ProcessRunner.GameToolsDir);
+        if (!safeMode) UniversalPlatformResolver.DisableProcessEcoQosAndBoostCurrentProcess();
 
         string pendingUriFile = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "pending-protocol-uri.txt");
         if (!string.IsNullOrWhiteSpace(incomingProtocolUri) && !isolatedTest)
@@ -129,6 +130,17 @@ internal static class Program
                 }
             }
             try { mutex.Dispose(); } catch { }
+            return;
+        }
+
+        if (safeMode)
+        {
+            try { MaintenanceCenter.RunRecovery(headlessTest); }
+            finally
+            {
+                if (isFirstInstance) mutex.ReleaseMutex();
+                mutex.Dispose();
+            }
             return;
         }
 
@@ -552,7 +564,7 @@ internal static class Program
                                     runner.Log("Updater", $"Update available: v{upd.LatestVersion} (current v{upd.CurrentVersion}) via {upd.SourceUsed}");
                                     if (sentryUpdater.GetUpdaterMode().Equals("auto", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(upd.DownloadUrl))
                                     {
-                                        try { await sentryUpdater.ApplyStagedUpdateAsync(null, upd.DownloadUrl, upd.ExpectedSha256, dryRunOnly: false); } catch { }
+                                        await sentryUpdater.ApplyStagedUpdateAsync(null, upd.DownloadUrl, upd.ExpectedSha256, dryRunOnly: true);
                                     }
                                 }
                             }
@@ -861,6 +873,8 @@ builder.Services.AddSingleton<UniversalCleanupService>();
             await next();
         });
 
+        app.Use((HttpContext context, Func<Task> next) => MaintenanceCenter.CaptureBeforeChange(context, next));
+
         // Universal /api/* Activity Logger (skips noisy polls/media/log routes, never logs request bodies or secrets)
         app.Use(async (ctx, next) =>
         {
@@ -941,6 +955,7 @@ builder.Services.AddSingleton<UniversalCleanupService>();
         app.MapWave6Endpoints();
         app.MapWave7Endpoints();
         app.MapSystemControlPlaneEndpoints();
+        app.MapMaintenance();
 
         app.MapGet("/healthz", () => "ok").ShortCircuit();
 

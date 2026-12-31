@@ -89,6 +89,18 @@ test.afterAll(async () => {
   }
 });
 
+// Each Playwright page has its own localStorage, but the four pages share
+// one isolated UCC server. A previous test's language or library selection
+// would otherwise overwrite the next page's preferences during hydration.
+test.beforeEach(async ({ request }) => {
+  const result = await request.post(`${baseUrl}/api/system/ui-prefs`, {
+    headers: { 'X-UCC-Token': sessionToken },
+    data: {}
+  });
+  expect(result.ok()).toBe(true);
+  expect((await result.json()).ok).toBe(true);
+});
+
 const ALL_21_SIDEBAR_TABS = [
   'Home & Scenes',
   'Quick & Continue',
@@ -133,7 +145,7 @@ test('All 21 Sidebar tabs, Games sub-tabs, Omnibox, and Streamlined/Cockpit mode
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 
@@ -283,7 +295,7 @@ test('Active downloads immediately appear in Games, Movies, TV Series & Music Li
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 
@@ -322,7 +334,7 @@ test('Full Trilingual (TR & DE) localization covers Customization & Portability 
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 
@@ -374,4 +386,65 @@ test('Full Trilingual (TR & DE) localization covers Customization & Portability 
   await langBtn.click(); // DE -> EN
   await expect.poll(async () => await page.evaluate(() => document.documentElement.lang)).toBe('en');
   await expect(page.locator('main.main-content')).toContainText('Bloatware, Actively Harmful Apps & Long-Unused Program Uninstaller');
+});
+
+test('System Health checks files and supports reversible safe startup and settings snapshots', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+      onboarding: { wizardCompletedV9: true }, app: { uiMode: 'cockpit', uiLang: 'en' }
+    }));
+  });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  // Exercise the real local checks without contacting external accounts on CI.
+  await page.route('**/api/system-control/connections/test-all', route => route.fulfill({
+    json: { ok: true, configuredCount: 2, healthyCount: 1, items: [{ id: 'media', name: 'Test media', configured: true, status: 'offline' }] }
+  }));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Diagnostics & Rollback' }).first().click();
+  await page.getByRole('button', { name: /5\. System Health/ }).click();
+  const panel = page.getByTestId('system-health');
+  await expect(panel).toContainText('Test media');
+  await expect(panel).toContainText('Files look healthy');
+  await panel.getByRole('button', { name: 'Back up now' }).click({ timeout: 30000 });
+  await expect(panel).toContainText('Manual settings backup');
+  const post = async (path, data) => {
+    const response = await page.request.post(baseUrl + path, { data, headers: { 'X-UCC-Token': sessionToken } });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  const get = async path => (await page.request.get(baseUrl + path, { headers: { 'X-UCC-Token': sessionToken } })).json();
+  const saved = (await get('/api/system-control/checkpoints')).items[0];
+  expect(saved.fileCount).toBeGreaterThan(0);
+  await post('/api/system/ui-prefs', { app: { uiLang: 'tr' } });
+  const restore = await post('/api/system-control/checkpoints/restore', { id: saved.id, selectedSections: ['user-ui-prefs'] });
+  expect(restore.ok).toBe(true);
+  expect(restore.safetyCheckpointId).toBeTruthy();
+  expect((await get('/api/system/ui-prefs')).prefs?.app?.uiLang).not.toBe('tr');
+  try {
+    expect((await post('/api/maintenance/safe-start', { enabled: true })).safeNext).toBe(true);
+    expect((await get('/api/maintenance/health')).safeNext).toBe(true);
+  } finally { await post('/api/maintenance/safe-start', { enabled: false }); }
+  expect((await get('/api/maintenance/health')).safeNext).toBe(false);
+  await post('/api/ecosystem/updater/config', { mode: 'manual' });
+  expect((await get('/api/system-control/checkpoints')).items[0].reason).toBe('automatic');
+  expect(errors).toEqual([]);
+});
+
+test('Update Center shows release notes and download progress without installing', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+    onboarding: { wizardCompletedV9: true }, app: { uiMode: 'cockpit', uiLang: 'en' }
+  })));
+  const lastCheck = { ok: true, updateAvailable: true, directDownloadAvailable: true, latestVersion: '99.0.0', releaseNotes: 'Preview release notes', sourceUsed: 'test' };
+  const transfer = { phase: 'downloading', received: 1048576, total: 2097152 };
+  await page.route('**/api/ecosystem/updater/status', route => route.fulfill({ json: {
+    ok: true, currentVersion: '10.51.3', config: { sourceMode: 'github_releases', mode: 'notify' }, lastCheck, transfer
+  }}));
+  await page.route('**/api/ecosystem/updater/progress', route => route.fulfill({ json: { ok: true, transfer, lastCheck } }));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Diagnostics & Rollback' }).first().click();
+  await page.getByRole('button', { name: /4\. Update Center/ }).click();
+  await expect(page.getByText('Preview release notes')).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: 'Download progress' })).toHaveAttribute('value', '1048576');
+  await expect(page.getByRole('button', { name: 'Install and restart' })).toBeDisabled();
 });
