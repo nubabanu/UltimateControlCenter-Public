@@ -30,8 +30,14 @@ public sealed partial class DlcAndIntegrityService
     private T? ReadRecord<T>(string file) where T : class
     {
         string path = Path.Combine(Records, file + ".json");
-        if (!File.Exists(path)) return null;
-        return JsonSerializer.Deserialize<T>(File.ReadAllText(path));
+        // A previous policy may permit a request that the current policy forbids.
+        if (file == "policy")
+        {
+            if (!File.Exists(path) && !File.Exists(path + ".prev")) return null;
+            return JsonSerializer.Deserialize<T>(File.ReadAllText(path)) ?? throw new JsonException("Invalid DLC policy.");
+        }
+        string? text = AtomicJsonStore.ReadTextOrRecoverPrev(path);
+        return text == null ? null : JsonSerializer.Deserialize<T>(text);
     }
     private IEnumerable<T> Recent<T>(string prefix) where T : class
     {
@@ -260,7 +266,21 @@ public sealed partial class DlcAndIntegrityService
                 string dst = CheckedPath(job.Root, undo ? f.From : f.To);
                 if (undo && !File.Exists(src) && File.Exists(dst) && Digest(dst) == f.Sha256) continue;
                 bool copy = undo && !File.Exists(src);
-                if (copy) File.Copy(Backup(i), dst, false);
+                if (copy)
+                {
+                    string temporary = dst + "." + Guid.NewGuid().ToString("N") + ".restoring";
+                    try
+                    {
+                        File.Copy(Backup(i), temporary, false);
+                        if (Digest(temporary) != f.Sha256) throw new IOException("Restore verification failed.");
+                        File.Move(temporary, dst, false);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(temporary)) File.Delete(temporary); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
+                }
                 else
                 {
                     if (Digest(src) != f.Sha256) throw new IOException("File changed.");

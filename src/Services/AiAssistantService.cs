@@ -6665,7 +6665,7 @@ public sealed class AiAssistantService : IDisposable
                         var dlcObj = await _dlcIntegrity.GetComprehensiveGameDlcsAsync(matchedG?.Name ?? qTitle, matchedG?.SteamAppId ?? "", matchedG?.Dir ?? "", false);
                         using var dd = JsonDocument.Parse(JsonSerializer.Serialize(dlcObj, CamelOpts));
                         if (dd.RootElement.TryGetProperty("summary", out var sm))
-                            parts.Add($"DLC Summary for '{matchedG?.Name ?? qTitle}': Steam={sm.GetProperty("totalSteamDlcs").GetInt32()} (Installed {sm.GetProperty("installedSteamDlcs").GetInt32()}), GOG Local={sm.GetProperty("localGogDlcsInstalled").GetInt32()}, Engine/EA/Paradox Packs={sm.GetProperty("localEnginePacksInstalled").GetInt32()}");
+                            parts.Add($"DLC Summary for '{matchedG?.Name ?? qTitle}': Steam={sm.GetProperty("totalSteamDlcs").GetInt32()} (Depot matches · unverified {sm.GetProperty("installedSteamDlcs").GetInt32()}), GOG Local={sm.GetProperty("localGogDlcsInstalled").GetInt32()}, Engine/EA/Paradox Packs={sm.GetProperty("localEnginePacksInstalled").GetInt32()}");
                     }
                     return (true, parts.Count > 0 ? string.Join(" | ", parts) : "Multiplayer & DLC services checked.", "tab-games");
                 }

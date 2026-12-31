@@ -40,6 +40,30 @@ public sealed class DlcActionsTests : IDisposable
         Assert.Equal("Rejected", _service.DispatchDlc("100", "unknown").State);
         Assert.Equal(2, _sent.Count);
     }
+    [Fact]
+    public void TruncatedChangeRestoresFromPreviousJournalEntry()
+    {
+        string path = Path.Combine(_root, "addon.esp");
+        File.WriteAllText(path, "original pack");
+        string? approval = ActionFor("addon.esp", true).GetProperty("token").GetString();
+        string id = ActionFor("addon.esp", false, approval).GetProperty("id").GetString()!;
+        string record = Path.Combine(_root, "dlc-actions", "change-" + id + ".json");
+        Assert.True(File.Exists(record + ".prev"));
+        File.WriteAllText(record, "{");
+        var plan = Json(_service.UndoDlc(id, true, null));
+        Assert.True(Ok(plan));
+        Assert.True(Ok(Json(_service.UndoDlc(id, false, plan.GetProperty("token").GetString()))));
+        Assert.Equal("original pack", File.ReadAllText(path));
+    }
+    [Fact]
+    public void TruncatedPolicyWillNotRevertToOlderAuthorization()
+    {
+        _service.DlcPolicy(false);
+        _service.DlcPolicy(true);
+        File.WriteAllText(Path.Combine(_root, "dlc-actions", "policy.json"), "{");
+        Assert.Throws<JsonException>(() => _service.DispatchDlc("100"));
+        Assert.Empty(_sent);
+    }
     public void Dispose() => Directory.Delete(_root, true);
     private static JsonElement Json(object input) => JsonSerializer.SerializeToElement(input);
     private JsonElement ActionFor(string file, bool preview, string? approved = "") =>

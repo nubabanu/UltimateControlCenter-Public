@@ -1,5 +1,5 @@
 <script setup>
-import { reviewFiles, requestDlc, requestBatch, settings as dlcOptions } from '../composables/dlcActions';
+import { reviewFiles, requestDlc, requestBatch, syncPolicy, settings as dlcOptions } from '../composables/dlcActions';
 import { ref, computed, watch, defineAsyncComponent } from 'vue';
 import {
   store, TOKEN, api, notify, gameCoverUrl, fallbackGameSvgUrl, setItemProgress,
@@ -947,6 +947,7 @@ async function loadStoreDlcs() {
     });
     const [r] = await Promise.all([
       api(`/api/games/dlcs?${q.toString()}`),
+      syncPolicy().catch(() => notify('Cannot read Steam preferences. Requests paused. Check DLC dashboard → Settings.', true)),
       loadParadoxMatchForGame(g)
     ]);
     if (r?.ok) dlcData.value = r;
