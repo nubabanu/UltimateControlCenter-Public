@@ -194,7 +194,7 @@ public sealed partial class CinemaAndSystemService
                 game["api"]?.ToString()?.ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9"),
             sessionReading=reading?.Key==titleKey?reading:null,
             exe=Path.GetFileName(file),engine=game["engine"],hdr=game["hdrStatus"],injections=game["avEvidence"],rtssHookOverride=game["avHookOverride"],
-            rtssLimit=game["fpsCap"+selected.Mode],suggested=SuggestedCap(selected.Mode),customRtss=game["hasCustomRtss"],
+            rtssLimit=game["fpsCap"+selected.Mode],suggested=GameSessionOptimizer.SuggestedCap(selected.Hz),customRtss=game["hasCustomRtss"],
             recommended=GameOptimizationEngineService.FindOptimizedProfile(game["name"]?.ToString()),
             telemetry=observed?new {snap.LiveFps,snap.Low1Fps,snap.FrameMs,snap.P99Ms,snap.Stutters,snap.SparklineMs}:null};
         var matrix=screens.SelectMany(panel=>outputs.Select(o=>

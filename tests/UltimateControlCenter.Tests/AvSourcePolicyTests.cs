@@ -44,11 +44,14 @@ public sealed class AvSourcePolicyTests
     [InlineData("FHD480",480,460)]
     [InlineData("TV120",120,116)]
     [InlineData("4K240",120,116)]
+    [InlineData("4K240",144,138)]
+    [InlineData("TV120",60,57)]
     public void SessionRespectsHooksAndExclusions(string mode,int hz,int cap)
     {
         var profile=new AvProfile{PaceSession=true,UnityDisplay="desktop"};
         var screen=new AvScreen(mode,hz,800,true);
         var plan=GameSessionOptimizer.Build(profile,screen,true,true,true,true,false);
+        Assert.Equal(cap,GameSessionOptimizer.SuggestedCap(screen.Hz));
         Assert.Equal(cap,plan.TargetFps);
         Assert.Equal("hook-disabled",plan.Pacing);
         Assert.Equal("responsive",plan.Strategy);

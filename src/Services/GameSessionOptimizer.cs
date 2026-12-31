@@ -46,6 +46,7 @@ public static class GameSessionOptimizer
         if(screen.Width>0 && screen.Height>0)return (screen.Width,screen.Height);
         return screen.Mode=="FHD480"?(1920,1080):(3840,2160);
     }
+    public static int SuggestedCap(int hz)=>hz switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(hz*.96))};
     public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy)
     {
         if(!p.Valid())throw new InvalidDataException("Invalid game session settings.");
@@ -53,7 +54,7 @@ public static class GameSessionOptimizer
         bool speed=allow && (p.Session=="responsive" || p.Session=="auto" && (competitive || p.Quality=="high_fps"));
         string strategy=!allow?"off":speed?"responsive":"balanced";
         int hz=Math.Max(1,screen.Hz);
-        int target=p.TargetFps>0?Math.Min(hz,p.TargetFps):hz switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(hz*.96))};
+        int target=p.TargetFps>0?Math.Min(hz,p.TargetFps):SuggestedCap(hz);
         string pacing=!allow?"off":hookDisabled?"hook-disabled":!p.PaceSession?"keep":legacy && p.TargetFps==0?"legacy-keep":"existing-rtss";
         string args="";
         if(allow && unity && p.UnityDisplay!="keep")
