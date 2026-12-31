@@ -852,6 +852,7 @@ public sealed partial class TasteDiscoveryAndSpaceService
             _playniteParity?.ApplyOverridesAndPlaytimeToCard(clone);
             result.Add(clone);
         }
+        _playniteParity?.DescribeSharedLaunchTargets(result);
         lock (_enrichedGamesLock)
         {
             _lastRawGamesRef = rawGames;

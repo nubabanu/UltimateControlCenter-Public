@@ -4323,6 +4323,66 @@ public sealed class PlayniteParityService : IDisposable
     // =========================================================================
     // 7. MERGE OVERRIDES & LOCAL PLAYTIME INTO EVERY LIBRARY CARD (O(1) LOOKUP)
     // =========================================================================
+    // Keep every source record addressable. Only the library projection groups aliases.
+    public void DescribeSharedLaunchTargets(List<JsonObject> cards)
+    {
+        var database = GetPlaytimeDb();
+        GamePlaySession[] sessions;
+        lock (_lock) sessions = database.Sessions.ToArray();
+        DescribeTargets(cards, sessions);
+    }
+
+    public static void DescribeTargets(IEnumerable<JsonObject> cards, IEnumerable<GamePlaySession> sessions)
+    {
+        static string? Target(JsonObject card)
+        {
+            if (card["isInstalled"]?.GetValue<bool>() != true || card["isHidden"]?.GetValue<bool>() == true ||
+                card["isEmulatorRom"]?.GetValue<bool>() == true || card["isCustomGame"]?.GetValue<bool>() == true)
+                return null;
+            var exe = card["exe"]?.ToString();
+            if (string.IsNullOrWhiteSpace(exe) || !Path.IsPathFullyQualified(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return null;
+            try
+            {
+                return string.Join('\0', Path.GetFullPath(exe).ToUpperInvariant(), card["exeArgs"]?.ToString(),
+                    card["launchArgs"]?.ToString(), card["arguments"]?.ToString());
+            }
+            catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return null; }
+        }
+
+        foreach (var group in cards.GroupBy(Target).Where(g => g.Key != null && g.Count() > 1))
+        {
+            var members = group.ToList();
+            var primary = members.OrderByDescending(c => c["profileFile"] != null)
+                .ThenByDescending(c => c["playtimeHours"]?.GetValue<double>() ?? 0)
+                .ThenBy(c => c["id"]?.ToString(), StringComparer.Ordinal).First();
+            var ids = members.Select(c => c["id"]!.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var spans = sessions.Where(s => ids.Contains(s.GameId) && s.EndTs > s.StartTs && s.StartTs > 0)
+                .OrderBy(s => s.StartTs).ToList();
+            long seconds = 0, end = 0;
+            int count = 0;
+            foreach (var span in spans)
+            {
+                if (span.StartTs >= end) count++;
+                seconds += Math.Max(0, span.EndTs - Math.Max(span.StartTs, end));
+                end = Math.Max(end, span.EndTs);
+            }
+            // Session history can be pruned. Preserve historical totals without adding two
+            // copies of the same imported library, or counting overlapping intervals twice.
+            long retained = members.Max(c => c["trackedSeconds"]?.GetValue<long>() ?? 0);
+            seconds = Math.Max(seconds, retained);
+            double hours = members.Max(c => c["playtimeHours"]?.GetValue<double>() ?? 0);
+            double local = seconds / 3600d;
+            double imported = members.Max(c => c["source"]?.ToString() == "Steam" ? 0 : c["importedHours"]?.GetValue<double>() ?? 0);
+            foreach (var c in members)
+            {
+                c["sharedTargetId"] = primary["id"]!.ToString();
+                c["sharedSeconds"] = seconds;
+                c["sharedPlayCount"] = Math.Max(count, members.Max(m => m["playCount"]?.GetValue<int>() ?? 0));
+                c["sharedHours"] = primary["manualPlaytime"]?.GetValue<double>() ?? Math.Max(hours, Math.Round(imported + local, 1));
+            }
+        }
+    }
+
     public void ApplyOverridesAndPlaytimeToCard(JsonObject g)
     {
         string id = g["id"]?.GetValue<string>() ?? "";
@@ -4352,6 +4412,9 @@ public sealed class PlayniteParityService : IDisposable
 
         g["playtimeHours"] = combinedHrs;
         g["localTrackedHours"] = Math.Round(trackedHrs, 2);
+        g["trackedSeconds"] = agg?.TrackedSeconds ?? 0L;
+        g["importedHours"] = baseHrs;
+        if (ov?.ManualPlaytimeHours is { } manual) g["manualPlaytime"] = manual;
         g["playCount"] = agg?.PlayCount ?? (combinedHrs > 0 ? 1 : 0);
 
         if (agg is { LastPlayedTs: > 100000 })

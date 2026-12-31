@@ -149,6 +149,22 @@ const rawPool = computed(() => {
   return [...liveDlGames, ...normalizedAdded, ...store.games];
 });
 
+const splitTargets = useViewPref('games', 'splitTargets', []);
+const previousSplit = ref(null);
+function changeGrouping(id, split) {
+  previousSplit.value = [...splitTargets.value];
+  splitTargets.value = split ? [...new Set([...splitTargets.value, id])] : splitTargets.value.filter(x => x !== id);
+}
+function undoGrouping() {
+  if (previousSplit.value) splitTargets.value = previousSplit.value;
+  previousSplit.value = null;
+}
+function targetSummary(game) {
+  const sources = rawPool.value.filter(g => g.sharedTargetId === game.sharedTargetId);
+  return sources.map(g => g.name + ' · ' + (g.profileFile ? 'Profile' : g.source || 'Folder') + ' · ' + g.dir).join('\n')
+    + '\nSame executable · ' + game.sharedSeconds + ' tracked seconds after overlap removal';
+}
+
 // DuplicateHider Multi-Store Merging
 const gameFacetPool = computed(() => {
   const base = rawPool.value;
@@ -161,7 +177,11 @@ const gameFacetPool = computed(() => {
       out.push(g);
       continue;
     }
-    const key = normDupTitle(g.name);
+    if (g.sharedTargetId && splitTargets.value.includes(g.sharedTargetId)) {
+      out.push(g);
+      continue;
+    }
+    const key = g.sharedTargetId ? 'exe:' + g.sharedTargetId : normDupTitle(g.name);
     if (!key || key.length < 2) {
       out.push(g);
       continue;
@@ -176,6 +196,7 @@ const gameFacetPool = computed(() => {
       continue;
     }
     const sorted = [...group].sort((a, b) =>
+      Number(b.sharedTargetId === b.id && !!b.id) - Number(a.sharedTargetId === a.id && !!a.id) ||
       (b.isInstalled !== false ? 1 : 0) - (a.isInstalled !== false ? 1 : 0) ||
       (b.playtimeHours || 0) - (a.playtimeHours || 0) ||
       (a.source === 'Steam' ? -1 : (b.source === 'Steam' ? 1 : 0))
@@ -185,6 +206,13 @@ const gameFacetPool = computed(() => {
     primary._allStores = [...new Set(sorted.map(x => x.source || 'PC'))];
     primary._extraStoresCount = Math.max(0, primary._allStores.length - 1);
     primary.playtimeHours = Math.round(Math.max(...sorted.map(x => x.playtimeHours || 0)) * 10) / 10;
+    if (primary.sharedTargetId) {
+      primary.playtimeHours = primary.sharedHours;
+      primary.localTrackedHours = primary.sharedSeconds / 3600;
+      primary.playCount = primary.sharedPlayCount;
+      primary.isFavorite = sorted.some(g => g.isFavorite);
+      primary._searchBlob = sorted.map(g => g._searchBlob || g.name).join(' ').toLowerCase();
+    }
     out.push(primary);
   }
   return out;
@@ -564,6 +592,7 @@ function openGameQuickMenu(evt, g) {
         ? { label: 'Auto-Tune & Play Now', icon: 'play', hue: 'emerald', run: () => quickAutoTuneAndLaunch('game', g) }
         : { label: `Install via ${g.source || 'Store'}`, icon: 'download', hue: 'emerald', run: () => installOwnedGame(g) },
       !inst ? { label: 'Download via Hydra (No Launcher)', icon: 'download', hue: 'cyan', run: () => jumpToHydraDownload(g.name) } : null,
+      g.sharedTargetId && mergeDuplicates.value ? { label: g._copies ? 'Split identical launch targets' : 'Group identical launch targets', icon: 'layers', hue: 'cyan', run: () => changeGrouping(g.sharedTargetId, !!g._copies) } : null,
       { label: 'Play Together With Friends', icon: 'users', hue: 'pink', run: () => openWatchOrPlayTogether('game', g) },
       { label: 'Open 4-Tab Game Dossier & Mods', icon: 'settings', hue: 'cyan', run: () => { store.gameStudioId = g.id; } },
       { label: 'Custom Hardware Auto-Tune Recipe', icon: 'sliders', hue: 'teal', run: () => openAutoTuneModal('game', g) },
@@ -701,6 +730,7 @@ async function scanCustomFolder() {
             Merge Duplicates{{ duplicateMergedSavings > 0 ? ` (-${duplicateMergedSavings})` : '' }}
           </label>
 
+          <button v-if="previousSplit" class="btn btn-sm" @click="undoGrouping">Undo grouping</button>
           <button class="btn btn-sm btn-amber" :class="bulkMode ? 'tab-active' : 'tab-idle'" @click="bulkMode = !bulkMode; if (!bulkMode) clearSelection()">
             {{ bulkMode ? `Bulk Select ON (${selectedIds.length})` : 'Bulk Edit' }}
           </button>
@@ -1166,6 +1196,7 @@ async function scanCustomFolder() {
             <div class="poster-body">
               <div>
                 <div class="poster-title" :title="g.name">{{ g.name }}</div>
+                <button v-if="g.sharedTargetId && mergeDuplicates" class="btn btn-sm btn-cyan" :title="targetSummary(g)" @click.stop="changeGrouping(g.sharedTargetId, !!g._copies)">{{ g._copies ? g._copies.length + ' records · Split' : 'Same EXE · Group' }}</button>
                 <div class="poster-sub">{{ (g.genres || []).slice(0, 3).join(' • ') || (g.developer || `${g.source} Library`) }}</div>
               </div>
               <div v-if="g._isAddedOnly" class="btn-row">

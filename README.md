@@ -13,7 +13,9 @@ UCC brings game libraries, media playback, display switching and audio controls 
 
 Windows sign-in startup is optional and opens Standard Edition in the system tray. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
 
-## Recovery and updates in v10.51.4
+## Games, recovery and updates in v10.51.4
+
+In Games, **Merge Duplicates** groups matching launch targets. Use **Split** to keep separate cards or **Undo grouping** to reverse the last change.
 
 Open **Diagnostics & Rollback** for **System Health** and **Update Center**. Create a settings backup before changing devices. If the normal window fails to open, close UCC and run `UltimateControlCenter.exe --safe-mode` to restore settings without starting integrations. See the [release notes](releases/v10.51.4.md) for details.
 
