@@ -153,17 +153,25 @@ public static class PcProfileManager
     public static string ProfilePath { get; private set; } = "";
     public static bool PortableIsolatedMode { get; private set; }
 
+    internal static string ResolveGameToolsRoot(string? gameToolsOverride, bool isolatedMode) =>
+        FirstNonEmpty(gameToolsOverride, Environment.GetEnvironmentVariable("UCC_GAMETOOLS_DIR"),
+            ResolveAdjacentGameToolsDirFromBaseDirectory(isolatedMode),
+            Path.Combine(UniversalPlatformResolver.MyDocumentsDir, "GameTools"));
+
+    // Recovery must not deserialize, repair or rewrite the profile being recovered.
+    internal static void PrepareRecovery(string root, bool isolatedMode)
+    {
+        PortableIsolatedMode = isolatedMode;
+        ProfilePath = Path.Combine(root, "pc-profile.json");
+        Current = new PcProfile { GameToolsDir = root, WorkspaceDir = root };
+    }
+
     public static PcProfile Initialize(string? gameToolsOverride = null, string? workspaceOverride = null, string? profileOverride = null, bool isolatedMode = false, bool shadowReadOnlyCatalog = false)
     {
         PortableIsolatedMode = isolatedMode;
         string user = UniversalPlatformResolver.UserProfileDir;
-        string docs = UniversalPlatformResolver.MyDocumentsDir;
 
-        string gtDir = FirstNonEmpty(
-            gameToolsOverride,
-            Environment.GetEnvironmentVariable("UCC_GAMETOOLS_DIR"),
-            ResolveAdjacentGameToolsDirFromBaseDirectory(isolatedMode),
-            Path.Combine(docs, "GameTools"));
+        string gtDir = ResolveGameToolsRoot(gameToolsOverride, isolatedMode);
 
         bool portableMarker = !isolatedMode && (
             File.Exists(Path.Combine(gtDir, ".portable-mode"))

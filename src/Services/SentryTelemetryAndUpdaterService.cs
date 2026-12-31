@@ -118,6 +118,17 @@ public sealed class SentryTelemetryAndUpdaterService
     private volatile Transfer _transfer = new("idle");
     private Process? _installer;
 
+    internal static bool UpdateOverlapsSettings(string appDir, string root)
+    {
+        string app = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDir));
+        string settings = Path.GetFullPath(Path.Combine(root, "ControlCenter"));
+        return settings.Equals(app, StringComparison.OrdinalIgnoreCase)
+            || settings.StartsWith(app + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            || Path.GetPathRoot(app) == app;
+    }
+
+    private const string SharedFolderMessage = "Settings and app files share a folder. Extract the update to a separate app folder to keep your data.";
+
     private void EndTransfer(bool restarting)
     {
         var installer = Interlocked.Exchange(ref _installer, null);
@@ -935,6 +946,8 @@ public sealed class SentryTelemetryAndUpdaterService
         SelfUpdaterConfig cfg;
         lock (_lock) cfg = _updaterCfg;
 
+        if (UpdateOverlapsSettings(AppContext.BaseDirectory, ProcessRunner.GameToolsDir))
+            return new { ok = false, message = SharedFolderMessage };
         string stageRoot = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "_update_stage");
         Directory.CreateDirectory(stageRoot);
         string targetZip = Path.Combine(stageRoot, "ucc-update.zip");
@@ -1059,9 +1072,7 @@ public sealed class SentryTelemetryAndUpdaterService
             return new { ok = true, dryRun = true, sha256 = actualSha, stagedAppDir, message = $"Verified update archive (SHA-256 {actualSha[..12]}...) — ready to apply." };
         }
 
-        string scriptPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "scripts", "Apply-UccSelfUpdate.ps1");
-        if (!File.Exists(scriptPath))
-            scriptPath = Path.Combine(AppContext.BaseDirectory, "scripts", "Apply-UccSelfUpdate.ps1");
+        string scriptPath = Path.Combine(AppContext.BaseDirectory, "scripts", "Apply-UccSelfUpdate.ps1");
         if (!File.Exists(scriptPath))
             return new { ok = false, message = "Updater script Apply-UccSelfUpdate.ps1 not found." };
 
@@ -1098,13 +1109,13 @@ public sealed class SentryTelemetryAndUpdaterService
     private object StartRollback()
     {
         string rollbackDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "app_prev_rollback");
+        if (UpdateOverlapsSettings(AppContext.BaseDirectory, ProcessRunner.GameToolsDir))
+            return new { ok = false, message = SharedFolderMessage };
         string rollbackExe = Path.Combine(rollbackDir, "UltimateControlCenter.exe");
         if (!File.Exists(rollbackExe))
             return new { ok = false, message = "No previous rollback backup found yet (a backup is created automatically when applying an update)." };
 
-        string scriptPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "scripts", "Apply-UccSelfUpdate.ps1");
-        if (!File.Exists(scriptPath))
-            scriptPath = Path.Combine(AppContext.BaseDirectory, "scripts", "Apply-UccSelfUpdate.ps1");
+        string scriptPath = Path.Combine(AppContext.BaseDirectory, "scripts", "Apply-UccSelfUpdate.ps1");
         if (!File.Exists(scriptPath))
             return new { ok = false, message = "Updater script Apply-UccSelfUpdate.ps1 not found." };
 

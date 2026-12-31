@@ -81,13 +81,17 @@ internal static class Program
         }
 
         // Initialize portable PC profile BEFORE any service static fields read ProcessRunner.GameToolsDir
-        PcProfileManager.Initialize(gameToolsArg, workspaceArg, profileArg, isolatedTest, shadowReadOnlyCatalog);
+        string settingsRoot = PcProfileManager.ResolveGameToolsRoot(gameToolsArg, isolatedTest);
+        bool safeMode = MaintenanceCenter.IsSafeLaunch(args, settingsRoot);
+        if (safeMode)
+            PcProfileManager.PrepareRecovery(settingsRoot, isolatedTest);
+        else
+            PcProfileManager.Initialize(gameToolsArg, workspaceArg, profileArg, isolatedTest, shadowReadOnlyCatalog);
         SubsystemFaultBus.InstallGlobalTraps();
-        bool safeMode = MaintenanceCenter.IsSafeLaunch(args, ProcessRunner.GameToolsDir);
         if (!safeMode) UniversalPlatformResolver.DisableProcessEcoQosAndBoostCurrentProcess();
 
         string pendingUriFile = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "pending-protocol-uri.txt");
-        if (!string.IsNullOrWhiteSpace(incomingProtocolUri) && !isolatedTest)
+        if (!safeMode && !string.IsNullOrWhiteSpace(incomingProtocolUri) && !isolatedTest)
         {
             try
             {

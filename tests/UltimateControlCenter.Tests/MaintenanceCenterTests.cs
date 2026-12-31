@@ -6,6 +6,15 @@ namespace UltimateControlCenter.Tests;
 
 public sealed class MaintenanceCenterTests
 {
+    [Theory]
+    [InlineData("portable", "portable", true)]
+    [InlineData("portable", "portable/settings", true)]
+    [InlineData("portable/ControlCenter", "portable", true)]
+    [InlineData("portable/ControlCenter/app", "portable", false)]
+    [InlineData("portable", "portable-other", false)]
+    public void UpdatesKeepSettingsOutsideTheSwap(string app, string settings, bool blocked) =>
+        Assert.Equal(blocked, SentryTelemetryAndUpdaterService.UpdateOverlapsSettings(app, settings));
+
     [Fact]
     public void SafeMode_FlagIsReversibleAndCommandLineWorks()
     {
