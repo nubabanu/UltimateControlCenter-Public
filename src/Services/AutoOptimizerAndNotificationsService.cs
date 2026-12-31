@@ -10,6 +10,9 @@ public sealed class OptimalGameRecipe
 {
     public string GameId { get; set; } = "";
     public string DisplayTarget { get; set; } = "Desk4K240";         // Desk4K240 | Desk1080p480 | Desk480CrtShaderBeam | CouchTv4K120Hgig | DualOledExtended
+    public bool UseSessionLimit {get;set;}
+    public bool ApplySharedAudio {get;set;}
+    public bool SendTvPictureMode {get;set;}
     public int FpsCap { get; set; } = 230;                           // 230 | 460 | 116 | 60 | 0
     public string HdrPipeline { get; set; } = "NativeOrModHdr";      // RenoDx16Bit | SpecialKScRgb | NativeHdr | AutoHdrSafe | SdrEsports
     public string UpscalerAndApi { get; set; } = "Native4KRaster";   // OptiScalerFsr4ZeroFg | Dxvk32AsyncVulkan | Native4KRaster
@@ -106,7 +109,17 @@ public sealed class AutoTunePreSessionSnapshot
     public string ItemId { get; set; } = "";
     public string Title { get; set; } = "";
     public string ProcessStemHint { get; set; } = "";
-    public string PriorGpuProfile { get; set; } = "Quiet";
+    public string PriorGpuProfile { get; set; } = "";
+    public string StartedBy {get;set;}="";
+    public string ProfileKey {get;set;}="";
+    public string BeforeScreen {get;set;}="";
+    public string ExpectedScreen {get;set;}="";
+    public string ExpectedGpu {get;set;}="";
+    public string ExpectedPlayer {get;set;}="";
+    public int PlayerPid {get;set;}
+    public long PlayerStart {get;set;}
+    public bool Review {get;set;}
+    public string Note {get;set;}="";
     public string PriorDisplayMode { get; set; } = "Desk";
     public int PriorPeakNits { get; set; } = 1200;
     public string PriorEqPreset { get; set; } = "neutral";
@@ -117,13 +130,14 @@ public sealed class AutoTunePreSessionSnapshot
 
 public sealed class AutoTuneRestorePersistenceState
 {
-    public bool AutoRestoreOnExit { get; set; } = true;
+    public bool AutoRestoreOnExit { get; set; }
+    public int OwnershipVersion {get;set;}
     public AutoTunePreSessionSnapshot? Pending { get; set; }
     public string LastRestoredSummary { get; set; } = "";
     public string LastRestoredIso { get; set; } = "";
 }
 
-public sealed class AutoOptimizerAndNotificationsService
+public sealed partial class AutoOptimizerAndNotificationsService
 {
     private readonly ProcessRunner _runner;
     private readonly HardwareAndTvService _hwTv;
@@ -304,7 +318,7 @@ public sealed class AutoOptimizerAndNotificationsService
         }
         else
         {
-            rationale.Add($"{hw.ActiveWidth}×{hw.ActiveHeight} @ {hw.ActiveHz}Hz ({fpsCap} FPS VRR cap): zero-tear FreeSync/G-Sync headroom on {hw.GpuName}.");
+            rationale.Add($"{hw.ActiveWidth}×{hw.ActiveHeight} @ {hw.ActiveHz}Hz ({fpsCap} FPS VRR cap): frame pacing target on {hw.GpuName}.");
             if (!string.IsNullOrEmpty(nuc))
                 rationale.Add($"Optional 2-Player Dual-OLED Nucleus handler ('{nuc}') available via Override or Wife & Me Co-Op Lounge.");
             else if (crtShelf && hw.MaxMonitorHz >= 360 && Lightweight2dOrStrategyRegex.IsMatch(name))
@@ -439,6 +453,9 @@ public sealed class AutoOptimizerAndNotificationsService
 
     public async Task<object> SaveOrExecuteOptimalGameAsync(OptimalGameRecipe recipe, bool executeAndLaunch, bool resetToAuto = false, bool saveOverride = false)
     {
+        if(!resetToAuto && recipe.UseSessionLimit && (recipe.FpsCap is <1 or >1000 ||
+            recipe.DisplayTarget is "Desk480CrtShaderBeam" or "SingleMonitorNucleusSplit" or "SingleMonitorNucleusSplit32" or "SingleMonitorNucleusSplit48" or "DualOledExtended"))
+            return new {ok=false,message="Use a 1–1000 FPS cap for a single game, or turn the session limit off for CRT or split screen."};
         var store = GetOverrides();
         if (resetToAuto)
         {
@@ -467,95 +484,108 @@ public sealed class AutoOptimizerAndNotificationsService
             return await _gamesCoop.ExecuteGameActionAsync("installGame", installElem);
         }
 
-        // Capture pre-session rig baseline before applying per-game Auto-Tune changes so exit-restore returns cleanly to Desktop!
-        string gameLabelForUndo = g["name"]?.GetValue<string>() ?? recipe.GameId;
-        try { _undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune Game: {gameLabelForUndo}"); } catch { }
-        CapturePreSessionBaselineIfClean("game", recipe.GameId, gameLabelForUndo, Path.GetFileNameWithoutExtension(g["exe"]?.GetValue<string>() ?? ""));
-
-        // 1. GPU Silicon Profile (only invoke Set-GpuProfile.ps1 if changing profile so Auto-Play launches near-instantly!)
-        if (!string.Equals(_hwTv.GetCurrentGpuProfile(), recipe.GpuProfile, StringComparison.OrdinalIgnoreCase))
-            await _hwTv.SetGpuProfileAsync(recipe.GpuProfile, fromAutomation: false, captureUndo: false);
-
-        // 2. Audio & EQ Pipeline + Smart 7.1 -> 5.1 -> 2.0 48kHz Format Negotiation across ALL active mirrored outputs
-        string audioFmtSummary = "";
-        switch (recipe.AudioAndEq)
+        if (PcProfileManager.LocalOnly)return new {ok=false,message="System recipe changes are disabled in this session."};
+        string gameLabelForUndo=g["name"]?.GetValue<string>()??recipe.GameId;
+        if(!GameSessionOptimizer.DisplayEligible(CinemaAndSystemService.ScreenNow(),true))
+            return new {ok=false,message="Check display and driver health before changing the desktop."};
+        TrackedRecipe? recovery=null;
+        async Task<string?> Prepare(string exact)
         {
-            case "Compat16Bit48kHz":
+            recovery=StartTrackedRecipe("game",recipe.GameId,gameLabelForUndo,exact,recipe.DisplayTarget,recipe.GpuProfile);
+            if(recovery.Blocked)return "Review the previous session under Auto-restore first.";
+            try {_undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune Game: {gameLabelForUndo}");} catch { }
+            if (!string.Equals(_hwTv.GetCurrentGpuProfile(),recipe.GpuProfile,StringComparison.OrdinalIgnoreCase))
             {
-                var fm = _audio.ApplyBestFormatForActiveChain("compat", 48000);
-                audioFmtSummary = JsonSerializer.SerializeToNode(fm)?["summaryLabel"]?.GetValue<string>() ?? "16-bit 48kHz";
-                break;
+                await _hwTv.SetGpuProfileAsync(recipe.GpuProfile,fromAutomation:false,captureUndo:false);
+                if(!string.Equals(_hwTv.GetCurrentGpuProfile(),recipe.GpuProfile,StringComparison.OrdinalIgnoreCase))
+                    return "GPU preset could not be verified. Review system recovery before retrying.";
             }
-            case "CoupleDualHeadphones":
-                await _audio.SetAudioMatrixModeAsync("DualHeadphonesSame", captureUndo: false);
-                audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
-                break;
-            case "NucleusSplitHeadphones":
-                await _audio.SetAudioMatrixModeAsync("DualHeadphonesSplit", captureUndo: false);
-                audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
-                break;
-            case "Surround71Footsteps":
-                audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
-                _audio.ApplyHeSuViRoomAndMode("SurroundOnly", "gsx-.wav", 35);
-                await _audio.ApplyHeadphoneEqPresetOrCustomAsync("natural", null, null, null, null, false);
-                break;
-            case "Surround71Racing":
-                audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
-                await _audio.ApplyHeadphoneEqPresetOrCustomAsync("racing", null, null, null, null, false);
-                break;
-            default:
-                audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
-                _audio.ApplyHeSuViRoomAndMode("SurroundOnly", "atmos.wav", 45);
-                await _audio.ApplyHeadphoneEqPresetOrCustomAsync("cinematic", null, null, null, null, false);
-                break;
-        }
-
-        // 3. Apply custom per-game RTSS FPS Cap if specified in recipe, then Display & Refresh Mode + Launch
-        if (recipe.FpsCap >= 30 && recipe.FpsCap <= 999)
-        {
-            int parsedCap = recipe.FpsCap;
-            string exeLeaf = Path.GetFileName(g["exe"]?.GetValue<string>() ?? "");
-            if (!string.IsNullOrEmpty(exeLeaf))
-            {
-                try { await _gamesCoop.UpdateGameRtssCapAsync(g["name"]?.GetValue<string>() ?? recipe.GameId, exeLeaf, parsedCap, Math.Min(460, parsedCap * 2), Math.Min(116, parsedCap)); }
-                catch { }
-            }
-        }
-
-        var gElem = JsonSerializer.Deserialize<JsonElement>(g.ToJsonString());
-        if (recipe.DisplayTarget == "CouchTv4K120Hgig")
-        {
-            if (_hdrGuard != null)
-                await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("TV", false, _runner, _audio, _hdrGuard);
-            else
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-CouchTvMode.ps1"), new[] { "-Mode", "TV" }, 35000, true);
-            await _hwTv.SendLgTvCommandAsync("pictureMode", "hdrGame");
-            await _hwTv.SendLgTvCommandAsync("hdrDynamicTonemapping", "HGIG");
-        }
-        else if (recipe.DisplayTarget == "Desk4K240")
-        {
-            // Only switch back to Desk if currently on TV (NEVER disable 2nd monitor on dual-monitor desktop setups!)
-            var curDisp = NativeDisplaySwitchHelper.GetActiveDisplayInfo();
-            if (curDisp.Mode == "TV")
+            if (recipe.DisplayTarget == "CouchTv4K120Hgig")
             {
                 if (_hdrGuard != null)
-                    await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("Desk", PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch, _runner, _audio, _hdrGuard);
+                    await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("TV", false, _runner, _audio, _hdrGuard);
                 else
-                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-MonitorMode.ps1"), new[] { "-Mode", "4K", "-Quiet" }, 15000, true);
+                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-CouchTvMode.ps1"), new[] { "-Mode", "TV" }, 35000, true);
             }
+            else if (recipe.DisplayTarget == "Desk4K240")
+            {
+                // Only switch back to Desk if currently on TV (NEVER disable 2nd monitor on dual-monitor desktop setups!)
+                var curDisp = NativeDisplaySwitchHelper.GetActiveDisplayInfo();
+                if (curDisp.Mode == "TV")
+                {
+                    if (_hdrGuard != null)
+                        await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("Desk", PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch, _runner, _audio, _hdrGuard);
+                    else
+                        await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-MonitorMode.ps1"), new[] { "-Mode", "4K", "-Quiet" }, 15000, true);
+                }
+            }
+            else if (recipe.DisplayTarget == "Desk1080p480")
+            {
+                if (_hdrGuard != null)
+                    await NativeDisplaySwitchHelper.ToggleMonitorDualModeAsync("480", _runner, _hdrGuard);
+                else
+                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-MonitorMode.ps1"), new[] { "-Mode", "480", "-Quiet" }, 15000, true);
+            }
+            if(recipe.DisplayTarget is "CouchTv4K120Hgig" or "Desk4K240" or "Desk1080p480")
+            {
+                var screen=CinemaAndSystemService.ScreenNow();
+                if(!GameSessionOptimizer.DisplayEligible(screen,true) ||
+                    recipe.DisplayTarget=="CouchTv4K120Hgig" && !screen.Mode.StartsWith("TV",StringComparison.Ordinal) ||
+                    recipe.DisplayTarget=="Desk4K240" && screen.Mode.StartsWith("TV",StringComparison.Ordinal) ||
+                    recipe.DisplayTarget=="Desk1080p480" && screen.Mode!="FHD480")
+                    return "The selected display was not confirmed. Review system recovery before retrying.";
+            }
+            return null;
         }
-        else if (recipe.DisplayTarget == "Desk1080p480")
+        async Task Confirmed(GameImage image)
         {
-            if (_hdrGuard != null)
-                await NativeDisplaySwitchHelper.ToggleMonitorDualModeAsync("480", _runner, _hdrGuard);
-            else
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-MonitorMode.ps1"), new[] { "-Mode", "480", "-Quiet" }, 15000, true);
+            if(recipe.SendTvPictureMode && recipe.DisplayTarget=="CouchTv4K120Hgig" &&
+                CinemaAndSystemService.ProcessScreen(image.Pid).Mode.StartsWith("TV",StringComparison.Ordinal))
+            {
+                await _hwTv.SendLgTvCommandAsync("pictureMode","hdrGame");
+                await _hwTv.SendLgTvCommandAsync("hdrDynamicTonemapping","HGIG");
+            }
+            if(!recipe.ApplySharedAudio || GameStart.Find(image.Path,default,image.Pid,image.StartedUtc)==null)return;
+            string audioFmtSummary = "";
+            switch (recipe.AudioAndEq)
+            {
+                case "Compat16Bit48kHz":
+                {
+                    var fm = _audio.ApplyBestFormatForActiveChain("compat", 48000);
+                    audioFmtSummary = JsonSerializer.SerializeToNode(fm)?["summaryLabel"]?.GetValue<string>() ?? "16-bit 48kHz";
+                    break;
+                }
+                case "CoupleDualHeadphones":
+                    await _audio.SetAudioMatrixModeAsync("DualHeadphonesSame", captureUndo: false);
+                    audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
+                    break;
+                case "NucleusSplitHeadphones":
+                    await _audio.SetAudioMatrixModeAsync("DualHeadphonesSplit", captureUndo: false);
+                    audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
+                    break;
+                case "Surround71Footsteps":
+                    audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
+                    _audio.ApplyHeSuViRoomAndMode("SurroundOnly", "gsx-.wav", 35);
+                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync("natural", null, null, null, null, false);
+                    break;
+                case "Surround71Racing":
+                    audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
+                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync("racing", null, null, null, null, false);
+                    break;
+                default:
+                    audioFmtSummary = JsonSerializer.SerializeToNode(_audio.ApplyBestFormatForActiveChain("surround", 48000))?["summaryLabel"]?.GetValue<string>() ?? "";
+                    _audio.ApplyHeSuViRoomAndMode("SurroundOnly", "atmos.wav", 45);
+                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync("cinematic", null, null, null, null, false);
+                    break;
+            }
+
+            _runner.Log("Audio recipe","Requested shared audio changes for "+gameLabelForUndo+" · "+audioFmtSummary);
         }
-        else if (recipe.DisplayTarget == "Desk480CrtShaderBeam")
-        {
-            return await _gamesCoop.ExecuteGameActionAsync("launchCrt480", gElem);
-        }
-        else if (recipe.DisplayTarget == "SingleMonitorNucleusSplit" || recipe.DisplayTarget == "SingleMonitorNucleusSplit32")
+        // The foreground lease binds an explicit per-launch limit to the confirmed process.
+        var request=g.DeepClone().AsObject();
+        request["sessionLimit"]=recipe.UseSessionLimit?recipe.FpsCap:0;
+        var gElem = JsonSerializer.SerializeToElement(request);
+        if (recipe.DisplayTarget == "SingleMonitorNucleusSplit" || recipe.DisplayTarget == "SingleMonitorNucleusSplit32")
         {
             string audMode = recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
             return await _gamesCoop.RunCustomCoopSessionAsync("Desk32", audMode, "launchNucleus", recipe.GameId);
@@ -571,24 +601,31 @@ public sealed class AutoOptimizerAndNotificationsService
             return await _gamesCoop.RunCustomCoopSessionAsync("BothExtend", audMode, "launchNucleus", recipe.GameId);
         }
 
-        var launchRes = await _gamesCoop.ExecuteGameActionAsync("launch", gElem);
+        object launchRes;
+        try
+        {
+            string action=recipe.DisplayTarget=="Desk480CrtShaderBeam"?"launchCrt480":"launch";
+            launchRes=await _gamesCoop.ExecuteGameActionAsync(action,gElem,Prepare,Confirmed);
+        }
+        finally {recovery?.Dispose();}
         var launchNode = JsonSerializer.SerializeToNode(launchRes);
-        bool launchOk = launchNode?["ok"]?.GetValue<bool>() ?? true;
+        bool launchOk = launchNode?["ok"]?.GetValue<bool>() ?? false;
         string launchMsg = launchNode?["message"]?.GetValue<string>() ?? "";
+        string audioFmtSummary=recipe.ApplySharedAudio?"requested after game confirmation":"unchanged";
         string gameDisplayName = g["name"]?.GetValue<string>() ?? recipe.GameId;
         LiveEventBus.Emit(
             category: launchOk ? "scene_autotune" : "error_warning",
-            title: launchOk ? $"Auto-Tuned: {gameDisplayName}" : $"Auto-Tune Launch Issue: {gameDisplayName}",
+            title: launchOk ? $"Launch requested · {gameDisplayName}" : $"Auto-Tune Launch Issue: {gameDisplayName}",
             summary: launchOk
-                ? $"{recipe.GpuProfile} GPU • {recipe.DisplayTarget} • {recipe.AudioAndEq}"
-                : $"Auto-Tune applied, but launch failed: {launchMsg}",
+                ? $"{recipe.GpuProfile} GPU • {recipe.DisplayTarget} • shared audio {audioFmtSummary}"
+                : $"Launch failed. Check any requested system changes. {launchMsg}",
             severity: launchOk ? "success" : "warn",
             details: new[]
             {
                 $"GPU Profile: {recipe.GpuProfile}",
                 $"Display: {recipe.DisplayTarget}",
                 $"Audio & EQ: {recipe.AudioAndEq}{(string.IsNullOrEmpty(audioFmtSummary) ? "" : " (" + audioFmtSummary + ")")}",
-                $"HDR Pipeline: {recipe.HdrPipeline} • FPS Cap: {(recipe.FpsCap > 0 ? recipe.FpsCap + " FPS" : "Uncapped")}"
+                $"HDR preference · {recipe.HdrPipeline} • FPS · {(recipe.UseSessionLimit ? recipe.FpsCap + " requested" : "current session policy")}"
             },
             refreshTargets: new[] { "dashboard", "audio", "perf" },
             undo: new LiveEventUndoAction { Kind = "undo_last_switch", Label = "Undo Auto-Tune" },
@@ -600,8 +637,8 @@ public sealed class AutoOptimizerAndNotificationsService
             recipe,
             launch = launchRes,
             message = launchOk
-                ? $"Auto-Tuned ({recipe.GpuProfile} • {recipe.DisplayTarget} • {recipe.AudioAndEq}{(string.IsNullOrEmpty(audioFmtSummary) ? "" : " • " + audioFmtSummary)}) & {launchMsg}"
-                : $"Auto-Tune applied, but launch failed: {launchMsg}"
+                ? $"Requested {recipe.GpuProfile} • {recipe.DisplayTarget} • shared audio {audioFmtSummary}. {launchMsg}"
+                : $"Launch failed. Check any requested system changes. {launchMsg}"
         };
     }
 
@@ -700,8 +737,9 @@ public sealed class AutoOptimizerAndNotificationsService
         if (changesDisplay || changesAudio)
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune Film: {f.Title}"); } catch { }
-            CapturePreSessionBaselineIfClean("film", recipe.FilmId, f.Title, "mpv");
         }
+        using var recovery=StartTrackedRecipe("film",recipe.FilmId,f.Title,CurrentPlayer(),recipe.DisplayTarget,"");
+        if(recovery.Blocked)return new {ok=false,message="Review the previous session under Auto-restore first."};
 
         string subHex = recipe.SubtitleStyle == "WarmCream120Nit" ? "#fff1cc" : "#dcdcdc";
         int subOsdBri = recipe.SubtitleStyle == "WarmCream120Nit" ? 2 : 1;
@@ -716,7 +754,8 @@ public sealed class AutoOptimizerAndNotificationsService
             hdrPreferDoVi = true,
             colorHex = subHex
         });
-        await _cinema.SaveCinemaEngineSettingsAsync(settingsJson, persistDisplayPeakNits: false);
+        var playerSettings = await _cinema.SaveCinemaEngineSettingsAsync(settingsJson, persistDisplayPeakNits: false);
+        if (!playerSettings.Ok) return playerSettings;
 
         // Respect user's explicit AudioMode on TV instead of unconditionally invoking legacy CoupleCouchTv PS1 mirror (prevents double-audio echo!)
         if (recipe.DisplayTarget == "CouchTv800NitFilmmaker")
@@ -836,8 +875,9 @@ public sealed class AutoOptimizerAndNotificationsService
         if (tvChangesDisplay || tvChangesAudio)
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune TV: {tvTitleLabel}"); } catch { }
-            CapturePreSessionBaselineIfClean("tv", recipe.SeriesId, tvTitleLabel, "mpv");
         }
+        using var recovery=StartTrackedRecipe("tv",recipe.SeriesId,tvTitleLabel,CurrentPlayer(),recipe.DisplayTarget,"");
+        if(recovery.Blocked)return new {ok=false,message="Review the previous session under Auto-restore first."};
 
         string subHex = recipe.SubtitleStyle == "WarmCream120Nit" ? "#fff1cc" : "#dcdcdc";
         int subOsdBri = recipe.SubtitleStyle == "WarmCream120Nit" ? 2 : 1;
@@ -852,7 +892,8 @@ public sealed class AutoOptimizerAndNotificationsService
             hdrPreferDoVi = true,
             colorHex = subHex
         });
-        await _cinema.SaveCinemaEngineSettingsAsync(settingsJson, persistDisplayPeakNits: false);
+        var playerSettings = await _cinema.SaveCinemaEngineSettingsAsync(settingsJson, persistDisplayPeakNits: false);
+        if (!playerSettings.Ok) return playerSettings;
 
         if (recipe.AudioMode == "CoupleDualHeadphones")
             await _audio.SetAudioMatrixModeAsync("DualHeadphonesSame", captureUndo: false);
@@ -1423,287 +1464,5 @@ public sealed class AutoOptimizerAndNotificationsService
         using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\GameBar");
         k.SetValue("ShowStartupPanel", silence ? 0 : 1, RegistryValueKind.DWord);
         k.SetValue("GamePanelStartupTipIndex", 3, RegistryValueKind.DWord);
-    }
-
-    // ================= 5. AUTOMATIC POST-SESSION RIG STATE RESTORE STACK =================
-    private AutoTuneRestorePersistenceState LoadSessionRestoreStateLocked()
-    {
-        if (_restoreState != null) return _restoreState;
-        try
-        {
-            if (File.Exists(_sessionRestorePath))
-            {
-                var parsed = JsonSerializer.Deserialize<AutoTuneRestorePersistenceState>(File.ReadAllText(_sessionRestorePath));
-                if (parsed != null)
-                {
-                    _restoreState = parsed;
-                    return _restoreState;
-                }
-            }
-        }
-        catch { }
-        _restoreState = new AutoTuneRestorePersistenceState();
-        return _restoreState;
-    }
-
-    private void SaveSessionRestoreStateLocked()
-    {
-        if (_restoreState == null) return;
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(_sessionRestorePath)!);
-            File.WriteAllText(_sessionRestorePath, JsonSerializer.Serialize(_restoreState, UccJson.Indented), new UTF8Encoding(false));
-        }
-        catch { }
-    }
-
-    private readonly SemaphoreSlim _restoreExecGate = new(1, 1);
-
-    private static string DetectActiveEqPresetHint()
-    {
-        try
-        {
-            string apoCfg = UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
-            string[] candidates =
-            {
-                Path.Combine(apoCfg, PcProfileManager.Current.ActiveHeadphoneEqFile),
-                Path.Combine(apoCfg, "ucc-headphone-eq.txt")
-            };
-            foreach (var eqPath in candidates)
-            {
-                if (!File.Exists(eqPath)) continue;
-                string txt = File.ReadAllText(eqPath);
-                if (txt.Contains("Competitive FPS", StringComparison.OrdinalIgnoreCase)) return "natural";
-                if (txt.Contains("Sim-Racing", StringComparison.OrdinalIgnoreCase)) return "racing";
-                if (txt.Contains("Cinematic", StringComparison.OrdinalIgnoreCase)) return "cinematic";
-            }
-        }
-        catch { }
-        return "neutral";
-    }
-
-    public void CapturePreSessionBaselineIfClean(string domain, string itemId, string title, string processStemHint)
-    {
-        lock (_restoreLock)
-        {
-            var st = LoadSessionRestoreStateLocked();
-            if (!st.AutoRestoreOnExit) return;
-            if (st.Pending != null)
-            {
-                st.Pending.Domain = domain;
-                st.Pending.ItemId = itemId;
-                st.Pending.Title = title;
-                if (!string.IsNullOrWhiteSpace(processStemHint))
-                    st.Pending.ProcessStemHint = ProcessTableSnapshot.NormalizeStem(processStemHint);
-                st.Pending.LaunchedUtc = DateTime.UtcNow;
-                st.Pending.HasSeenProcessAlive = false;
-                st.Pending.FirstObservedExitUtc = null;
-                SaveSessionRestoreStateLocked();
-                return;
-            }
-
-            st.Pending = new AutoTunePreSessionSnapshot
-            {
-                Domain = domain,
-                ItemId = itemId,
-                Title = title,
-                ProcessStemHint = ProcessTableSnapshot.NormalizeStem(processStemHint),
-                PriorGpuProfile = _hwTv.GetCurrentGpuProfile(),
-                PriorDisplayMode = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode,
-                PriorPeakNits = GetLiveCalibratedNits(),
-                PriorEqPreset = DetectActiveEqPresetHint(),
-                LaunchedUtc = DateTime.UtcNow
-            };
-            SaveSessionRestoreStateLocked();
-        }
-    }
-
-    public object GetSessionRestoreStatus()
-    {
-        lock (_restoreLock)
-        {
-            var st = LoadSessionRestoreStateLocked();
-            return new
-            {
-                ok = true,
-                autoRestoreOnExit = st.AutoRestoreOnExit,
-                hasPendingSession = st.Pending != null,
-                pending = st.Pending,
-                lastRestoredSummary = st.LastRestoredSummary,
-                lastRestoredIso = st.LastRestoredIso
-            };
-        }
-    }
-
-    public async Task<object> ControlSessionRestoreAsync(bool? autoRestoreOnExit, bool restoreNow, bool clearPending)
-    {
-        AutoTunePreSessionSnapshot? toRestore = null;
-        lock (_restoreLock)
-        {
-            var st = LoadSessionRestoreStateLocked();
-            if (autoRestoreOnExit.HasValue)
-                st.AutoRestoreOnExit = autoRestoreOnExit.Value;
-            if (restoreNow && st.Pending != null)
-            {
-                toRestore = st.Pending;
-                st.Pending = null;
-            }
-            else if (clearPending)
-            {
-                st.Pending = null;
-            }
-            SaveSessionRestoreStateLocked();
-        }
-
-        if (toRestore != null)
-        {
-            string msg = await ApplyPreSessionSnapshotRestoreAsync(toRestore);
-            return new { ok = true, restored = true, message = msg, state = GetSessionRestoreStatus() };
-        }
-        return new { ok = true, restored = false, state = GetSessionRestoreStatus(), message = "Updated Auto-Tune post-session restore settings." };
-    }
-
-    private async Task<string> ApplyPreSessionSnapshotRestoreAsync(AutoTunePreSessionSnapshot snap)
-    {
-        await _restoreExecGate.WaitAsync();
-        try
-        {
-            var actions = new List<string>();
-            try
-            {
-                // Never boost back to Tuned while Dense-LLM PSU Guard is active, and never drop to Quiet while 24/7 GPU Max OC Lock is active!
-                bool skipTunedForAi = string.Equals(snap.PriorGpuProfile, "Tuned", StringComparison.OrdinalIgnoreCase) && AiAssistantService.IsDenseLlmPowerGuardActive;
-                bool skipQuietForLock = string.Equals(snap.PriorGpuProfile, "Quiet", StringComparison.OrdinalIgnoreCase) && NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic;
-                if (!skipTunedForAi && !skipQuietForLock && !string.IsNullOrWhiteSpace(snap.PriorGpuProfile) && !string.Equals(_hwTv.GetCurrentGpuProfile(), snap.PriorGpuProfile, StringComparison.OrdinalIgnoreCase))
-                {
-                    await _hwTv.SetGpuProfileAsync(snap.PriorGpuProfile, fromAutomation: true);
-                    actions.Add($"GPU->{snap.PriorGpuProfile}");
-                }
-            }
-            catch { }
-
-            try
-            {
-                string curDisp = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode;
-                if (!string.IsNullOrWhiteSpace(snap.PriorDisplayMode) && !string.Equals(curDisp, snap.PriorDisplayMode, StringComparison.OrdinalIgnoreCase) && _hdrGuard != null)
-                {
-                    // Keep couch TV powered ON after closing mpv / game (never unexpectedly turn off the TV between movies!)
-                    await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(snap.PriorDisplayMode, powerOffTv: false, _runner, _audio, _hdrGuard);
-                    actions.Add($"Display->{snap.PriorDisplayMode}");
-                }
-            }
-            catch { }
-
-            try
-            {
-                if (!string.IsNullOrWhiteSpace(snap.PriorEqPreset))
-                {
-                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync(snap.PriorEqPreset, null, null, null, null, false);
-                    actions.Add($"EQ->{snap.PriorEqPreset}");
-                }
-            }
-            catch { }
-
-            try
-            {
-                if (snap.PriorPeakNits is >= 400 and <= 4000)
-                {
-                    string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-                    if (File.Exists(mpvConf))
-                    {
-                        string raw = File.ReadAllText(mpvConf);
-                        string next = Regex.Replace(raw, @"(?m)^target-peak=\d+", $"target-peak={snap.PriorPeakNits}");
-                        if (next != raw) File.WriteAllText(mpvConf, next, new UTF8Encoding(false));
-                    }
-                    using var vrKey = Registry.CurrentUser.OpenSubKey(@"Software\MPC-BE Filters\MPC Video Renderer", writable: true);
-                    vrKey?.SetValue("HdrDisplayNits", snap.PriorPeakNits, RegistryValueKind.DWord);
-                    actions.Add($"Nits->{snap.PriorPeakNits}");
-                }
-            }
-            catch { }
-
-            string summary = actions.Count > 0
-                ? $"Restored pre-session rig state after '{snap.Title}' exited ({string.Join(", ", actions)})."
-                : $"Verified rig already at pre-session baseline after '{snap.Title}' exited.";
-
-            lock (_restoreLock)
-            {
-                var st = LoadSessionRestoreStateLocked();
-                st.LastRestoredSummary = summary;
-                st.LastRestoredIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                SaveSessionRestoreStateLocked();
-            }
-            _runner.Log("Auto-Tune Restore", summary);
-            return summary;
-        }
-        finally
-        {
-            _restoreExecGate.Release();
-        }
-    }
-
-    public void StartSessionRestoreMonitor(bool skipInIsolatedTest = false)
-    {
-        if (_restoreMonitorStarted || skipInIsolatedTest) return;
-        _restoreMonitorStarted = true;
-        _restoreCts = new CancellationTokenSource();
-        var ct = _restoreCts.Token;
-        _ = Task.Run(async () =>
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                try { await Task.Delay(2500, ct); } catch { break; }
-                AutoTunePreSessionSnapshot? readyToPop = null;
-                try
-                {
-                    var procSnap = ActiveProcessSnapshotService.Shared.GetSnapshot(1200);
-                    bool game3dActive = _gameOverlay?.IsGameCurrentlyActive() == true;
-
-                    lock (_restoreLock)
-                    {
-                        var st = LoadSessionRestoreStateLocked();
-                        var p = st.Pending;
-                        NativeAutomationWatchersService.IsAutoTuneGameSessionActiveStatic = p != null && p.Domain == "game";
-                        if (!st.AutoRestoreOnExit || p == null) continue;
-
-                        bool isAliveNow = p.Domain == "game"
-                            ? (game3dActive || (!string.IsNullOrEmpty(p.ProcessStemHint) && procSnap.IsRunning(p.ProcessStemHint)))
-                            : (procSnap.IsRunning("mpv") || procSnap.IsRunning("mpc-hc64") || procSnap.IsRunning("mpc-be64") || procSnap.IsRunning("vlc") || procSnap.IsRunning("kodi"));
-
-                        if (isAliveNow)
-                        {
-                            bool firstSeen = !p.HasSeenProcessAlive;
-                            p.HasSeenProcessAlive = true;
-                            p.FirstObservedExitUtc = null;
-                            if (firstSeen) SaveSessionRestoreStateLocked();
-                        }
-                        else if (p.HasSeenProcessAlive)
-                        {
-                            p.FirstObservedExitUtc ??= DateTime.UtcNow;
-                            if ((DateTime.UtcNow - p.FirstObservedExitUtc.Value).TotalSeconds >= 5.0)
-                            {
-                                readyToPop = p;
-                                st.Pending = null;
-                                SaveSessionRestoreStateLocked();
-                            }
-                        }
-                        else if ((DateTime.UtcNow - p.LaunchedUtc).TotalSeconds > 150.0)
-                        {
-                            // Launch failed or never appeared after 150s: restore baseline instead of leaking rig changes!
-                            readyToPop = p;
-                            st.Pending = null;
-                            SaveSessionRestoreStateLocked();
-                        }
-                    }
-
-                    if (readyToPop != null)
-                    {
-                        NativeAutomationWatchersService.IsAutoTuneGameSessionActiveStatic = false;
-                        await ApplyPreSessionSnapshotRestoreAsync(readyToPop);
-                    }
-                }
-                catch { }
-            }
-        }, ct);
     }
 }

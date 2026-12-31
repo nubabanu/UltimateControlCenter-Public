@@ -41,7 +41,7 @@ public static class UniversalGameUpdaterEndpoints
             string uri = body.TryGetProperty("uri", out var u) ? (u.GetString() ?? "") : "";
             string? ver = body.TryGetProperty("targetVersion", out var v) ? v.GetString() : null;
             string? src = body.TryGetProperty("sourceLabel", out var sl) ? sl.GetString() : null;
-            return Results.Json(await updater.StartRemoteInPlaceUpdateAsync(gameId, uri, ver, src));
+            return Results.Json(await updater.StartRemoteInPlaceUpdateAsync(gameId, uri, ver, src,body.TryGetProperty("targetStamp",out var stamp)?stamp.GetString():null));
         });
 
         app.MapPost("/api/updates/apply-local", async (JsonElement body, UniversalGameUpdaterService updater) =>
@@ -49,13 +49,25 @@ public static class UniversalGameUpdaterEndpoints
             string gameId = body.TryGetProperty("gameId", out var g) ? (g.GetString() ?? "") : "";
             string path = body.TryGetProperty("path", out var p) ? (p.GetString() ?? "") : "";
             string? ver = body.TryGetProperty("targetVersion", out var v) ? v.GetString() : null;
-            return Results.Json(await updater.ApplyLocalArchiveOrFolderInPlaceAsync(gameId, path, ver));
+            return Results.Json(await updater.ApplyLocalArchiveOrFolderInPlaceAsync(gameId, path, ver,body.TryGetProperty("targetStamp",out var stamp)?stamp.GetString():null));
         });
+
+        app.MapPost("/api/updates/review", async (JsonElement body, UniversalGameUpdaterService updater) =>
+        {
+            string id = body.TryGetProperty("id", out var i) ? (i.GetString() ?? "") : "";
+            string? approved = body.TryGetProperty("review", out var r) ? r.GetString() : null;
+            bool cancel = body.TryGetProperty("cancel", out var c) && c.ValueKind == JsonValueKind.True;
+            return Results.Json(await updater.ReviewJobAsync(id, approved, cancel));
+        });
+
+        app.MapPost("/api/updates/recovery", (JsonElement body, UniversalGameUpdaterService updater) =>
+            Results.Json(updater.ReviewRecovery(body.TryGetProperty("id", out var i) ? i.GetString() ?? "" : "",
+                body.TryGetProperty("review", out var r) ? r.GetString() : null)));
 
         app.MapPost("/api/updates/rollback", (JsonElement body, UniversalGameUpdaterService updater) =>
         {
             string id = body.TryGetProperty("id", out var i) ? (i.GetString() ?? "") : "";
-            return Results.Json(updater.RollbackInPlaceUpdate(id));
+            return Results.Json(updater.RollbackInPlaceUpdate(id, body.TryGetProperty("review", out var r) ? r.GetString() : null));
         });
 
         app.MapPost("/api/updates/delete-shield", (JsonElement body, UniversalGameUpdaterService updater) =>
@@ -65,12 +77,12 @@ public static class UniversalGameUpdaterEndpoints
         });
 
         app.MapPost("/api/updates/delete-all-shields", (UniversalGameUpdaterService updater) =>
-            Results.Json(updater.DeleteAllVerifiedShieldBackups()));
+            Results.Json(updater.DeleteShieldBackup(null)));
 
-        app.MapPost("/api/updates/run-installer", (JsonElement body, UniversalGameUpdaterService updater) =>
+        app.MapPost("/api/updates/run-installer", async (JsonElement body, UniversalGameUpdaterService updater) =>
         {
             string jobId = body.TryGetProperty("jobId", out var j) ? (j.GetString() ?? "") : "";
-            return Results.Json(updater.LaunchExtractedPatchInstaller(jobId));
+            return Results.Json(await updater.LaunchExtractedPatchInstaller(jobId));
         });
 
         app.MapPost("/api/updates/arm-shield", async (JsonElement body, UniversalGameUpdaterService updater) =>
@@ -86,7 +98,7 @@ public static class UniversalGameUpdaterEndpoints
                 id = g.GetString() ?? "";
             if (string.IsNullOrWhiteSpace(id) && body.TryGetProperty("jobId", out var j))
                 id = j.GetString() ?? "";
-            return Results.Json(updater.RestoreShieldedModsAndConfigs(id));
+            return Results.Json(updater.RestoreShieldedModsAndConfigs(id, body.TryGetProperty("review", out var r) ? r.GetString() : null));
         });
 
         app.MapPost("/api/updates/override", (JsonElement body, UniversalGameUpdaterService updater) =>
@@ -109,7 +121,7 @@ public static class UniversalGameUpdaterEndpoints
             double? capGb = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("maxSizeGb", out var m) && m.TryGetDouble(out double mv) ? mv : null;
             bool full = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("includeFullBuilds", out var f) && f.ValueKind == JsonValueKind.True;
             bool patchesOnly = !(body.ValueKind == JsonValueKind.Object && body.TryGetProperty("patchesOnly", out var po) && po.ValueKind == JsonValueKind.False) && !full;
-            return Results.Json(await updater.BatchAutoPatchReadyGamesAsync(capGb, full, patchesOnly));
+            return Results.Json(await updater.BatchAutoPatchReadyGamesAsync(capGb, full, patchesOnly, body.TryGetProperty("review", out var r) ? r.GetString() : null));
         });
 
         app.MapPost("/api/updates/scan-drop-folder", async (UniversalGameUpdaterService updater) =>

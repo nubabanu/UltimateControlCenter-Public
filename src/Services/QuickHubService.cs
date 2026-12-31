@@ -10,6 +10,7 @@ public sealed class MusicPlayHistoryEntry
 {
     public string Id { get; set; } = "";
     public string Source { get; set; } = "ost"; // ost | local | online
+    public string ExperienceKey { get; set; } = "";
     public string TrackId { get; set; } = "";
     public string AlbumId { get; set; } = "";
     public int TrackIndex { get; set; }
@@ -321,7 +322,14 @@ public sealed class QuickHubService
         string coverUrl = GetElemStr(body, "coverUrl").Trim();
         string queryOrUrl = GetElemStr(body, "queryOrUrl").Trim();
 
-        string key = !string.IsNullOrWhiteSpace(albumId) && source == "ost"
+        string experienceKey=GetElemStr(body,"experienceKey").Trim();
+        if(source=="online" || experienceKey.Length!=30 || !experienceKey.StartsWith("music-",StringComparison.Ordinal)
+            || !experienceKey.Skip(6).All(char.IsAsciiHexDigit))experienceKey="";
+        if(coverUrl.StartsWith("/api/",StringComparison.OrdinalIgnoreCase))coverUrl="";
+        if(source!="online")queryOrUrl="";
+
+        string key = experienceKey!="" ? experienceKey :
+            !string.IsNullOrWhiteSpace(albumId) && source == "ost"
             ? $"ost::{albumId}::{trackIndex}"
             : !string.IsNullOrWhiteSpace(trackId) && source == "local"
                 ? $"local::{trackId}"
@@ -335,6 +343,12 @@ public sealed class QuickHubService
             var existing = _musicHist.FirstOrDefault(e => e.Id.Equals(key, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
             {
+                existing.ExperienceKey=experienceKey;
+                existing.Title=title;
+                existing.Source=source;
+                existing.TrackId=trackId;
+                existing.AlbumId=albumId;
+                existing.TrackIndex=trackIndex;
                 existing.PlayCount++;
                 existing.PlayedAtTs = nowTs;
                 existing.PlayedAt = nowLabel;
@@ -350,6 +364,7 @@ public sealed class QuickHubService
                 {
                     Id = key,
                     Source = source,
+                    ExperienceKey=experienceKey,
                     TrackId = trackId,
                     AlbumId = albumId,
                     TrackIndex = trackIndex,
@@ -461,7 +476,9 @@ public sealed class QuickHubService
             bool inProgress = compStatus == "in_progress" || (inMonth && !isFinished && compStatus != "shelved");
             string installDir = GetStr(g, "dir");
             if (string.IsNullOrWhiteSpace(installDir)) installDir = GetStr(g, "installDir");
-            string steamAppId = GetStr(g, "steamAppId");
+            bool steamVerified=g["verifiedSteamInstall"]?.GetValue<bool>()==true;
+            string steamAppId = steamVerified ? GetStr(g, "steamAppId") : "";
+            bool steamNeedsReview=!steamVerified && GetStr(g,"source").Equals("Steam",StringComparison.OrdinalIgnoreCase);
             string yearMonth = lastTs > 100000 ? DateTimeOffset.FromUnixTimeSeconds(lastTs).LocalDateTime.ToString("yyyy-MM", CultureInfo.InvariantCulture) : "";
 
             if ((inMonth || inHistory || inLast30 || inProgress || compStatus == "in_progress") && !hiddenCopy.Contains($"game:{id}"))
@@ -502,7 +519,7 @@ public sealed class QuickHubService
                     isFavorite,
                     isCoop,
                     isFinished,
-                    canDeleteFile = isInstalled && (!string.IsNullOrWhiteSpace(steamAppId) || !string.IsNullOrWhiteSpace(installDir)),
+                    canDeleteFile = isInstalled && !steamNeedsReview && (!string.IsNullOrWhiteSpace(steamAppId) || !string.IsNullOrWhiteSpace(installDir)),
                     inThisMonth = inMonth,
                     inLast30,
                     isInProgress = inProgress,
@@ -777,6 +794,7 @@ public sealed class QuickHubService
                 domain = "music",
                 id = h.Id,
                 source = h.Source,
+                experienceKey=h.ExperienceKey,
                 trackId = h.TrackId,
                 albumId = h.AlbumId,
                 trackIndex = h.TrackIndex,
@@ -797,7 +815,7 @@ public sealed class QuickHubService
                 filePath = "",
                 installDir = "",
                 sizeGb = 0.0,
-                canDeleteFile = h.Source == "local" && !string.IsNullOrWhiteSpace(h.TrackId),
+                canDeleteFile = h.Source == "local" && h.TrackId!=h.ExperienceKey && !string.IsNullOrWhiteSpace(h.TrackId),
                 inThisMonth = inMonth,
                 inLast30,
                 isInProgress = !h.Finished,

@@ -68,14 +68,6 @@ function Test-HealthUrlFast([string]$Url) {
     }
 }
 
-function Clear-DirExceptTools([string]$DirPath) {
-    if (-not (Test-Path $DirPath)) { return }
-    Get-ChildItem -Path $DirPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.Name -ieq 'tools') { return }
-        Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
 # Wait for the user-confirmed, graceful exit. Never replace files while UCC is active.
 if ($ParentPid -gt 0) {
     $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
@@ -86,139 +78,88 @@ if ($ParentPid -gt 0) {
     }
 }
 
-# 2. Preserve user-local tools folder inside app\ if present
-$toolsKeep = $null
-$liveTools = Join-Path $LiveAppDir 'tools'
-if (Test-Path $liveTools) {
-    $toolsKeep = Join-Path ([System.IO.Path]::GetDirectoryName($LiveAppDir)) '_ucc_update_tools_keep'
-    if (Test-Path $toolsKeep) { Remove-Item $toolsKeep -Recurse -Force -ErrorAction Stop }
-    Copy-Item $liveTools $toolsKeep -Recurse -Force
-}
-
-# 3. Backup current live app directory for 1-click / watchdog rollback (never nest into existing folder)
-if (Test-Path $RollbackDir) { Remove-Item $RollbackDir -Recurse -Force -ErrorAction Stop }
-if (Test-Path $LiveAppDir) {
-    Copy-Item $LiveAppDir $RollbackDir -Recurse -Force
-} else {
-    New-Item -ItemType Directory -Path $LiveAppDir -Force | Out-Null
-}
-
-# 4. Replace binaries cleanly (remove stale files from previous builds, never touch ControlCenter\*.json, pc-profile.json, or saves!)
-Clear-DirExceptTools $LiveAppDir
-Copy-Item (Join-Path $StagedAppDir '*') $LiveAppDir -Recurse -Force
-
-# 5. Restore preserved tools folder contents cleanly (without nesting)
-if ($toolsKeep -and (Test-Path $toolsKeep)) {
-    New-Item -ItemType Directory -Path $liveTools -Force | Out-Null
-    Copy-Item (Join-Path $toolsKeep '*') $liveTools -Recurse -Force
-}
-
-# 6. Relaunch updated binary (preserving optional RelaunchArgs)
+# 2. Preserve the entire live tree until the replacement passes the watchdog.
+$LiveAppDir = [IO.Path]::GetFullPath($LiveAppDir).TrimEnd('\')
+$RollbackDir = [IO.Path]::GetFullPath($RollbackDir).TrimEnd('\')
+$nonce = [guid]::NewGuid().ToString('N')
+$next = "$LiveAppDir.next-$nonce"
+$old = "$LiveAppDir.saved-$nonce"
+$backup = "$RollbackDir.next-$nonce"
+$prior = "$RollbackDir.saved-$nonce"
 $exe = Join-Path $LiveAppDir $ExecutableName
-$launched = Start-TargetApp $exe $LiveAppDir $RelaunchArgs
-
-# Legacy 4-parameter path: cleanup toolsKeep and exit immediately (100% backward-compatible for friend updates)
-if ($WatchdogSeconds -le 0) {
-    if ($toolsKeep -and (Test-Path $toolsKeep)) { Remove-Item $toolsKeep -Recurse -Force -ErrorAction SilentlyContinue }
-    if (-not [string]::IsNullOrWhiteSpace($ReportPath)) {
-        Write-UpdateReport $ReportPath @{
-            status = 'promoted'
-            reason = 'legacy_no_watchdog'
-            launchedPid = if ($launched) { $launched.Id } else { $null }
-            rollbackLaunchedPid = $null
-            watchdogSeconds = 0
-            healthUrl = $HealthUrl
-            relaunchArgs = @($RelaunchArgs)
-            timestampUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        }
+if (!$ReportPath -and $WatchdogSeconds -gt 0) { $ReportPath = Join-Path (Split-Path -Parent $LiveAppDir) 'rollback_report.json' }
+$report = @{
+    status = 'preparing'; reason = 'Preparing replacement'; watchdogSeconds = $WatchdogSeconds
+    healthUrl = $HealthUrl; relaunchArgs = @($RelaunchArgs)
+    launchedPid = $null; rollbackLaunchedPid = $null; timestampUtc = [DateTime]::UtcNow.ToString('o')
+}
+Write-UpdateReport $ReportPath $report
+$launched = $null
+$saved = $false
+$installed = $false
+try {
+    $filesOnly = ($WatchdogSeconds -le 0 -and !(Test-Path -LiteralPath $exe -PathType Leaf) -and !(Test-Path -LiteralPath (Join-Path $StagedAppDir $ExecutableName) -PathType Leaf))
+    if (!$filesOnly -and !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Current executable missing.' }
+    Copy-Item -LiteralPath $StagedAppDir -Destination $next -Recurse -Force
+    if (!$filesOnly -and !(Test-Path -LiteralPath (Join-Path $next $ExecutableName) -PathType Leaf)) { throw 'Staged executable missing.' }
+    $tools = Join-Path $LiveAppDir 'tools'
+    if (Test-Path -LiteralPath $tools) {
+        $dest = Join-Path $next 'tools'
+        [IO.Directory]::CreateDirectory($dest) | Out-Null
+        Get-ChildItem -LiteralPath $tools -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force }
     }
-    exit 0
-}
-
-# 7. Single-owner crash-watchdog monitoring the FULL $WatchdogSeconds window (catches delayed startup crashes!)
-$effectiveReport = if (-not [string]::IsNullOrWhiteSpace($ReportPath)) {
-    $ReportPath
-} else {
-    Join-Path ([System.IO.Path]::GetDirectoryName($LiveAppDir)) 'rollback_report.json'
-}
-
-$healthy = $false
-$everPassedHealth = $false
-$failReason = ''
-if (-not $launched) {
-    $failReason = "Executable not found or failed to launch: $exe"
-} else {
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $RollbackDir)) | Out-Null
+    Copy-Item -LiteralPath $LiveAppDir -Destination $backup -Recurse -Force
+    [IO.Directory]::Move($LiveAppDir, $old)
+    $saved = $true
+    [IO.Directory]::Move($next, $LiveAppDir)
+    $installed = $true
+    $launched = Start-TargetApp $exe $LiveAppDir $RelaunchArgs
+    if (!$filesOnly -and !$launched) { throw 'Updated app did not launch.' }
+    $report.launchedPid = $launched.Id
+    $healthy = !$HealthUrl
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $WatchdogSeconds) {
-        try { $launched.Refresh() } catch {}
-        if ($launched.HasExited) {
-            $failReason = "Promoted process exited early with exit code $($launched.ExitCode) after $([math]::Round($sw.Elapsed.TotalSeconds, 2))s."
-            $healthy = $false
-            break
-        }
-        if (-not [string]::IsNullOrWhiteSpace($HealthUrl)) {
-            if (Test-HealthUrlFast $HealthUrl) {
-                $everPassedHealth = $true
-            }
-        }
-        Start-Sleep -Milliseconds 200
+        if ($launched.HasExited) { throw 'Updated app exited early.' }
+        if (!$healthy) { $healthy = Test-HealthUrlFast $HealthUrl }
+        Start-Sleep -Milliseconds 250
     }
-    if ([string]::IsNullOrEmpty($failReason)) {
-        try { $launched.Refresh() } catch {}
-        if ($launched.HasExited) {
-            $failReason = "Promoted process exited at end of watchdog window (code $($launched.ExitCode))."
-            $healthy = $false
-        } elseif ([string]::IsNullOrWhiteSpace($HealthUrl)) {
-            $healthy = $true
-        } elseif ($everPassedHealth -and (Test-HealthUrlFast $HealthUrl)) {
-            $healthy = $true
-        } else {
-            $failReason = "Health probe $HealthUrl was not healthy through the full ${WatchdogSeconds}s watchdog window."
-            $healthy = $false
+    if ($WatchdogSeconds -gt 0 -and (!$healthy -or $launched.HasExited)) { throw 'Updated app failed startup checks.' }
+    if (Test-Path -LiteralPath $RollbackDir) { [IO.Directory]::Move($RollbackDir, $prior) }
+    try { [IO.Directory]::Move($backup, $RollbackDir) }
+    catch {
+        if (Test-Path -LiteralPath $prior) { [IO.Directory]::Move($prior, $RollbackDir) }
+        throw
+    }
+    $report.status = 'promoted'
+    $report.reason = if ($WatchdogSeconds -gt 0) { 'watchdog_healthy' } else { 'legacy_no_watchdog' }
+} catch {
+    $report.reason = $_.Exception.Message
+    try {
+        if ($launched -and !$launched.HasExited) {
+            $launched.Kill()
+            if (!$launched.WaitForExit(5000)) { throw 'Could not stop the replacement.' }
         }
+        if ($installed) { [IO.Directory]::Move($LiveAppDir, $next) }
+        if ($saved) { [IO.Directory]::Move($old, $LiveAppDir) }
+        $restored = Start-TargetApp $exe $LiveAppDir $RelaunchArgs
+        if (!$restored) { throw 'Previous application did not relaunch.' }
+        $report.rollbackLaunchedPid = $restored.Id
+        $report.status = 'rolled_back'
+    } catch {
+        $report.status = 'recovery_required'
+        $report.reason += " $($_.Exception.Message) Check $LiveAppDir and $old."
     }
 }
-
-if ($healthy) {
-    if ($toolsKeep -and (Test-Path $toolsKeep)) { Remove-Item $toolsKeep -Recurse -Force -ErrorAction SilentlyContinue }
-    Write-UpdateReport $effectiveReport @{
-        status = 'promoted'
-        reason = 'watchdog_healthy'
-        launchedPid = $launched.Id
-        rollbackLaunchedPid = $null
-        watchdogSeconds = $WatchdogSeconds
-        healthUrl = $HealthUrl
-        relaunchArgs = @($RelaunchArgs)
-        timestampUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+$report.timestampUtc = [DateTime]::UtcNow.ToString('o')
+Write-UpdateReport $ReportPath $report
+if ($report.status -eq 'recovery_required') { exit 1 }
+# Clean up only unique scratch siblings after a successful promotion or restore.
+foreach ($scratch in @($next, $old, $backup, $prior)) {
+    if (!(Test-Path -LiteralPath $scratch)) { continue }
+    $item = Get-Item -LiteralPath $scratch -Force
+    if ($item.FullName -eq $scratch -and $item.Name.EndsWith($nonce) -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $item.FullName -Force -Recurse -ErrorAction SilentlyContinue
     }
-    exit 0
-}
-
-# Automatic Rollback Path
-if ($launched) {
-    try { & taskkill.exe /PID $launched.Id /T /F 2>$null | Out-Null } catch {}
-    Start-Sleep -Milliseconds 500
-}
-
-if (Test-Path $RollbackDir) {
-    Clear-DirExceptTools $LiveAppDir
-    Copy-Item (Join-Path $RollbackDir '*') $LiveAppDir -Recurse -Force
-}
-if ($toolsKeep -and (Test-Path $toolsKeep)) {
-    New-Item -ItemType Directory -Path $liveTools -Force | Out-Null
-    Copy-Item (Join-Path $toolsKeep '*') $liveTools -Recurse -Force
-    Remove-Item $toolsKeep -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-$rbProc = Start-TargetApp $exe $LiveAppDir $RelaunchArgs
-Write-UpdateReport $effectiveReport @{
-    status = 'rolled_back'
-    reason = $failReason
-    launchedPid = if ($launched) { $launched.Id } else { $null }
-    rollbackLaunchedPid = if ($rbProc) { $rbProc.Id } else { $null }
-    watchdogSeconds = $WatchdogSeconds
-    healthUrl = $HealthUrl
-    relaunchArgs = @($RelaunchArgs)
-    timestampUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 exit 0

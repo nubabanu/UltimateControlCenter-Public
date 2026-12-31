@@ -23,23 +23,25 @@ public sealed class OledWatcherConfig
 
 public sealed class EqCinemaWatcherConfig
 {
+    public int TuningChoicesVersion { get; set; }
+    public bool AutoControllerMapping { get; set; }
     public bool Enabled { get; set; } = true;
-    public bool AutoGenreEq { get; set; } = true;
-    public bool CinemaDarkLighting { get; set; } = true;
-    public bool LgTvFilmmakerMode { get; set; } = true;
-    public bool AutoEsports480Hz { get; set; } = true;
-    public bool AutoGpuProfilePerGame { get; set; } = true;
-    public bool AutoPowerPlanPerGame { get; set; } = true;
-    public bool LockMaxPerformancePowerPlan { get; set; } = true;
+    public bool AutoGenreEq { get; set; }
+    public bool CinemaDarkLighting { get; set; }
+    public bool LgTvFilmmakerMode { get; set; }
+    public bool AutoEsports480Hz { get; set; }
+    public bool AutoGpuProfilePerGame { get; set; }
+    public bool AutoPowerPlanPerGame { get; set; }
+    public bool LockMaxPerformancePowerPlan { get; set; }
     public string LockedPowerPlanTarget { get; set; } = UniversalPlatformResolver.IsDualCcdAsymmetricX3dProcessor() ? "balanced" : "ultimate"; // ultimate | high | balanced
-    public bool LockGpuTuned24x7 { get; set; } = true;
+    public bool LockGpuTuned24x7 { get; set; }
     public bool CpuMinState100PctWhenLocked { get; set; } = !UniversalPlatformResolver.IsModernCppcProcessor();
     public bool BoostActiveGameCpuAndTimer { get; set; } = true;
-    public bool AutoAudioCompatPerGame { get; set; } = true;
-    public bool AutoRtssDisplaySync { get; set; } = true;
+    public bool AutoAudioCompatPerGame { get; set; }
+    public bool AutoRtssDisplaySync { get; set; }
     public string RtssVrrPolicyMode { get; set; } = "auto_vrr"; // auto_vrr | uncapped_safe | uncapped_all | custom_fps
     public int RtssCustomGlobalFps { get; set; } = 230;
-    public string RtssWhenDisabledMode { get; set; } = "uncapped_safe"; // uncapped_safe | uncapped_all | leave_as_is
+    public string RtssWhenDisabledMode { get; set; } = "leave_as_is"; // uncapped_safe | uncapped_all | leave_as_is
     public int PollIntervalSeconds { get; set; } = 3;
     public List<string> Shooters { get; set; } = new()
     {
@@ -89,7 +91,8 @@ public sealed class ControllerWatcherConfig
     public double AltF4HoldSeconds { get; set; } = 1.5;
     public bool VoiceChordEnabled { get; set; } = true;
     public int VoiceChordHoldMs { get; set; } = 350;
-    public bool AutoStartDs4Windows { get; set; } = true;
+    public bool AutoStartDs4Windows { get; set; }
+    public bool Ds4StartupReviewed { get; set; }
     public bool AutoSuspendDs4ForNativeDualSense { get; set; } = true;
     public int PollIntervalMs { get; set; } = 250;
 }
@@ -123,7 +126,8 @@ public sealed class KeyboardMediaConfig
     public bool SyncVolumeWheelAcrossActiveOutputs { get; set; } = true;
     public bool GlobalMuteAllOutputs { get; set; } = true;
     public bool RouteMediaKeysEverywhere { get; set; } = true;
-    public bool AutoHealKeyboardDriver { get; set; } = true;
+    public bool AutoHealKeyboardDriver { get; set; } // Legacy setting, not a startup permission.
+    public bool StartKeyboardHelper { get; set; }
     public int VolumeStepPct { get; set; } = 2;
 
     // v7.99 Universal Per-Control Customization (works on ANY keyboard & ANY PC!)
@@ -142,6 +146,8 @@ public sealed class WatchersConfig
 {
     public bool UseNativeWatchers { get; set; } = true;
     public bool AutoStartOnLogin { get; set; } = true;
+    public bool StartInTray { get; set; }
+    public bool LoginFallback { get; set; }
     public bool AutoStartDefaultApplied { get; set; } = false;
     public OledWatcherConfig Oled { get; set; } = new();
     public EqCinemaWatcherConfig EqCinema { get; set; } = new();
@@ -241,6 +247,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
                 GlobalMuteAllOutputs = km.GlobalMuteAllOutputs,
                 RouteMediaKeysEverywhere = km.RouteMediaKeysEverywhere,
                 AutoHealKeyboardDriver = km.AutoHealKeyboardDriver,
+                StartKeyboardHelper = km.StartKeyboardHelper,
                 VolumeStepPct = Math.Clamp(km.VolumeStepPct <= 0 ? 2 : km.VolumeStepPct, 1, 10),
                 WheelTargetMode = string.IsNullOrWhiteSpace(km.WheelTargetMode) ? "SyncedActiveOutputs" : km.WheelTargetMode,
                 WheelTargetDeviceId = km.WheelTargetDeviceId ?? "",
@@ -314,6 +321,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
                 GlobalMuteAllOutputs = muteAct is "GlobalMuteAll" or "DeafenAudioAndMic",
                 RouteMediaKeysEverywhere = incoming.RouteMediaKeysEverywhere,
                 AutoHealKeyboardDriver = incoming.AutoHealKeyboardDriver,
+                StartKeyboardHelper = incoming.StartKeyboardHelper,
                 VolumeStepPct = Math.Clamp(incoming.VolumeStepPct <= 0 ? 2 : incoming.VolumeStepPct, 1, 10),
                 WheelTargetMode = wheelMode,
                 WheelTargetDeviceId = incoming.WheelTargetDeviceId ?? "",
@@ -630,7 +638,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private Func<(bool Is3dActive, string ActiveExe, string ActiveApp)>? _live3dOverlayDetector;
     private Func<string>? _getGpuProfileFn;
     private Func<string, Task>? _setGpuProfileFn;
-    private Action<bool, string>? _setAudioCompat16Fn;
+    private Func<bool, string, bool>? _setAudioCompat16Fn;
     private UniversalPeripheralEngineService? _peripheralEngine;
     private Func<bool, string?, Task<object>>? _hidHideGameSwitchHandler;
     private Dictionary<string, List<PassiveGameEntry>> _libExeIndex = new(StringComparer.OrdinalIgnoreCase);
@@ -984,7 +992,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         Func<(bool Is3dActive, string ActiveExe, string ActiveApp)> live3dOverlayDetector,
         Func<string> getGpuProfileFn,
         Func<string, Task> setGpuProfileFn,
-        Action<bool, string> setAudioCompat16Fn,
+        Func<bool, string, bool> setAudioCompat16Fn,
         UniversalPeripheralEngineService? peripheralEngine = null)
     {
         _libraryGamesProvider = libraryGamesProvider;
@@ -1027,12 +1035,12 @@ public sealed class NativeAutomationWatchersService : IDisposable
             int totalEntries = 0;
             foreach (var g in _libraryGamesProvider())
             {
-                if (!(g["isInstalled"]?.GetValue<bool>() ?? false)) continue;
-                string name = g["name"]?.GetValue<string>() ?? "";
+                if (!PlayniteParityService.PassiveEligible(g)) continue;
+                string name = g["name"]?.ToString() ?? "";
                 if (string.IsNullOrWhiteSpace(name)) continue;
-                string dir = (g["dir"]?.GetValue<string>() ?? "").Trim().Trim('"').TrimEnd('\\', '/');
+                string dir = (g["dir"]?.ToString() ?? "").Trim().Trim('"').TrimEnd('\\', '/');
                 string dirPrefix = string.IsNullOrWhiteSpace(dir) ? "" : (dir + "\\");
-                string genres = string.Join(" ", g["genres"]?.AsArray()?.Select(x => x?.ToString() ?? "") ?? Enumerable.Empty<string>());
+                string genres = string.Join(" ", (g["genres"] as JsonArray)?.Select(x => x?.ToString() ?? "") ?? Enumerable.Empty<string>());
                 string blob = $"{name} {genres}";
 
                 string eq = PassiveShooterRx.IsMatch(blob) ? "natural"
@@ -1043,12 +1051,14 @@ public sealed class NativeAutomationWatchersService : IDisposable
                     name.Equals(cn, StringComparison.OrdinalIgnoreCase)
                     || (cn.Equals("Red Dead Redemption", StringComparison.OrdinalIgnoreCase)
                         && name.Contains("Red Dead Redemption", StringComparison.OrdinalIgnoreCase)
-                        && !name.Contains("2", StringComparison.OrdinalIgnoreCase)));
+                        && !name.Contains("2", StringComparison.OrdinalIgnoreCase)
+                        && !name.Contains("Red Dead Redemption II", StringComparison.OrdinalIgnoreCase)));
 
                 void AddStem(string? rawPath)
                 {
                     if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Contains("://", StringComparison.Ordinal)) return;
-                    string cleanFull = rawPath.Trim().Trim('"');
+                    string cleanFull=GameStart.Target(rawPath);
+                    if (cleanFull.Length==0) return;
                     string stem = Path.GetFileNameWithoutExtension(cleanFull);
                     if (string.IsNullOrWhiteSpace(stem) || stem.Length < 2 || IgnoredHelperExeStems.Contains(stem)) return;
                     string effPrefix = dirPrefix;
@@ -1064,24 +1074,15 @@ public sealed class NativeAutomationWatchersService : IDisposable
                         bucket = new List<PassiveGameEntry>(1);
                         map[stem] = bucket;
                     }
-                    if (!bucket.Any(x => x.InstallDirPrefix.Equals(effPrefix, StringComparison.OrdinalIgnoreCase)))
+                    if (!bucket.Any(x=>cleanFull.Equals(x.FullExePath,StringComparison.OrdinalIgnoreCase)))
                     {
                         bucket.Add(new PassiveGameEntry(stem, name, effPrefix, cleanFull, eq, needsTuned, needs16Bit,
-                            g["isEsports480"]?.GetValue<bool>()==true,g["api"]?.ToString().ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9"));
+                            GameSessionOptimizer.IsCompetitive(g),GameSessionOptimizer.IsLegacy(g)));
                         totalEntries++;
                     }
                 }
 
-                AddStem(g["exe"]?.GetValue<string>());
-                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                {
-                    try
-                    {
-                        foreach (var topExe in Directory.EnumerateFiles(dir, "*.exe", SearchOption.TopDirectoryOnly).Take(6))
-                            AddStem(topExe);
-                    }
-                    catch { }
-                }
+                AddStem(g["exe"]?.ToString());
             }
 
             _libExeIndex = map;
@@ -1253,9 +1254,9 @@ public sealed class NativeAutomationWatchersService : IDisposable
             int w = Marshal.ReadInt32(p, 172);
             int h = Marshal.ReadInt32(p, 176);
             int hz = Marshal.ReadInt32(p, 184);
-            if (w == 1920 && h == 1080 && hz >= 360) return "FHD480";
-            if (w == 3840 && h == 2160 && hz >= 200) return "4K240";
-            if (w == 3840 && h == 2160 && hz >= 100 && hz <= 144) return "TV120";
+            if (w == 1920 && h == 1080 && hz is >=479 and <=480) return "FHD480";
+            if (w == 3840 && h == 2160 && hz is >=239 and <=240) return "4K240";
+            if (w == 3840 && h == 2160 && hz is >=119 and <=120 && NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode=="TV") return "TV120";
             if (hz >= 50 && hz <= 1000) return $"VRR_{hz}HZ";
             return $"{w}x{h}@{hz}";
         }
@@ -1537,7 +1538,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         catch { return false; }
     }
 
-    public static bool TrySyncUserWritableRtssProfilesDirect(string mode)
+    public static bool TrySyncUserWritableRtssProfilesDirect(string mode,bool includeExclusions=true)
     {
         try
         {
@@ -1573,7 +1574,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
                     foreach (var c in caps.OfType<JsonObject>())
                     {
                         string file = c["file"]?.GetValue<string>() ?? "";
-                        if (string.IsNullOrWhiteSpace(file)) continue;
+                        if (!file.EndsWith(".exe.cfg",StringComparison.OrdinalIgnoreCase) || file!=Path.GetFileName(file) ||
+                            GameCapProfiles.Count(Path.GetFileNameWithoutExtension(file))!=1) continue;
                         int c240 = c["limits"]?["4K240"]?.GetValue<int>() ?? globalWant;
                         int c480 = c["limits"]?["FHD480"]?.GetValue<int>() ?? globalWant;
                         int c120 = c["limits"]?["TV120"]?.GetValue<int>() ?? Math.Min(116, globalWant);
@@ -1588,7 +1590,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
                     }
                 }
             }
-            EnsureMediaPlayerRtssExclusionsInDir(profDir);
+            if(includeExclusions)EnsureMediaPlayerRtssExclusionsInDir(profDir);
             ReloadRtssHooksProfilesLive();
             return true;
         }
@@ -1714,6 +1716,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private DateTime _taskCacheUtc = DateTime.MinValue;
     private List<object> _cachedTasks = new();
 
+    private string? _watcherRecovery;
+    private readonly Lock _loginLock=new();
     private string ConfigPath => Path.Combine(ProcessRunner.GameToolsDir, "watchers-config.json");
 
     public NativeAutomationWatchersService(ProcessRunner runner)
@@ -1741,35 +1745,23 @@ public sealed class NativeAutomationWatchersService : IDisposable
         // and permanently respect the user's choice once they toggle it OFF!
         try
         {
-            bool applyDefault = false;
-            lock (_cfgLock)
+            using var rk=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath,false);
+            string? existing=rk?.GetValue(RunValueName) as string;
+            var check=InspectLoginTask();
+            string? task=check.Command;
+            bool preserve = _watcherRecovery!=null || RunStartupBlocked() || check.State is not ("missing" or "active");
+            if(!preserve && !_config.AutoStartDefaultApplied && _config.AutoStartOnLogin && task==null)
             {
-                if (!_config.AutoStartDefaultApplied)
-                {
-                    _config.AutoStartDefaultApplied = true;
-                    // Only auto-seed login startup on owner rig; on friends' PCs let Setup Wizard or Master Matrix decide!
-                    if (!UserCustomizationAndRulesService.DetectIsOwnerRigFast())
-                        _config.AutoStartOnLogin = false;
-                    applyDefault = _config.AutoStartOnLogin;
-                    SaveConfigInternal(_config);
-                }
+                if(existing==null || OurLoginCommand(existing))
+                    SetAutoStartEnabled(true,existing==null?_config.StartInTray:IsTrayCommand(existing));
             }
-            if (applyDefault && !GetAutoStartEnabled())
+            else if(!preserve && task==null && _config.AutoStartOnLogin && existing!=null && OurLoginCommand(existing) &&
+                    !_config.LoginFallback)
+                SetAutoStartEnabled(true,IsTrayCommand(existing));
+            else if(!preserve && task!=null && existing!=null && string.Equals(task,existing,StringComparison.OrdinalIgnoreCase) && ReadLoginTask()==task)
             {
-                SetAutoStartEnabled(true);
-            }
-            else if (GetAutoStartEnabled())
-            {
-                // Keep path synced if user moved their portable folder (and preserve Dev Edition launcher!)
-                string exe = Environment.ProcessPath ?? "";
-                if (!string.IsNullOrWhiteSpace(exe))
-                {
-                    using var rk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKeyPath);
-                    string wanted = BuildAutoStartCommand(exe);
-                    string cur = rk?.GetValue(RunValueName) as string ?? "";
-                    if (!string.Equals(cur, wanted, StringComparison.OrdinalIgnoreCase))
-                        rk?.SetValue(RunValueName, wanted, Microsoft.Win32.RegistryValueKind.String);
-                }
+                using var writable=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath,true);
+                if(writable?.GetValue(RunValueName) as string==existing)writable.DeleteValue(RunValueName,false);
             }
         }
         catch { }
@@ -1812,6 +1804,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         }
 
         try { cts?.Cancel(); } catch { }
+        try { _setAudioCompat16Fn?.Invoke(false, ""); } catch { }
         try { oledThread?.Join(2500); } catch { }
         try { cts?.Dispose(); } catch { }
 
@@ -1882,22 +1875,49 @@ public sealed class NativeAutomationWatchersService : IDisposable
 
     public void Dispose() => Stop();
 
+    internal static void MigrateWatcherChoices(EqCinemaWatcherConfig eq)
+    {
+        if(eq.TuningChoicesVersion>=11)return;
+        // v10 shipped these as enabled without recording a user choice.
+        // Leave the user's lists, plan, custom caps and exclusions available.
+        eq.AutoGpuProfilePerGame=eq.AutoPowerPlanPerGame=eq.LockGpuTuned24x7=eq.LockMaxPerformancePowerPlan=false;
+        eq.AutoRtssDisplaySync=eq.AutoEsports480Hz=eq.AutoControllerMapping=false;
+        eq.AutoAudioCompatPerGame=eq.AutoGenreEq=eq.CinemaDarkLighting=eq.LgTvFilmmakerMode=false;
+        eq.RtssWhenDisabledMode="leave_as_is";
+        eq.TuningChoicesVersion=11;
+    }
+
+    internal static (WatchersConfig Config,string? Recovery) ReadWatcherFile(string path)
+    {
+        static WatchersConfig? Read(string file)
+        {
+            try
+            {
+                string json=File.ReadAllText(file);
+                using var doc=JsonDocument.Parse(json);
+                if(doc.RootElement.ValueKind!=JsonValueKind.Object || !doc.RootElement.EnumerateObject().Any(p=>
+                    typeof(WatchersConfig).GetProperties().Any(v=>v.Name.Equals(p.Name,StringComparison.OrdinalIgnoreCase))))return null;
+                var cfg=JsonSerializer.Deserialize<WatchersConfig>(json,JsonOpts);
+                return cfg==null?null:NormalizeConfig(cfg);
+            }
+            catch{return null;}
+        }
+        if(!File.Exists(path) && !File.Exists(path+".prev") && !Directory.Exists(path))return (NormalizeConfig(new()),null);
+        if(Read(path) is {} current)return (current,null);
+        var previous=Read(path+".prev");
+        var safe=previous??NormalizeConfig(new(){UseNativeWatchers=false,AutoStartOnLogin=false,AutoStartDefaultApplied=true});
+        return (safe,previous!=null?"Watcher settings are damaged. The previous copy is in use. Review it and save to recover. Windows startup was left unchanged.":
+            "Watcher settings could not be read. Automation is paused. Review the defaults and save to recover. Windows startup was left unchanged.");
+    }
+
     private WatchersConfig LoadConfigInternal()
     {
-        WatchersConfig cfg;
-        try
-        {
-            if (File.Exists(ConfigPath))
-            {
-                var loaded = JsonSerializer.Deserialize<WatchersConfig>(File.ReadAllText(ConfigPath), JsonOpts);
-                cfg = loaded != null ? NormalizeConfig(loaded) : NormalizeConfig(new WatchersConfig());
-            }
-            else
-            {
-                cfg = NormalizeConfig(new WatchersConfig());
-            }
-        }
-        catch { cfg = NormalizeConfig(new WatchersConfig()); }
+        var (cfg,recovery)=ReadWatcherFile(ConfigPath);
+        _watcherRecovery=recovery;
+        if(recovery!=null)_runner.Log("Watchers",recovery);
+        MigrateWatcherChoices(cfg.EqCinema);
+        // Earlier defaults did not distinguish an intentional auto-start.
+        if (!cfg.Controller.Ds4StartupReviewed)cfg.Controller.AutoStartDs4Windows=false;
         IsGpuTuned24x7LockedStatic = cfg.EqCinema.LockGpuTuned24x7;
         _customMouseChord = string.IsNullOrWhiteSpace(cfg.Controller.MouseChord) ? "Back+L3" : cfg.Controller.MouseChord;
         return cfg;
@@ -2576,7 +2596,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private void SaveConfigInternal(WatchersConfig cfg)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(cfg, JsonOpts), new UTF8Encoding(false));
+        if(_watcherRecovery!=null)return;
+        AtomicJsonStore.WriteText(ConfigPath,JsonSerializer.Serialize(cfg,JsonOpts));
     }
 
     public object UpdateConfigPatch(JsonElement body)
@@ -2645,6 +2666,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
         }
 
         var norm = NormalizeConfig(incoming);
+        norm.EqCinema.TuningChoicesVersion=11;
+        norm.Controller.Ds4StartupReviewed=true;
         bool prevAuto480;
         bool prevRtssSync;
         string prevRtssPolicy;
@@ -2657,6 +2680,12 @@ public sealed class NativeAutomationWatchersService : IDisposable
             prevRtssPolicy = _config.EqCinema.RtssVrrPolicyMode;
             prevRtssCustom = _config.EqCinema.RtssCustomGlobalFps;
             prevRtssDisabledMode = _config.EqCinema.RtssWhenDisabledMode;
+            norm.AutoStartDefaultApplied=_config.AutoStartDefaultApplied;
+            norm.AutoStartOnLogin=_config.AutoStartOnLogin;
+            norm.StartInTray=_config.StartInTray;
+            norm.LoginFallback=_config.LoginFallback;
+            if(_watcherRecovery!=null)
+                return new {ok=false,message="Review the saved watcher recovery copy first."};
             norm.UseNativeWatchers = _config.UseNativeWatchers; // mode switches go through SetModeAsync
             if (incoming.Shortcuts == null && _config.Shortcuts != null)
             {
@@ -2678,33 +2707,43 @@ public sealed class NativeAutomationWatchersService : IDisposable
         if (prevAuto480 != norm.EqCinema.AutoEsports480Hz)
             SyncEsports480JsonEnabled(norm.EqCinema.AutoEsports480Hz);
 
-        // Immediately apply RTSS VRR / Uncap / Custom FPS change live whenever toggled or reconfigured!
+        // Invalidate the observed mode on a policy change.
         bool rtssChanged = prevRtssSync != norm.EqCinema.AutoRtssDisplaySync
                         || !string.Equals(prevRtssPolicy, norm.EqCinema.RtssVrrPolicyMode, StringComparison.OrdinalIgnoreCase)
                         || prevRtssCustom != norm.EqCinema.RtssCustomGlobalFps
                         || !string.Equals(prevRtssDisabledMode, norm.EqCinema.RtssWhenDisabledMode, StringComparison.OrdinalIgnoreCase);
-        if (rtssChanged && !_headlessOrIsolated)
-        {
-            string effToken = ResolveEffectiveRtssModeToken(norm.EqCinema);
-            _lastSyncedRtssDisplayMode = effToken;
-            if (!string.IsNullOrWhiteSpace(effToken))
-            {
-                _ = Task.Run(() =>
-                {
-                    if (TryTriggerRtssCapsSyncTask(effToken))
-                        _runner.Log("RTSS VRR Sync", $"Applied RTSS mode '{effToken}' live");
-                });
-            }
-        }
+        // Only the watcher owns RTSS writes. Release any per-game
+        // change there before a global policy can take effect.
+        if (rtssChanged) _lastSyncedRtssDisplayMode = "";
 
         _runner.Log("Watchers", "Updated native automation watcher settings live (zero restart needed)");
         return new { ok = true, message = "Watcher settings saved and applied live!", config = GetConfigSnapshot() };
     }
 
+    internal static WatchersConfig WatcherDefaultsKeepingSignIn(WatchersConfig cur) => new()
+    {
+        UseNativeWatchers=cur.UseNativeWatchers,AutoStartOnLogin=cur.AutoStartOnLogin,StartInTray=cur.StartInTray,
+        AutoStartDefaultApplied=cur.AutoStartDefaultApplied,LoginFallback=cur.LoginFallback
+    };
+    public object RecoverWatcherSettings()
+    {
+        lock (_cfgLock)
+        {
+            if (_watcherRecovery==null)return new {ok=false,message="No recovery is pending."};
+            if (ReadWatcherFile(ConfigPath).Recovery==null)return new {ok=false,message="Settings changed outside UCC. Restart to reload."};
+            if (File.Exists(ConfigPath))File.Copy(ConfigPath,ConfigPath+".damaged-"+Guid.NewGuid().ToString("N"));
+            _config.AutoStartDefaultApplied=true;
+            AtomicJsonStore.WriteText(ConfigPath,JsonSerializer.Serialize(_config,JsonOpts));
+            if (ReadWatcherFile(ConfigPath).Recovery!=null)return new {ok=false,message="Could not verify the recovered settings."};
+            _watcherRecovery=null;
+            return new {ok=true,message="Recovered watcher settings. Windows sign-in was left unchanged."};
+        }
+    }
+
     public object ResetDefaults()
     {
         var cur = GetConfigSnapshot();
-        var fresh = NormalizeConfig(new WatchersConfig { UseNativeWatchers = cur.UseNativeWatchers });
+        var fresh = NormalizeConfig(WatcherDefaultsKeepingSignIn(cur));
         lock (_cfgLock)
         {
             _config = fresh;
@@ -2758,9 +2797,96 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "UltimateControlCenter";
 
-    internal static string BuildAutoStartCommand(string exePath)
+    private const string LoginTaskName="UCC - Start at sign-in";
+    private static dynamic LoginScheduler()
     {
-        return $"\"{exePath}\" --start-minimized";
+        dynamic service=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service",true)!)!;
+        service.Connect();
+        return service;
+    }
+    internal static bool IsTrayCommand(string value) =>
+        value.Equals(BuildAutoStartCommand(Environment.ProcessPath??"",true),StringComparison.OrdinalIgnoreCase);
+    internal static bool OurLoginCommand(string value) => IsTrayCommand(value) ||
+        value.Equals(BuildAutoStartCommand(Environment.ProcessPath??"",false),StringComparison.OrdinalIgnoreCase);
+    // Never edit StartupApproved or migrate a disabled or unrecognized Windows Startup entry.
+    internal static bool StartupApprovalBlocked(object? value) =>
+        value is not null && value is not byte[] { Length: >= 4 } ||
+        value is byte[] bytes && bytes.Length >= 4 && BitConverter.ToUInt32(bytes,0) is not (2u or 6u);
+
+    private static bool RunStartupBlocked()
+    {
+        try
+        {
+            using var approval=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",false);
+            return StartupApprovalBlocked(approval?.GetValue(RunValueName));
+        }
+        catch { return true; }
+    }
+
+    private static string? ReadLoginTask() => InspectLoginTask().Command;
+    private static (string State,string? Command) InspectLoginTask()
+    {
+        try
+        {
+            dynamic task=LoginScheduler().GetFolder("\\").GetTask(LoginTaskName);
+            if(!(bool)task.Enabled)return ("disabled",null);
+            if((string)task.Definition.RegistrationInfo.Description!="UCC desktop at sign-in")return ("foreign",null);
+            using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+            bool Mine(string? account)=>account!=null && (account.Equals(identity.Name,StringComparison.OrdinalIgnoreCase)
+                || account.Equals(identity.User?.Value,StringComparison.OrdinalIgnoreCase)
+                || account.Equals(Environment.UserName,StringComparison.OrdinalIgnoreCase));
+            dynamic definition=task.Definition;
+            if((int)definition.Principal.RunLevel!=0 || (int)definition.Principal.LogonType!=3 ||
+                !Mine((string?)definition.Principal.UserId) || (int)definition.Actions.Count!=1 || (int)definition.Triggers.Count!=1)return ("foreign",null);
+            dynamic trigger=definition.Triggers.Item(1);
+            if((int)trigger.Type!=9 || !(bool)trigger.Enabled || !Mine((string?)trigger.UserId))return ("foreign",null);
+            dynamic item=definition.Actions.Item(1);
+            string value=($"\"{item.Path}\" {item.Arguments}").TrimEnd();
+            return OurLoginCommand(value)?("active",value):("foreign",null);
+        }
+        catch(Exception ex) when(ex.HResult==unchecked((int)0x80070002)){return ("missing",null);}
+        catch{return ("unavailable",null);}
+    }
+    private static bool RegisterLoginTask(string command)
+    {
+        try
+        {
+            int end=command.IndexOf('"',1);
+            if(end<2 || command[0]!='"')return false;
+            using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+            dynamic service=LoginScheduler(),folder=service.GetFolder("\\");
+            var check=InspectLoginTask();
+            if(check.State is not ("active" or "missing"))return false;
+            bool updating=check.State=="active";
+            if(!updating)
+            {
+                try{if(folder.GetTask(LoginTaskName)!=null)return false;}
+                catch(Exception ex) when(ex.HResult==unchecked((int)0x80070002)){ }
+            }
+            dynamic definition=service.NewTask(0);
+            definition.RegistrationInfo.Description="UCC desktop at sign-in";
+            definition.Principal.UserId=identity.Name;
+            definition.Principal.RunLevel=0;
+            definition.Principal.LogonType=3;
+            definition.Settings.DisallowStartIfOnBatteries=false;
+            definition.Settings.StopIfGoingOnBatteries=false;
+            definition.Settings.ExecutionTimeLimit="PT0S";
+            definition.Settings.MultipleInstances=2;
+            dynamic trigger=definition.Triggers.Create(9);
+            trigger.UserId=identity.Name;
+            dynamic action=definition.Actions.Create(0);
+            action.Path=command[1..end];
+            action.Arguments=command[(end+1)..].Trim();
+            folder.RegisterTaskDefinition(LoginTaskName,definition,updating?4:2,identity.Name,null,3);
+            return string.Equals(ReadLoginTask(),command,StringComparison.OrdinalIgnoreCase);
+        }
+        catch{return false;}
+    }
+
+    internal static string BuildAutoStartCommand(string exePath,bool tray=false)
+    {
+        return $"\"{exePath}\"" + (tray?" --start-minimized":"");
     }
 
     public bool GetAutoStartEnabled()
@@ -2769,39 +2895,68 @@ public sealed class NativeAutomationWatchersService : IDisposable
         try
         {
             using var rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            return rk?.GetValue(RunValueName) is string s && !string.IsNullOrWhiteSpace(s);
+            return ReadLoginTask()!=null || !RunStartupBlocked() && rk?.GetValue(RunValueName) is string s && OurLoginCommand(s);
         }
         catch { return false; }
     }
 
-    public object SetAutoStartEnabled(bool enable)
+    public object SetAutoStartEnabled(bool enable,bool? tray=null)
+    {
+        lock(_loginLock)return SetLoginLocked(enable,tray);
+    }
+    private object SetLoginLocked(bool enable,bool? tray)
     {
         if (_headlessOrIsolated)
             return new { ok = true, autoStartEnabled = enable, message = $"Auto-start {(enable ? "enabled" : "disabled")} (simulated in isolated test mode)." };
         try
         {
-            lock (_cfgLock)
-            {
-                _config.AutoStartDefaultApplied = true;
-                _config.AutoStartOnLogin = enable;
-                SaveConfigInternal(_config);
-            }
             using var rk = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKeyPath);
-            if (enable)
+            string? old=rk.GetValue(RunValueName) as string;
+            var check=InspectLoginTask();
+            string? task=check.Command;
+            if(_watcherRecovery!=null || check.State is not ("active" or "missing"))
+                return new {ok=false,message="Review watcher recovery and the UCC sign-in task in Windows Task Scheduler. No registration was changed."};
+            if (enable && RunStartupBlocked())
+                return new {ok=false,message="Windows Startup has disabled this entry or could not verify it. Review UCC in Windows Settings → Apps → Startup."};
+            if(old!=null && !OurLoginCommand(old))
+                return new {ok=false,message="Another UCC installation owns sign-in. Change it in that installation first."};
+            bool minimized=tray??_config.StartInTray, fallback=false;
+            if(enable)
             {
-                string exe = Environment.ProcessPath ?? "";
-                if (string.IsNullOrWhiteSpace(exe))
-                    return new { ok = false, message = "Could not determine executable path." };
-                rk.SetValue(RunValueName, BuildAutoStartCommand(exe), Microsoft.Win32.RegistryValueKind.String);
-                _runner.Log("Autostart", "Enabled automatic startup at Windows sign-in");
-                return new { ok = true, autoStartEnabled = true, message = "Enabled automatic startup at Windows sign-in!" };
+                string exe=Environment.ProcessPath??"";
+                if(string.IsNullOrWhiteSpace(exe))return new {ok=false,message="Executable path unavailable."};
+                string command=BuildAutoStartCommand(exe,minimized);
+                if(RegisterLoginTask(command))
+                {
+                    if(old!=null && rk.GetValue(RunValueName) as string==old)rk.DeleteValue(RunValueName,false);
+                }
+                else
+                {
+                    if(task!=null || InspectLoginTask().State!="missing" || rk.GetValue(RunValueName) as string!=old)
+                        return new {ok=false,message="Could not verify the sign-in task. Previous preferences retained."};
+                    rk.SetValue(RunValueName,command,Microsoft.Win32.RegistryValueKind.String);
+                    fallback=true;
+                }
+                if(!string.Equals(ReadLoginTask()??rk.GetValue(RunValueName) as string,command,StringComparison.OrdinalIgnoreCase))
+                    return new {ok=false,message="Windows sign-in registration could not be verified."};
             }
             else
             {
-                rk.DeleteValue(RunValueName, throwOnMissingValue: false);
-                _runner.Log("Autostart", "Disabled auto-start on Windows login");
-                return new { ok = true, autoStartEnabled = false, message = "Disabled auto-start on Windows login (will stay OFF)." };
+                if(task!=null && ReadLoginTask()==task)LoginScheduler().GetFolder("\\").DeleteTask(LoginTaskName,0);
+                if(old!=null && rk.GetValue(RunValueName) as string==old)rk.DeleteValue(RunValueName,false);
+                if(InspectLoginTask().State!="missing" || GetAutoStartEnabled())return new {ok=false,message="Windows sign-in is still enabled."};
             }
+            lock(_cfgLock)
+            {
+                _config.AutoStartDefaultApplied=true;
+                _config.AutoStartOnLogin=enable;
+                _config.StartInTray=minimized;
+                _config.LoginFallback=fallback;
+                SaveConfigInternal(_config);
+            }
+            string message=!enable?"Sign-in disabled.":fallback?"Enabled through Windows Run. Windows can delay startup.":"Sign-in task verified.";
+            _runner.Log("Autostart",message);
+            return new {ok=true,autoStartEnabled=enable,fallback,message};
         }
         catch (Exception ex)
         {
@@ -2888,6 +3043,31 @@ Write-Output 'LEGACY_ENABLED'
         }
     }
 
+    private (string Method,bool Enabled,bool? Tray,string? Notice) ActualLogin()
+    {
+        if(_headlessOrIsolated)return ("Isolated session",false,null,"Windows settings unavailable in a test session.");
+        try
+        {
+            var task=InspectLoginTask();
+            using var rk=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath,false);
+            var run=rk?.GetValue(RunValueName) as string;
+            bool blocked=RunStartupBlocked();
+            var warning=task.State switch
+            {
+                "disabled"=>"Task disabled in Windows Task Scheduler.",
+                "foreign"=>"A different task owns this name. Review it in Task Scheduler.",
+                "unavailable"=>"Windows Task Scheduler could not be read.",
+                _ when run!=null&&!OurLoginCommand(run)=>"Another installation owns the Windows Run entry.",
+                _ when blocked=>"Check Windows Settings → Apps → Startup.",
+                _=>null
+            };
+            if(task.Command!=null)return ("Task Scheduler",true,IsTrayCommand(task.Command),warning);
+            if(!blocked&&run!=null&&OurLoginCommand(run))return ("Windows Run",true,IsTrayCommand(run),warning);
+            return ("No verified registration",false,null,warning);
+        }
+        catch{return ("Unknown",false,null,"Windows startup status unavailable.");}
+    }
+
     public async Task<object> GetStatusAsync(bool forceRefreshTasks = false)
     {
         if (!_headlessOrIsolated && (forceRefreshTasks || (DateTime.UtcNow - _taskCacheUtc).TotalSeconds >= 10))
@@ -2896,11 +3076,13 @@ Write-Output 'LEGACY_ENABLED'
             _taskCacheUtc = DateTime.UtcNow;
         }
         var cfg = GetConfigSnapshot();
+        var login=ActualLogin();
         return new
         {
             ok = true,
             useNative = cfg.UseNativeWatchers,
-            autoStartEnabled = GetAutoStartEnabled(),
+            autoStartEnabled=login.Enabled,loginMethod=login.Method,loginTray=login.Tray,
+            loginNotice=login.Notice,watcherRecovery=_watcherRecovery,
             configPath = ConfigPath,
             config = cfg,
             legacyTasks = _cachedTasks,
@@ -3375,7 +3557,24 @@ Write-Output 'LEGACY_ENABLED'
         string ccDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
         string gpuElevFlag = Path.Combine(ccDir, "gpu-auto-elevated.flag");
         string pwrElevFlag = Path.Combine(ccDir, "powerplan-auto-elevated.txt");
-        string compat16Flag = Path.Combine(ccDir, "audio-compat16-active.flag");
+        bool compatibilityAttempted = false;
+        DateTime retryRecoveryUtc = DateTime.MinValue;
+        void SetCompatibility(string? game)
+        {
+            if (_setAudioCompat16Fn == null) return;
+            if (game != null && !ct.IsCancellationRequested)
+            {
+                if (compatibilityAttempted) return;
+                compatibilityAttempted = true;
+                _autoAudioCompat16Active = _setAudioCompat16Fn(true, game);
+            }
+            else if (compatibilityAttempted || DateTime.UtcNow >= retryRecoveryUtc || ct.IsCancellationRequested)
+            {
+                compatibilityAttempted = false;
+                retryRecoveryUtc = DateTime.UtcNow.AddMinutes(2);
+                _autoAudioCompat16Active = _setAudioCompat16Fn(false, "");
+            }
+        }
 
         try
         {
@@ -3390,6 +3589,8 @@ Write-Output 'LEGACY_ENABLED'
 
                     var snap = ActiveProcessSnapshotService.Shared.GetSnapshot(1200);
                     var running = new HashSet<string>(snap.Stems, StringComparer.OrdinalIgnoreCase);
+                    if(snap.PidsByStem.TryGetValue("mpv",out var players) && players.All(CinemaAndSystemService.IsMusicPlayer))
+                        running.Remove("mpv");
                     PassiveGameEntry? matchedLibGame = null;
                     PassiveGameEntry? compat16Game = null;
                     string matchedProcExePath = "";
@@ -3411,9 +3612,7 @@ Write-Output 'LEGACY_ENABLED'
                         {
                             string procPath = TryGetProcessExePathFast(pid);
                             if (string.IsNullOrEmpty(procPath)) continue;
-                            var libHit = candidates.FirstOrDefault(c =>
-                                procPath.StartsWith(c.InstallDirPrefix, StringComparison.OrdinalIgnoreCase)
-                                || (!string.IsNullOrEmpty(c.FullExePath) && procPath.Equals(c.FullExePath, StringComparison.OrdinalIgnoreCase)));
+                            var libHit=candidates.FirstOrDefault(c=>procPath.Equals(c.FullExePath,StringComparison.OrdinalIgnoreCase));
                             if (libHit != null)
                             {
                                 bool isFg = fgPid != 0 && pid == (int)fgPid;
@@ -3454,7 +3653,7 @@ Write-Output 'LEGACY_ENABLED'
                     }
 
                     // A0) Automatic Native Sony DualSense Game DS4Windows Auto-Suspend & Clean Resume
-                    bool ds4AutoSuspendEnabled = GetDs4AutoSuspendRuntimeState().Enabled;
+                    bool ds4AutoSuspendEnabled = cfg.AutoControllerMapping && GetDs4AutoSuspendRuntimeState().Enabled;
                     bool nativeDualSenseActive = anyGameActive
                         && ds4AutoSuspendEnabled
                         && IsNativeDualSenseGame(activeGameExePath, activeGameLabel);
@@ -3511,7 +3710,7 @@ Write-Output 'LEGACY_ENABLED'
                     }
 
                     // A0b) Automatic Per-Game HidHide Sim-Racing vs. Standard Gamepad Zero-UAC Switch
-                    if (anyGameActive)
+                    if (cfg.AutoControllerMapping && anyGameActive)
                     {
                         string simCheckExe = !string.IsNullOrWhiteSpace(activeGameExePath)
                             ? activeGameExePath
@@ -3589,20 +3788,7 @@ Write-Output 'LEGACY_ENABLED'
                         }
                     }
 
-                    // A2) Passive Per-Game Audio 16-Bit 48 kHz Compatibility Guard (e.g. Red Dead Redemption RAGE engine)
-                    if (cfg.AutoAudioCompatPerGame && _setAudioCompat16Fn != null)
-                    {
-                        if (compat16Game != null && !_autoAudioCompat16Active)
-                        {
-                            _autoAudioCompat16Active = true;
-                            try { _setAudioCompat16Fn(true, compat16Game.GameName); } catch { }
-                        }
-                        else if (compat16Game == null && (_autoAudioCompat16Active || File.Exists(compat16Flag)))
-                        {
-                            _autoAudioCompat16Active = false;
-                            try { _setAudioCompat16Fn(false, "Desktop 24-bit Surround"); } catch { }
-                        }
-                    }
+                    SetCompatibility(cfg.AutoAudioCompatPerGame ? compat16Game?.GameName : null);
 
                     // A3) Passive Per-Game GPU Silicon Auto-Boost OR Permanent 24/7 Max OC Tuned Lock
                     // Dense-LLM PSU Transient Guard ALWAYS takes priority over GPU boost to prevent >600W OCP shutdowns!
@@ -3736,7 +3922,8 @@ Write-Output 'LEGACY_ENABLED'
                     }
 
                     // A5) Display-Aware RTSS Per-Game & Global VRR Cap Auto-Sync (Auto VRR | Uncapped Safe/All | Custom FPS | PassiveWait=0)
-                    if (cfg.AutoRtssDisplaySync)
+                    if (cfg.AutoRtssDisplaySync && !_headlessOrIsolated &&
+                        HardwareAndTvService.DisplayHealth(HardwareAndTvService.PrimaryHz(), HardwareAndTvService.DisplayDrivers())=="ready")
                     {
                         string dispTok = DetectActiveRtssDisplayToken();
                         string effTok = ResolveEffectiveRtssModeToken(cfg, dispTok);
@@ -3753,16 +3940,20 @@ Write-Output 'LEGACY_ENABLED'
                                     int wantCap = ExpectedGlobalVrrCapForToken(effTok);
                                     shouldSync = rtssSnap.RtssInstalled && (rtssSnap.CurrentGlobalCap != wantCap || (wantCap > 0 && (rtssSnap.CurrentPassiveWait ?? 0) != 0));
                                 }
-                                if (shouldSync) sessionLease.Release();
-                                if (shouldSync && TryTriggerRtssCapsSyncTask(effTok))
+                                if (shouldSync)
                                 {
-                                    _runner.Log("RTSS VRR Sync", $"Synced Global + per-game RTSS caps & PassiveWait=0 for mode {effTok}");
+                                    sessionLease.Release();
+                                    bool synced=!File.Exists(SessionCapRecovery.Journal) &&
+                                        TrySyncUserWritableRtssProfilesDirect(effTok,includeExclusions:false);
+                                    _runner.Log("RTSS VRR Sync",synced
+                                        ? $"Requested {effTok} on writable global and unique game profiles. Existing hook choices preserved."
+                                        : $"Skipped {effTok}. Check cap recovery or RTSS profile write access.");
                                 }
                             }
                         }
                     }
 
-                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive && !onUnpluggedLaptopBattery
+                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive
                         && !UniversalPlatformResolver.HasActiveKernelAntiCheat(running);
                     bool exact=matchedLibGame!=null && matchedIsForeground &&
                         string.Equals(matchedLibGame.FullExePath,matchedProcExePath,StringComparison.OrdinalIgnoreCase);
@@ -3813,7 +4004,8 @@ Write-Output 'LEGACY_ENABLED'
                     }
 
                     // C) Hands-free 1080p @ 480 Hz Esports Auto-Switch (respects both cfg.AutoEsports480Hz and esports-480hz-games.json enabled flag)
-                    if (cfg.AutoEsports480Hz && File.Exists(esportsCfg) && File.Exists(switchMon))
+                    if (cfg.AutoEsports480Hz && !_headlessOrIsolated && File.Exists(esportsCfg) && File.Exists(switchMon)
+                        && HardwareAndTvService.DisplayHealth(HardwareAndTvService.PrimaryHz(), HardwareAndTvService.DisplayDrivers())=="ready")
                     {
                         RefreshEsportsJsonCache(esportsCfg);
                         {
@@ -3828,11 +4020,7 @@ Write-Output 'LEGACY_ENABLED'
                                     {
                                         try { File.WriteAllText(esportsFlag, $"auto-switched to 1080p 480 Hz at {DateTime.Now:s} for {hit}", Encoding.UTF8); } catch { }
                                         RunHiddenPsFile(switchMon, "-Mode 480 -Quiet");
-                                        _ = Task.Run(async () =>
-                                        {
-                                            await Task.Delay(4500);
-                                            TryTriggerRtssCapsSyncTask("FHD480");
-                                        });
+                                        _lastSyncedRtssDisplayMode = "";
                                         _esports480Active = true;
                                         _runner.Log("Esports 480Hz", $"Auto-switched 1080p 480 Hz for {hit}");
                                     }
@@ -3848,11 +4036,7 @@ Write-Output 'LEGACY_ENABLED'
                                     if (!onTv)
                                     {
                                         RunHiddenPsFile(switchMon, "-Mode 4K -Quiet");
-                                        _ = Task.Run(async () =>
-                                        {
-                                            await Task.Delay(4500);
-                                            TryTriggerRtssCapsSyncTask("4K240");
-                                        });
+                                        _lastSyncedRtssDisplayMode = "";
                                         _runner.Log("Esports 480Hz", "Restored 4K 240 Hz");
                                     }
                                 }
@@ -3863,6 +4047,7 @@ Write-Output 'LEGACY_ENABLED'
 
                 if(!cfg.Enabled)
                 {
+                    SetCompatibility(null);
                     sessionLease.Release();
                     UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
                 }
@@ -3872,6 +4057,7 @@ Write-Output 'LEGACY_ENABLED'
         catch (OperationCanceledException) { }
         finally
         {
+            SetCompatibility(null);
             UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
             _eqLoopAlive = false;
         }
@@ -3911,6 +4097,7 @@ Write-Output 'LEGACY_ENABLED'
         string gmState = Path.Combine(ProcessRunner.GameToolsDir, "gamemode-state.json");
         string ds4Pause = Path.Combine(ProcessRunner.GameToolsDir, "ds4w-pause.flag");
 
+        bool ds4Attempted=false;
         int holdTicks = 0, replayTicks = 0, mouseToggleTicks = 0, quitTicks = 0, voiceTicks = 0, ds4Ticks = 0;
         int lastGuidePad = 0, mousePad = 0;
         bool mouseMode = false;
@@ -3931,36 +4118,46 @@ Write-Output 'LEGACY_ENABLED'
                     continue;
                 }
 
-                ds4Ticks++;
-                if (cfg.AutoStartDs4Windows && ds4Ticks >= Math.Max(1, 3000 / pollMs))
+                if(!cfg.AutoStartDs4Windows)ds4Attempted=false;
+                if (!PcProfileManager.LocalOnly && (cfg.AutoStartDs4Windows || _ds4ResumePendingAfterNativeGame) && ++ds4Ticks >= Math.Max(1, 3000 / pollMs))
                 {
                     ds4Ticks = 0;
-                    if (!_ds4SuspendedForNativeGame && !_nativeDualSenseGameActiveNow && !File.Exists(ds4Pause) && !HasProcess("DS4Windows"))
+                    bool connected=pad.HasSonyOrNintendoConnected();
+                    if (!connected)ds4Attempted=false;
+                    bool running=HasProcess("DS4Windows");
+                    if (running)
                     {
-                        bool shouldWake = _ds4ResumePendingAfterNativeGame || pad.HasSonyOrNintendoConnected();
+                        ds4Attempted=connected;
+                        _ds4ResumePendingAfterNativeGame=false;
+                    }
+                    if (!_ds4SuspendedForNativeGame && !_nativeDualSenseGameActiveNow && !File.Exists(ds4Pause) && !running)
+                    {
+                        bool resumedAfterNative = _ds4ResumePendingAfterNativeGame;
+                        bool shouldWake = resumedAfterNative || (cfg.AutoStartDs4Windows && connected && !ds4Attempted);
                         string ds4Exe = shouldWake ? UniversalPeripheralEngineService.ResolveDs4WindowsExe() : "";
                         if (shouldWake && !string.IsNullOrWhiteSpace(ds4Exe) && File.Exists(ds4Exe))
                         {
                             try
                             {
+                                ds4Attempted=true;
+                                _ds4ResumePendingAfterNativeGame=false;
                                 using var sc = new System.ServiceProcess.ServiceController("ViGEmBus");
                                 _ = sc.Status;
-                                Process.Start(new ProcessStartInfo
+                                using var launched=Process.Start(new ProcessStartInfo
                                 {
                                     FileName = ds4Exe,
                                     Arguments = "-m",
                                     WorkingDirectory = Path.GetDirectoryName(ds4Exe) ?? ProcessRunner.GameToolsDir,
                                     UseShellExecute = false
                                 });
-                                bool resumedAfterNative = _ds4ResumePendingAfterNativeGame;
-                                _ds4ResumePendingAfterNativeGame = false;
-                                _lastChordAction = resumedAfterNative
-                                    ? $"Resumed DS4Windows ({DateTime.Now:HH:mm:ss})"
-                                    : $"Auto-started DS4Windows ({DateTime.Now:HH:mm:ss})";
-                                if (resumedAfterNative)
-                                    _runner.Log("DS4Windows Auto-Pilot", "Restarted DS4Windows (-m) cleanly after native DualSense game exit");
+                                _lastChordAction=launched==null?"DS4Windows launch unconfirmed":
+                                    $"{(resumedAfterNative?"Resume":"Start")} requested for DS4Windows ({DateTime.Now:HH:mm:ss})";
                             }
-                            catch { }
+                            catch(Exception ex)
+                            {
+                                _lastChordAction="DS4Windows did not start. Check Devices before retrying.";
+                                _runner.Log("Controller",_lastChordAction,ex.Message);
+                            }
                         }
                     }
                 }

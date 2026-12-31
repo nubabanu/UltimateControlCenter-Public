@@ -21,7 +21,8 @@ namespace UltimateControlCenter.Services;
 public sealed class MobileRemoteAndVoiceConfig
 {
     // Mobile Couch Remote PWA (ASUS ROG Phone 6 / Any Phone on Wi-Fi or Tailscale)
-    public bool RemoteEnabled { get; set; } = true;
+    public bool RemoteEnabled { get; set; }
+    public bool RemoteChosen { get; set; }
     public string RemotePin { get; set; } = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
     public bool RequirePin { get; set; } = true;
     public int TelemetryRefreshMs { get; set; } = 1500;
@@ -275,6 +276,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
                 var loaded = JsonSerializer.Deserialize<MobileRemoteAndVoiceConfig>(File.ReadAllText(_cfgPath), JsonOpts);
                 if (loaded != null)
                 {
+                    if (!loaded.RemoteChosen) loaded.RemoteEnabled=false;
                     if (string.IsNullOrWhiteSpace(loaded.RemotePin) || loaded.RemotePin.Length < 4)
                         loaded.RemotePin = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
                     return loaded;
@@ -394,12 +396,12 @@ public sealed class MobileRemoteAndVoiceAlertsService
         lock (_lock) cfg = _cfg;
         string liveVoiceHotkey = ResolveLiveVoiceHotkeyFromWatchersConfig(cfg.VoiceHotkey);
         var (lanIp, tsIp) = DetectLocalRemoteIps();
-        bool p2pLive = _friendsParty?.IsP2pServerRunning ?? false;
+        bool p2pLive = !PcProfileManager.LocalOnly && _friendsParty?.IsP2pServerRunning == true;
         int livePort = _friendsParty != null && p2pLive ? _friendsParty.ActualBoundP2pPort : 0;
         string pinQ = cfg.RequirePin ? $"?pin={Uri.EscapeDataString(cfg.RemotePin)}" : "";
         // Never emit a dead LAN :47890 QR code when the P2P LAN host isn't actually bound!
-        string lanUrl = (p2pLive && livePort > 0 && !string.IsNullOrEmpty(lanIp)) ? $"http://{lanIp}:{livePort}/remote{pinQ}" : "";
-        string tsUrl = (p2pLive && livePort > 0 && !string.IsNullOrEmpty(tsIp)) ? $"http://{tsIp}:{livePort}/remote{pinQ}" : "";
+        string lanUrl = (cfg.RemoteEnabled && p2pLive && livePort > 0 && !string.IsNullOrEmpty(lanIp)) ? $"http://{lanIp}:{livePort}/remote{pinQ}" : "";
+        string tsUrl = (cfg.RemoteEnabled && p2pLive && livePort > 0 && !string.IsNullOrEmpty(tsIp)) ? $"http://{tsIp}:{livePort}/remote{pinQ}" : "";
         string localPreviewUrl = _localPort > 0 ? $"http://127.0.0.1:{_localPort}/remote{pinQ}" : "";
         string qrTarget = !string.IsNullOrEmpty(lanUrl) ? lanUrl : (!string.IsNullOrEmpty(tsUrl) ? tsUrl : localPreviewUrl);
         string qrSvg = !string.IsNullOrEmpty(qrTarget) ? QrSvgGenerator.GenerateSvg(qrTarget, 4) : "";
@@ -492,7 +494,11 @@ public sealed class MobileRemoteAndVoiceAlertsService
             int GetInt(string k, int cur, int min, int max) =>
                 body.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.Number ? Math.Clamp(el.GetInt32(), min, max) : cur;
 
-            _cfg.RemoteEnabled = GetBool("remoteEnabled", _cfg.RemoteEnabled);
+            if (GetBool("saveRemote",false))
+            {
+                _cfg.RemoteEnabled=GetBool("remoteEnabled",_cfg.RemoteEnabled);
+                _cfg.RemoteChosen=true;
+            }
             _cfg.RequirePin = GetBool("requirePin", _cfg.RequirePin);
             _cfg.TelemetryRefreshMs = GetInt("telemetryRefreshMs", _cfg.TelemetryRefreshMs, 750, 10000);
             if (body.TryGetProperty("rotatePin", out var rp) && rp.ValueKind == JsonValueKind.True)
@@ -537,14 +543,8 @@ public sealed class MobileRemoteAndVoiceAlertsService
 
             SaveConfig();
         }
-        // Automatically ensure the LAN P2P listener is running only when user explicitly enables Mobile Remote so unrelated Voice/Alert saves don't re-start it!
-        bool explicitRemoteEnable = body.TryGetProperty("remoteEnabled", out var reProp) && reProp.ValueKind == JsonValueKind.True;
-        bool enableNow;
-        lock (_lock) enableNow = _cfg.RemoteEnabled;
-        if (explicitRemoteEnable && enableNow && _friendsParty != null && !_friendsParty.IsP2pServerRunning)
-        {
-            try { _friendsParty.SetP2pServerEnabled(true); } catch { }
-        }
+        // Voice, alerts and phone access never change the sharing listener.
+        // Hosting has a single explicit switch in Friends & Party.
         return GetStatus();
     }
 
@@ -1236,6 +1236,22 @@ public sealed class MobileRemoteAndVoiceAlertsService
         }
     }
 
+    private static int _activeWhisperCalls;
+    internal static bool TryParkOwnedWhisper(bool checkIdleTime=false)
+    {
+        if(!WarmWhisperGate.Wait(0))return false;
+        try
+        {
+            lock(WarmWhisperLock)
+            {
+                if(_warmWhisperProc==null || _activeWhisperCalls!=0 ||
+                    checkIdleTime && DateTime.UtcNow-_lastWarmWhisperUseUtc<TimeSpan.FromMinutes(10))return false;
+                return StopWarmWhisperServerStatic("Parked idle UCC dictation model")==1;
+            }
+        }
+        finally {WarmWhisperGate.Release();}
+    }
+
     public static int StopWarmWhisperServerStatic(string reason = "Stopped warm whisper-server")
     {
         Process? proc;
@@ -1259,7 +1275,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
             if (!proc.HasExited)
             {
                 proc.Kill(entireProcessTree: true);
-                stopped = 1;
+                stopped=proc.WaitForExit(1500)?1:0;
             }
         }
         catch { }
@@ -1344,18 +1360,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
                     {
                         await Task.Delay(TimeSpan.FromSeconds(12), watchCts.Token);
                         if (!IsWarmWhisperServerAlive()) break;
-                        if (NativeAutomationWatchersService.IsAnyGameActiveStatic)
-                        {
-                            StopWarmWhisperServerStatic("3D game active — unloaded warm whisper-server");
-                            break;
-                        }
-                        DateTime lastUse;
-                        lock (WarmWhisperLock) lastUse = _lastWarmWhisperUseUtc;
-                        if ((DateTime.UtcNow - lastUse) >= TimeSpan.FromMinutes(10))
-                        {
-                            StopWarmWhisperServerStatic("10 minutes idle — unloaded warm whisper-server");
-                            break;
-                        }
+                        if(TryParkOwnedWhisper(checkIdleTime:true))break;
                     }
                 }
                 catch (OperationCanceledException) { }
@@ -1397,11 +1402,11 @@ public sealed class MobileRemoteAndVoiceAlertsService
             return (false, "", "none");
 
         string fmt = string.Equals(responseFormat, "srt", StringComparison.OrdinalIgnoreCase) ? "srt" : "json";
-        if (!await EnsureWarmWhisperServerReadyAsync(serverExe, modelPath, ct))
-            return (false, "", "none");
-
+        lock(WarmWhisperLock)_activeWhisperCalls++;
         try
         {
+            if (!await EnsureWarmWhisperServerReadyAsync(serverExe, modelPath, ct))
+                return (false,"","none");
             lock (WarmWhisperLock) _lastWarmWhisperUseUtc = DateTime.UtcNow;
             using var form = new MultipartFormDataContent();
             byte[] wavBytes = await File.ReadAllBytesAsync(wavPath, ct);
@@ -1437,6 +1442,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
                 return (true, cleaned, $"whisper-server warm ({Path.GetFileNameWithoutExtension(modelPath)})");
         }
         catch { }
+        finally {lock(WarmWhisperLock)_activeWhisperCalls--;}
 
         return (false, "", "none");
     }

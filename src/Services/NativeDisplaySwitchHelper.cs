@@ -136,7 +136,7 @@ public static class NativeDisplaySwitchHelper
         string? displayFilter = "*")
     {
         var displays = new List<object>();
-        int supported = 0, enabledNow = 0, changed = 0;
+        int supported = 0, enabledNow = 0, changed = 0, failed = 0;
         string normState = (state ?? "Toggle").Trim();
         string filter = string.IsNullOrWhiteSpace(displayFilter) ? "*" : displayFilter.Trim();
 
@@ -193,8 +193,22 @@ public static class NativeDisplaySwitchHelper
                         continue;
 
                     bool isSupp = (hdrInfo.value & 0x1u) != 0;
-                    bool isEn = (hdrInfo.value & 0x2u) != 0;
-                    bool forceDis = (hdrInfo.value & 0x8u) != 0;
+                    var modern = new ActiveColorInfo();
+                    modern.header.type=15;
+                    modern.header.size=(uint)Marshal.SizeOf<ActiveColorInfo>();
+                    modern.header.adapterId=adp;
+                    modern.header.id=tid;
+                    bool hasMode=QueryActiveColor(ref modern)==0;
+                    if(hasMode)isSupp=(modern.flags&16)!=0;
+                    bool? stateNow=hasMode?IsHdrMode(modern.activeMode):ActiveHdr(paths[i].targetInfo);
+                    if(!stateNow.HasValue)
+                    {
+                        failed++;
+                        displays.Add(new {name=monName, hdrSupported=isSupp, hdrEnabled=(bool?)null,bitsPerChannel=(int)hdrInfo.bitsPerColorChannel});
+                        continue;
+                    }
+                    bool isEn = stateNow.Value;
+                    bool forceDis = ((hasMode?modern.flags:hdrInfo.value) & 0x8u) != 0;
                     if (isSupp && !forceDis) supported++;
 
                     bool finalEn = isEn;
@@ -216,9 +230,17 @@ public static class NativeDisplaySwitchHelper
                             setPkt.value = want ? 1u : 0u;
                             if (DisplayConfigSetDeviceInfo(ref setPkt) == 0)
                             {
-                                finalEn = want;
-                                changed++;
+                                bool? observed=null;
+                                for(int attempt=0;attempt<8;attempt++)
+                                {
+                                    observed=ActiveHdr(paths[i].targetInfo);
+                                    if(observed==want)break;
+                                    if(attempt<7)Thread.Sleep(65);
+                                }
+                                if(observed==want){finalEn=want;changed++;}
+                                else failed++;
                             }
+                            else failed++;
                         }
                     }
 
@@ -242,15 +264,16 @@ public static class NativeDisplaySwitchHelper
             return (false, 0, 0, 0, $"Native HDR control error: {ex.Message}", displays);
         }
 
+        if(failed>0)return (false,changed,enabledNow,supported,$"Windows could not confirm HDR state on {failed} output(s). Refresh and check each display.",displays);
         if (supported == 0)
         {
             bool isQuery = normState.Equals("Query", StringComparison.OrdinalIgnoreCase);
-            return (isQuery, 0, 0, 0, "Active display is SDR-only (does not report Windows HDR10 / Advanced Color support).", displays);
+            return (isQuery, 0, 0, 0, "No available HDR-capable output was reported for the selected display.", displays);
         }
 
         string summary = normState.Equals("Query", StringComparison.OrdinalIgnoreCase)
             ? $"HDR active on {enabledNow}/{supported} HDR-capable display(s)."
-            : $"Windows HDR -> {(enabledNow > 0 ? "ON" : "OFF")} ({enabledNow}/{supported} HDR display(s) active, {changed} toggled in <5 ms).";
+            : $"Windows HDR -> {(enabledNow > 0 ? "ON" : "OFF")} ({enabledNow}/{supported} HDR display(s) active, {changed} changes read back).";
         return (true, changed, enabledNow, supported, summary, displays);
     }
 
@@ -277,6 +300,135 @@ public static class NativeDisplaySwitchHelper
                 return true;
         }
         return false;
+    }
+
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    private struct DisplaySourceName
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=32)] public string device;
+    }
+    [DllImport("user32.dll",EntryPoint="DisplayConfigGetDeviceInfo")]
+    private static extern int QuerySource(ref DisplaySourceName packet);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ActiveColorInfo
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public uint flags, encoding, depth, activeMode;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    private static extern int QueryActiveColor(ref ActiveColorInfo packet);
+
+    internal static bool? IsHdrMode(uint mode) => mode switch { 0 or 1 => false, 2 => true, _ => null };
+
+    private static bool? ActiveHdr(DISPLAYCONFIG_PATH_TARGET_INFO target)
+    {
+        // Windows 11 24H2 separates wide color from active HDR. Older
+        // versions only expose an advanced-color flag for this target.
+        var color = new ActiveColorInfo();
+        color.header.type = 15;
+        color.header.size = (uint)Marshal.SizeOf<ActiveColorInfo>();
+        color.header.adapterId = target.adapterId;
+        color.header.id = target.id;
+        if (QueryActiveColor(ref color) == 0) return IsHdrMode(color.activeMode);
+        var legacy = new DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO();
+        legacy.header = color.header;
+        legacy.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        legacy.header.size = (uint)Marshal.SizeOf<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>();
+        if (DisplayConfigGetDeviceInfo(ref legacy) != 0) return null;
+        return (legacy.value & 2) == 0 ? false : (legacy.value & 4) != 0 ? null : true;
+    }
+
+    internal static string PrimaryPanelId() =>
+        ReadPanel(System.Windows.Forms.Screen.PrimaryScreen?.DeviceName ?? "").Id;
+
+    [DllImport("Mscms.dll",ExactSpelling=true)]
+    private static extern int ColorProfileGetDisplayDefault(int scope,LUID targetAdapterId,uint sourceId,
+        int profileType,int subtype,out nint profileName);
+    [DllImport("kernel32.dll",ExactSpelling=true)]
+    private static extern nint LocalFree(nint memory);
+
+    // Evidence only. Windows Advanced Color handles display transforms. Do not feed an ICC file to the player a second time.
+    private static string ColorAssociation(DISPLAYCONFIG_PATH_INFO path,bool? hdr)
+    {
+        try
+        {
+            var states=new List<string>();
+            foreach(int scope in new[] {0,1})
+            foreach(int kind in hdr==true ? new[]{8} : hdr==false ? new[]{7,4} : new[]{7,8,4})
+            {
+                nint name=0;
+                try
+                {
+                    if(ColorProfileGetDisplayDefault(scope,path.targetInfo.adapterId,path.sourceInfo.id,0,kind,out name)!=0 || name==0)continue;
+                    string value=Marshal.PtrToStringUni(name)??"";
+                    if(string.IsNullOrWhiteSpace(value))continue;
+                    string leaf=Path.GetFileName(value);
+                    if(leaf.Length==0)continue;
+                    string local=Path.Combine(Environment.SystemDirectory,"spool","drivers","color",leaf);
+                    var info=new FileInfo(local);
+                    states.Add($"{scope}|{kind}|{leaf}|{(info.Exists?info.Length:0)}|{(info.Exists?info.LastWriteTimeUtc.Ticks:0)}");
+                }
+                finally{if(name!=0)LocalFree(name);}
+            }
+            if(states.Count>0)return AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(string.Join("\n",states)))[..16];
+        }
+        catch { }
+        return "";
+    }
+
+    internal static (string Id, string Name, bool? Hdr, double Rate, string ColorStamp) ReadPanel(string primary)
+    {
+        var ids=new List<string>();
+        var hdr=new List<bool?>();
+        var rates=new List<double>();
+        var profiles=new List<string>();
+        var names=new List<string>();
+        try
+        {
+            if(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,out uint n,out uint m)==0 && n is >0 and <32)
+            {
+                var paths=new DISPLAYCONFIG_PATH_INFO[n];
+                IntPtr modes=Marshal.AllocHGlobal(checked((int)Math.Max(1,m)*64));
+                try
+                {
+                    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,ref n,paths,ref m,modes,IntPtr.Zero)==0)
+                    {
+                        foreach(var p in paths.Take((int)n))
+                        {
+                            var src=new DisplaySourceName();
+                            src.header.type=1;
+                            src.header.size=(uint)Marshal.SizeOf<DisplaySourceName>();
+                            src.header.adapterId=p.sourceInfo.adapterId;
+                            src.header.id=p.sourceInfo.id;
+                            if(QuerySource(ref src)!=0 || !string.Equals(src.device,primary,StringComparison.OrdinalIgnoreCase))continue;
+                            var target=new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                            target.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                            target.header.size=(uint)Marshal.SizeOf<DISPLAYCONFIG_TARGET_DEVICE_NAME>();
+                            target.header.adapterId=p.targetInfo.adapterId;
+                            target.header.id=p.targetInfo.id;
+                            hdr.Add(ActiveHdr(p.targetInfo));
+                            profiles.Add(ColorAssociation(p,hdr[^1]));
+                            var rate=p.targetInfo.refreshRate;
+                            if(rate.Denominator!=0 && rate.Numerator!=0)rates.Add((double)rate.Numerator/rate.Denominator);
+                            if(DisplayConfigGetDeviceInfo(ref target)==0)
+                            {
+                                if(!string.IsNullOrWhiteSpace(target.monitorDevicePath))ids.Add(target.monitorDevicePath);
+                                if(!string.IsNullOrWhiteSpace(target.monitorFriendlyDeviceName))names.Add(target.monitorFriendlyDeviceName.Trim());
+                            }
+                        }
+                    }
+                }
+                finally{Marshal.FreeHGlobal(modes);}
+            }
+        }
+        catch(ExternalException){ /* Use the Windows screen name if the monitor is reconnecting. */ }
+        string stable=ids.Count==0?primary:string.Join("|",ids.Order(StringComparer.OrdinalIgnoreCase));
+        string id=string.IsNullOrEmpty(stable)?"":AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(stable.ToUpperInvariant()))[..16];
+        return (id, string.Join(" + ",names), hdr.Distinct().Count()==1?hdr[0]:null,rates.Count==hdr.Count && rates.Count>0?rates.Min():0,
+            string.Join("+",profiles.Where(x=>x.Length>0).Order(StringComparer.Ordinal)));
     }
 
     public static int GetPrimaryRefreshRateHz()
@@ -1016,7 +1168,8 @@ public static class NativeDisplaySwitchHelper
         bool powerOffTv,
         ProcessRunner runner,
         AudioAndMicService? audioMic,
-        HdrGuardAndModUpdaterService hdrGuard)
+        HdrGuardAndModUpdaterService hdrGuard,
+        bool sessionOnly=false)
     {
         if (!await SwitchGate.WaitAsync(0))
             return new { ok = false, message = "Display switch already in progress." };
@@ -1125,7 +1278,7 @@ public static class NativeDisplaySwitchHelper
 
                 // Wait for the real TV HDMI audio endpoint (do NOT prematurely match Desk XG32UCWMG's AMD HDAudio jack during HDMI HPD handshake!)
                 string audioMsg = "";
-                if (audioMic != null)
+                if (!sessionOnly && audioMic != null)
                 {
                     audioMic.NotifyIntentionalAudioSwitch("TV HDMI Audio Handoff");
                     string tvAudioHint = (PcProfileManager.Current.CouchTvDisplayMatch ?? "").Trim();
@@ -1147,14 +1300,12 @@ public static class NativeDisplaySwitchHelper
                 }
 
                 long flipMs = sw.ElapsedMilliseconds;
-                WriteCouchLog($"Switched to TV in {flipMs} ms (audio='{audioMsg}') — syncing HDR nits/games/RTSS in background.", runner);
+                WriteCouchLog($"Switched to TV in {flipMs} ms (audio='{audioMsg}') — using saved display preferences.", runner);
 
                 _ = Task.Run(() =>
                 {
-                    try { if (hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch) hdrGuard.SyncPeakNitsForDisplay("TV120"); } catch { }
+                    try { if (!sessionOnly && hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch) hdrGuard.SyncPeakNitsForDisplay("TV120"); } catch { }
                 });
-                RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Match-GamesToDisplay.ps1"), "-Profile TV120 -NoBackup -Quiet", runner, "TV120 Game/RTSS Match");
-                RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Set-CinemaAudioMode.ps1"), "-Target TV", runner, "TV Cinema Audio");
 
                 string tvMsg = $"Switched to TV in {flipMs} ms{(string.IsNullOrEmpty(audioMsg) ? "" : $" · Audio: {audioMsg}")}";
                 LiveEventBus.Emit(
@@ -1167,7 +1318,7 @@ public static class NativeDisplaySwitchHelper
                     refreshTargets: new[] { "dashboard", "displays", "audio" },
                     source: "Display Switch");
 
-                return new { ok = true, mode = "TV", elapsedMs = flipMs, message = tvMsg };
+                return new { ok = true, mode = "TV", audioMatched = !string.IsNullOrWhiteSpace(audioMsg), elapsedMs = flipMs, message = tvMsg };
             }
             else
             {
@@ -1181,7 +1332,7 @@ public static class NativeDisplaySwitchHelper
                     : null;
 
                 string audioMsg = "";
-                if (audioMic != null)
+                if (!sessionOnly && audioMic != null)
                 {
                     for (int i = 0; i < 8; i++)
                     {
@@ -1210,15 +1361,13 @@ public static class NativeDisplaySwitchHelper
                     }
                 }
 
-                WriteCouchLog($"Switched to Desk in {flipMs} ms (rc={rc}, tvOff={tvOffStatus}, audio='{audioMsg}') — syncing HDR nits/games/RTSS in background.", runner);
+                WriteCouchLog($"Switched to Desk in {flipMs} ms (rc={rc}, tvOff={tvOffStatus}, audio='{audioMsg}') — using saved display preferences.", runner);
 
                 _ = Task.Run(() =>
                 {
-                    try { if (hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch) hdrGuard.SyncPeakNitsForDisplay("Desk"); } catch { }
+                    try { if (!sessionOnly && hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch) hdrGuard.SyncPeakNitsForDisplay("Desk"); } catch { }
                 });
-                RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Set-OledMode.ps1"), "-Mode Desktop -NoWindow", runner, "Desk OLED DDC");
-                RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Match-GamesToDisplay.ps1"), "-Profile auto -NoBackup -Quiet", runner, "Desk Game/RTSS Match");
-                RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Set-CinemaAudioMode.ps1"), "-Target Desk", runner, "Desk Audio Mode");
+                if(!sessionOnly) RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Set-OledMode.ps1"), "-Mode Desktop -NoWindow", runner, "Desk OLED DDC");
 
                 string deskMsg = $"Switched to Desk in {flipMs} ms{(string.IsNullOrEmpty(audioMsg) ? "" : $" · Audio: {audioMsg}")}{tvOffNote}";
                 LiveEventBus.Emit(
@@ -1292,14 +1441,12 @@ public static class NativeDisplaySwitchHelper
             }
 
             long ms = sw.ElapsedMilliseconds;
-            runner.Log("Dual-Mode", $"XG32UCWMG -> {targetLabel} triggered in {ms} ms — syncing games/input/HDR in background.");
+            runner.Log("Dual-Mode", $"XG32UCWMG -> {targetLabel} triggered in {ms} ms — using saved display preferences.");
 
             _ = Task.Run(() =>
             {
-                try { hdrGuard.SyncPeakNitsForDisplay(profile); } catch { }
+                try { if(hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch)hdrGuard.SyncPeakNitsForDisplay(profile); } catch { }
             });
-            RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Match-GamesToDisplay.ps1"), $"-Profile {profile} -NoBackup -Quiet", runner, $"DualMode Game Match {profile}");
-            RunHiddenPsBackground(Path.Combine(ProcessRunner.GameToolsDir, "Set-480HzCompetitiveMode.ps1"), $"-State {(want == 1 ? "On" : "Off")} -Quiet", runner, $"480Hz Comp {(want == 1 ? "On" : "Off")}");
 
             return new { ok = true, mode = profile, elapsedMs = ms, message = $"Monitor switched to {targetLabel} ({ms} ms)." };
         }

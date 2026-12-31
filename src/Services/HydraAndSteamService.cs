@@ -21,8 +21,18 @@ public record SteamAppStats(
     long LastPlayedUnix,
     string LaunchOptions,
     bool IsFavorite,
-    List<string> Collections
-);
+    List<string> Collections,
+    string BuildId="",
+    string TargetBuildId=""
+)
+{
+    public bool UpdateFlag => (StateFlags & 2)!=0;
+    public bool PendingBytes => BytesToDownload>0 && BytesDownloaded>=0 && BytesDownloaded<BytesToDownload;
+    public bool DifferentTarget => long.TryParse(TargetBuildId,out var target) && target>0 &&
+        long.TryParse(BuildId,out var local) && local>0 && local!=target;
+    public bool Queued => UpdateFlag && (PendingBytes || DifferentTarget);
+    public bool CheckLauncher => UpdateFlag || DifferentTarget || PendingBytes;
+}
 
 public sealed class HydraAndSteamService
 {
@@ -198,7 +208,9 @@ public sealed class HydraAndSteamService
                         lastPlayed,
                         launchOpts,
                         isFav,
-                        colls ?? new List<string>()
+                        colls ?? new List<string>(),
+                        ExtractVdfValue(txt,"buildid"),
+                        ExtractVdfValue(txt,"TargetBuildID")
                     );
 
                     byApp[appId] = entry;
@@ -217,6 +229,10 @@ public sealed class HydraAndSteamService
 
     public static List<string> GetSteamLibraryRoots()
     {
+        // An isolated library may explicitly provide a local fixture. Never discover
+        // host drives or follow the user's libraryfolders.vdf in this mode.
+        if (PcProfileManager.PortableIsolatedMode)
+            return Directory.Exists(SteamRoot) ? [SteamRoot] : [];
         var roots = new List<string> { SteamRoot };
         string vdf = Path.Combine(SteamRoot, @"steamapps\libraryfolders.vdf");
         if (File.Exists(vdf))
@@ -444,17 +460,11 @@ public sealed class HydraAndSteamService
         foreach (var a in byApp.Values)
         {
             bool isSharedOnlyInstalled = (a.StateFlags & 64) != 0 && (a.StateFlags & 4) != 0 && a.BytesToDownload == 0;
-            if (isSharedOnlyInstalled) continue; // HL2 Lost Coast/Ep1/Ep2 merged into HL2 shared depot, NOT paused downloads
+            if (isSharedOnlyInstalled && !a.CheckLauncher) continue; // HL2 Lost Coast/Ep1/Ep2 merged into HL2 shared depot, NOT paused downloads
 
-            bool isActivelyDownloading =
-                (a.StateFlags & 1024) != 0 ||
-                (a.StateFlags & 512) != 0 ||
-                (a.BytesToDownload > 0 && a.BytesDownloaded > 0 && a.BytesDownloaded < a.BytesToDownload);
-
-            bool hasRealQueuedUpdate = (a.StateFlags & 2) != 0 && a.BytesToDownload > 0 && a.BytesDownloaded < a.BytesToDownload;
-            if (!isActivelyDownloading && !hasRealQueuedUpdate) continue;
-
-            string statusLabel = isActivelyDownloading ? "Downloading" : "Update Available";
+            bool isActivelyDownloading = a.PendingBytes && (a.StateFlags & (1024|512))!=0;
+            if (!isActivelyDownloading && !a.CheckLauncher) continue;
+            string statusLabel = isActivelyDownloading ? "Downloading" : a.Queued ? "Update indicated" : "Check Steam";
 
             var row = new
             {
@@ -462,6 +472,7 @@ public sealed class HydraAndSteamService
                 a.Name,
                 a.LibraryRoot,
                 a.StateFlags,
+                a.UpdateFlag,a.PendingBytes,a.DifferentTarget,a.BuildId,a.TargetBuildId,
                 statusLabel,
                 downloadedGb = Math.Round(a.BytesDownloaded / (1024.0 * 1024 * 1024), 2),
                 totalGb = Math.Round(a.BytesToDownload / (1024.0 * 1024 * 1024), 2),
@@ -1577,14 +1588,12 @@ public sealed class HydraAndSteamService
                 string cmd = payload.TryGetProperty("cmd", out var cEl) ? (cEl.GetString() ?? "") : "";
                 string rawUri = payload.TryGetProperty("uri", out var uEl) ? (uEl.GetString() ?? "") : "";
                 string appId = payload.TryGetProperty("appId", out var a) ? (a.GetString() ?? "") : "";
-                if (string.IsNullOrWhiteSpace(rawUri) && cmd.Equals("update", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(appId, @"^\d+$"))
+                if(cmd is "update" or "downloads")
                 {
-                    string stmExe = UniversalPlatformResolver.ResolveSteamExe(PcProfileManager.Current.SteamRoot);
-                    if (!string.IsNullOrEmpty(stmExe) && File.Exists(stmExe))
-                    {
-                        _runner.LaunchDetached(stmExe, $"+app_install {appId}", Path.GetDirectoryName(stmExe));
-                        return new { ok = true, message = $"Started silent background Steam update for AppID {appId}!" };
-                    }
+                    if(!DownloadsTrackerService.IsProtocolHandlerRegistered("steam"))
+                        return new {ok=false,message="Open Steam and choose Library → Downloads."};
+                    _runner.LaunchDetached("steam://open/downloads");
+                    return new {ok=true,message="Requested Steam Downloads. Check the queue in Steam, then refresh here to check the installed build."};
                 }
                 string uri = !string.IsNullOrWhiteSpace(rawUri) && rawUri.StartsWith("steam://", StringComparison.OrdinalIgnoreCase)
                     ? rawUri
@@ -1592,11 +1601,10 @@ public sealed class HydraAndSteamService
                     {
                         "run" => $"steam://rungameid/{appId}",
                         "validate" => $"steam://validate/{appId}",
-                        "install" or "update" => $"steam://install/{appId}",
+                        "install" => $"steam://install/{appId}",
                         "store" => $"steam://store/{appId}",
                         "details" => $"steam://nav/games/details/{appId}",
-                        "downloads" => "steam://nav/downloads",
-                        _ => "steam://open/main"
+                            _ => "steam://open/main"
                     };
                 _runner.LaunchDetached(uri);
                 return new { ok = true, message = $"Triggered Steam command: {uri}" };

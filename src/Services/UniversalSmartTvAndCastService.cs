@@ -44,6 +44,7 @@ public sealed class UniversalSmartTvPersistentConfig
     public bool AutoWakeOnTvSwitch { get; set; } = true;
     public bool StopCastOnDeskSwitch { get; set; } = true;
     public bool WirelessServerEnabled { get; set; } = false;
+    public bool WirelessStartupChosen { get; set; }
     public int WirelessServerPort { get; set; } = 56470;
     public bool RequirePinForBrowserPortal { get; set; } = false;
     public string BrowserPortalPin { get; set; } = "2480";
@@ -53,6 +54,11 @@ public sealed class UniversalSmartTvPersistentConfig
 
 public sealed class UniversalSmartTvAndCastService : IDisposable
 {
+    internal object ShareSummary()
+    {
+        lock(_lock)return new {name="TV sharing",running=_lanApp!=null && _boundPort>0,
+            port=_boundPort>0?_boundPort:_cfg.WirelessServerPort,atStart=_cfg.WirelessStartupChosen && _cfg.WirelessServerEnabled};
+    }
     public static UniversalSmartTvAndCastService? SharedInstance { get; private set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -79,9 +85,10 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
     private readonly string _cfgPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "universal-smart-tv.json");
     private UniversalSmartTvPersistentConfig _cfg = new();
 
-    private WebApplication? _lanApp;
+    private readonly SharingGate _lanGate=new();
+    private volatile WebApplication? _lanApp;
     private int _boundPort;
-    private string _lanError = "";
+    private volatile string _lanError = "";
     private string _activeCastTitle = "";
     private string _activeCastTvName = "";
     private readonly ConcurrentDictionary<string, (string FilePath, string Title, string Kind, DateTime ExpiresUtc)> _mediaTokens = new(StringComparer.OrdinalIgnoreCase);
@@ -99,11 +106,11 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
         LoadConfig();
         SharedInstance = this;
 
-        if (!PcProfileManager.PortableIsolatedMode && _cfg.WirelessServerEnabled)
+        if (!PcProfileManager.LocalOnly && _cfg.WirelessStartupChosen && _cfg.WirelessServerEnabled)
         {
             _ = Task.Run(async () =>
             {
-                try { await StartLanStreamServerAsync(); } catch { }
+                try { await _lanGate.ChangeAsync(StartLanStreamServerAsync,startup:true); } catch { }
             });
         }
     }
@@ -124,6 +131,9 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
                             loaded.BrowserPortalPin = "2480";
                         if (loaded.WirelessServerPort is < 1024 or > 65500)
                             loaded.WirelessServerPort = 56470;
+                        // Older builds saved "on" during a single cast. Only
+                        // resume a listener after a deliberate startup choice.
+                        if (!loaded.WirelessStartupChosen) loaded.WirelessServerEnabled=false;
                         _cfg = loaded;
                     }
                 }
@@ -269,6 +279,7 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
     // =========================================================================
     public async Task<object> DiscoverSmartTvsAsync()
     {
+        if (PcProfileManager.LocalOnly) return new { ok=false, message="TV discovery is off in local-only sessions." };
         var foundByIp = new ConcurrentDictionary<string, DiscoveredSmartTvDevice>(StringComparer.OrdinalIgnoreCase);
 
         // A) SSDP Multicast M-SEARCH across active RFC1918 NICs
@@ -978,11 +989,13 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
     // =========================================================================
     // 4. ZERO-HDMI WIRELESS CINEMA SERVER & 1-CLICK DLNA / WEB CASTING
     // =========================================================================
-    public async Task<object> ConfigureWirelessServerAsync(bool enabled, int? port = null)
+    public async Task<object> ConfigureWirelessServerAsync(bool enabled, int? port = null, bool startWithApp = false)
     {
+        if (enabled && PcProfileManager.LocalOnly) return new { ok=false, message="Casting requires the desktop app.", state=GetStateSnapshot() };
         lock (_lock)
         {
-            _cfg.WirelessServerEnabled = enabled;
+            _cfg.WirelessStartupChosen = true;
+            _cfg.WirelessServerEnabled = enabled && startWithApp;
             if (port.HasValue && port.Value is >= 1024 and <= 65500)
                 _cfg.WirelessServerPort = port.Value;
             SaveConfigLocked();
@@ -990,11 +1003,16 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
 
         if (!enabled)
         {
-            await StopLanStreamServerAsync();
-            return new { ok = true, message = "Stopped Wireless TV Cinema & DLNA Stream Server.", state = GetStateSnapshot() };
+            await _lanGate.ChangeAsync(async () =>
+            {
+                await StopLanStreamServerAsync().ConfigureAwait(false);
+                _lanError="";
+                return true;
+            });
+            return new { ok = _lanApp==null, message = "Stopped Wireless TV Cinema & DLNA Stream Server.", state = GetStateSnapshot() };
         }
 
-        bool started = await StartLanStreamServerAsync();
+        bool started = await _lanGate.ChangeAsync(StartLanStreamServerAsync);
         string lanIp = PcProfileManager.DetectLanIp();
         return new
         {
@@ -1013,8 +1031,7 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
 
         if (_lanApp == null)
         {
-            lock (_lock) { _cfg.WirelessServerEnabled = true; SaveConfigLocked(); }
-            if (!await StartLanStreamServerAsync())
+            if (!await _lanGate.ChangeAsync(()=>_lanApp==null?StartLanStreamServerAsync():Task.FromResult(true)))
                 return new { ok = false, message = $"Could not start local LAN Media Server: {_lanError}" };
         }
 
@@ -1123,12 +1140,13 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
 
     private async Task<bool> StartLanStreamServerAsync()
     {
-        await StopLanStreamServerAsync();
+        if (PcProfileManager.LocalOnly) { _lanError="LAN hosting disabled for this session."; return false; }
+        await StopLanStreamServerAsync().ConfigureAwait(false);
         _lanError = "";
         int desiredPort;
         lock (_lock) desiredPort = _cfg.WirelessServerPort;
 
-        int portToBind = FindAvailableTcpPort(desiredPort);
+        int portToBind = desiredPort; // Bind exactly the port the user approved. Never probe or switch silently.
         try
         {
             var b = WebApplication.CreateBuilder();
@@ -1331,7 +1349,8 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
                 return Results.Content(ConvertSrtToWebVtt(rawSrt), "text/vtt; charset=utf-8");
             });
 
-            await app.StartAsync();
+            try { await app.StartAsync().ConfigureAwait(false); }
+            catch { await app.DisposeAsync().ConfigureAwait(false); throw; }
             _lanApp = app;
             _boundPort = portToBind;
             return true;
@@ -1346,18 +1365,21 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
     private async Task StopLanStreamServerAsync()
     {
         var existing = _lanApp;
-        _lanApp = null;
-        _boundPort = 0;
         if (existing != null)
         {
             try
             {
                 using var cts = new CancellationTokenSource(1500);
-                await existing.StopAsync(cts.Token);
-                await existing.DisposeAsync();
+                await existing.StopAsync(cts.Token).ConfigureAwait(false);
             }
-            catch { }
+            catch (Exception ex) { _lanError=ex.Message; }
+            await existing.DisposeAsync().ConfigureAwait(false);
         }
+        _lanApp = null;
+        _boundPort = 0;
+        _mediaTokens.Clear();
+        _activeCastTitle="";
+        _activeCastTvName="";
     }
 
     // =========================================================================
@@ -1691,25 +1713,6 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
         _ => kind == "audio" ? "audio/mpeg" : "video/mp4"
     };
 
-    private static int FindAvailableTcpPort(int preferred)
-    {
-        try
-        {
-            using var l = new TcpListener(IPAddress.Any, preferred);
-            l.Start();
-            l.Stop();
-            return preferred;
-        }
-        catch
-        {
-            using var l = new TcpListener(IPAddress.Any, 0);
-            l.Start();
-            int p = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
-            return p;
-        }
-    }
-
     private static List<IPAddress> GetPrivateLanUnicastAddresses()
     {
         var list = new List<IPAddress>();
@@ -1946,6 +1949,11 @@ load();
 
     public void Dispose()
     {
-        try { StopLanStreamServerAsync().GetAwaiter().GetResult(); } catch { }
+        try
+        {
+            _lanGate.ChangeAsync(async () => { await StopLanStreamServerAsync().ConfigureAwait(false); return true; },shutdown:true)
+                .GetAwaiter().GetResult();
+        }
+        catch { }
     }
 }

@@ -38,7 +38,8 @@ public static class SmartTvAndCastEndpoints
         {
             bool enabled = !body.TryGetProperty("enabled", out var e) || e.GetBoolean();
             int? port = body.TryGetProperty("port", out var p) && p.TryGetInt32(out int pv) ? pv : null;
-            return Results.Json(await svc.ConfigureWirelessServerAsync(enabled, port));
+            bool startWithApp = body.TryGetProperty("startWithApp", out var start) && start.ValueKind == JsonValueKind.True;
+            return Results.Json(await svc.ConfigureWirelessServerAsync(enabled, port, startWithApp));
         });
 
         app.MapPost("/api/smart-tv/cast", async (JsonElement body, UniversalSmartTvAndCastService svc) =>

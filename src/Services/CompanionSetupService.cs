@@ -21,6 +21,8 @@ public sealed class CompanionToolInfo
     public string? ExePath { get; set; }
     public string InstalledVersion { get; set; } = "";
     public string AvailableVersion { get; set; } = "";
+    public bool IsRunning { get; set; }
+    public string ObservedExeVersion { get; set; } = "";
     public bool UpdateAvailable { get; set; }
     public bool Configured { get; set; } = true;
     public string ConfigStatus { get; set; } = "";
@@ -31,6 +33,9 @@ public sealed class CompanionInstallResult
 {
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
+    public bool? PackageVerified { get; set; }
+    public bool? ExecutableVerified { get; set; }
+    public bool Pending { get; set; }
     public bool Ok { get; set; }
     public int ExitCode { get; set; }
     public string Message { get; set; } = "";
@@ -120,7 +125,7 @@ public sealed partial class CompanionSetupService
             return $@"# Ultimate Control Center — Hardware-Matched mpv Config (Tier: Ultra Neural 4K HDR)
 vo=gpu-next
 gpu-api=d3d11
-d3d11-flip=no
+d3d11-flip=yes
 profile=high-quality
 fbo-format=rgba16f
 hwdec=auto-copy-safe
@@ -161,7 +166,7 @@ write-filename-in-watch-later-config=yes
             return $@"# Ultimate Control Center — Hardware-Matched mpv Config (Tier: Balanced 6-9 GB GPU Quality)
 vo=gpu-next
 gpu-api=d3d11
-d3d11-flip=no
+d3d11-flip=yes
 profile=high-quality
 hwdec=auto-safe
 target-colorspace-hint=auto
@@ -188,7 +193,7 @@ write-filename-in-watch-later-config=yes
         return $@"# Ultimate Control Center — Hardware-Matched mpv Config (Tier: Smooth Laptop / iGPU Zero-Drop)
 vo=gpu-next
 gpu-api=d3d11
-d3d11-flip=no
+d3d11-flip=yes
 profile=fast
 hwdec=d3d11va
 target-colorspace-hint=auto
@@ -741,8 +746,7 @@ write-filename-in-watch-later-config=yes
     private bool? _cachedWingetAvail;
     private int _cachedBundledScriptsCount;
     private DateTime _cachedCompanionsUtc = DateTime.MinValue;
-    private Dictionary<string, (string InstalledVer, string AvailableVer)>? _cachedWingetUpgrades;
-    private DateTime _cachedWingetUpgradesUtc = DateTime.MinValue;
+    private CompanionReview.Report? _companionCoverage;
     private object? _cachedReadinessReport;
     private DateTime _cachedReadinessUtc = DateTime.MinValue;
     private int _bgReadinessRunning;
@@ -753,8 +757,8 @@ write-filename-in-watch-later-config=yes
         {
             _cachedCompanionItems = null;
             _cachedCompanionsUtc = DateTime.MinValue;
-            _cachedWingetUpgrades = null;
-            _cachedWingetUpgradesUtc = DateTime.MinValue;
+            _lastPackages = null;
+            _companionCoverage = null;
             _cachedReadinessReport = null;
             _cachedReadinessUtc = DateTime.MinValue;
         }
@@ -805,49 +809,6 @@ write-filename-in-watch-later-config=yes
             }
         }
         return result;
-    }
-
-    private Dictionary<string, (string InstalledVer, string AvailableVer)> QueryWingetUpgradesForCompanions(IEnumerable<string> wingetIds, bool forceRefresh)
-    {
-        if (PcProfileManager.PortableIsolatedMode)
-            return new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
-
-        lock (_readinessCacheLock)
-        {
-            if (!forceRefresh && _cachedWingetUpgrades != null && (DateTime.UtcNow - _cachedWingetUpgradesUtc).TotalMinutes < 3)
-                return new Dictionary<string, (string, string)>(_cachedWingetUpgrades, StringComparer.OrdinalIgnoreCase);
-        }
-
-        string? wg = FindWingetExe();
-        if (wg == null)
-            return new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
-
-        try
-        {
-            var psi = new ProcessStartInfo(wg, "upgrade --accept-source-agreements --disable-interactivity")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = System.Text.Encoding.UTF8
-            };
-            using var p = Process.Start(psi);
-            if (p != null)
-            {
-                string stdout = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(12000);
-                var parsed = ParseWingetUpgradeMapByKnownIds(stdout, wingetIds);
-                lock (_readinessCacheLock)
-                {
-                    _cachedWingetUpgrades = parsed;
-                    _cachedWingetUpgradesUtc = DateTime.UtcNow;
-                }
-                return parsed;
-            }
-        }
-        catch { }
-        return new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
     }
 
     private static string DetectInstalledExeVersion(Def d, string? exePath)
@@ -944,6 +905,9 @@ write-filename-in-watch-later-config=yes
                 return new
                 {
                     ok = true,
+                    scanStatus = _companionCoverage?.Status ?? "unknown",
+                    checkedAtUtc = _companionCoverage?.CheckedAtUtc,
+                    message = _companionCoverage?.Message,
                     wingetAvailable = _cachedWingetAvail ?? false,
                     installedCount = _cachedCompanionItems.Count(i => i.Installed),
                     missingCount = _cachedCompanionItems.Count(i => !i.Installed),
@@ -959,9 +923,9 @@ write-filename-in-watch-later-config=yes
         }
 
         var defs = BuildDefs();
-        var wgUpgrades = QueryWingetUpgradesForCompanions(
-            defs.Where(d => !string.IsNullOrWhiteSpace(d.WingetId)).Select(d => d.WingetId!),
-            forceRefresh);
+        var coverage = ReadOffers(forceRefresh);
+        var wgUpgrades = coverage.Rows.Where(x => x.Source == "winget").ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+        var active = CaptureRunningProcessNamesFast();
 
         items = defs.Select(d =>
         {
@@ -971,17 +935,12 @@ write-filename-in-watch-later-config=yes
             string instVer = inst ? DetectInstalledExeVersion(d, exe) : "";
             string availVer = "";
             bool hasUpd = false;
-            if (inst && !string.IsNullOrWhiteSpace(d.WingetId) && wgUpgrades.TryGetValue(d.WingetId, out var upg))
+            string observedExe = SelectedFileVersion(exe);
+            if (inst && d.InstallMethod == "winget" && !string.IsNullOrWhiteSpace(d.WingetId) && wgUpgrades.TryGetValue(d.WingetId, out var upg))
             {
                 hasUpd = true;
-                availVer = upg.AvailableVer;
-                if (!string.IsNullOrWhiteSpace(upg.InstalledVer))
-                    instVer = upg.InstalledVer;
-            }
-            else if (inst && d.Id.Equals("audio_analyzer", StringComparison.OrdinalIgnoreCase) && IsPythonVenvBelowTargetMinor(instVer, 3, 15))
-            {
-                hasUpd = true;
-                availVer = "3.15 (In-Place Venv Rebuild)";
+                availVer = upg.Offered;
+                instVer = upg.Installed;
             }
             return new CompanionToolInfo
             {
@@ -998,6 +957,9 @@ write-filename-in-watch-later-config=yes
                 InstalledVersion = instVer,
                 AvailableVersion = availVer,
                 UpdateAvailable = hasUpd,
+                IsRunning = inst && (active.Contains(Path.GetFileNameWithoutExtension(exe) ?? "") ||
+                    DetectIfWingetTargetRunning(d.WingetId ?? "", d.Name, active).IsRunning),
+                ObservedExeVersion = observedExe,
                 Configured = cfgOk,
                 ConfigStatus = cfgStatus,
                 ConfigAction = cfgAct
@@ -1011,6 +973,7 @@ write-filename-in-watch-later-config=yes
         lock (_readinessCacheLock)
         {
             _cachedCompanionItems = items;
+            _companionCoverage = coverage;
             _cachedWingetAvail = wingetAvail;
             _cachedBundledScriptsCount = bundledScriptsCount;
             _cachedCompanionsUtc = DateTime.UtcNow;
@@ -1019,6 +982,9 @@ write-filename-in-watch-later-config=yes
         return new
         {
             ok = true,
+            scanStatus = coverage.Status,
+            coverage.CheckedAtUtc,
+            message = coverage.Message,
             wingetAvailable = wingetAvail,
             installedCount = items.Count(i => i.Installed),
             missingCount = items.Count(i => !i.Installed),
@@ -1087,15 +1053,9 @@ write-filename-in-watch-later-config=yes
             case "eqapo":
             {
                 string apoDir = UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
-                bool writable = false;
-                if (Directory.Exists(apoDir))
-                {
-                    try { string p = Path.Combine(apoDir, ".ucc_p"); File.WriteAllText(p, "1"); File.Delete(p); writable = true; }
-                    catch { writable = false; }
-                }
-                return writable
-                    ? (true, "Zero-UAC Unlocked ✓", "")
-                    : (false, "Write-Locked (Unlock Once)", "eqapo");
+                return File.Exists(Path.Combine(apoDir,"config.txt"))
+                    ? (true, "Configuration found · processing untested", "")
+                    : (false, "Choose an audio device", "eqapo");
             }
             case "tailscale":
             {
@@ -1227,14 +1187,7 @@ write-filename-in-watch-later-config=yes
         var missing = allDefs.Where(d => pack.ToolIds.Contains(d.Id, StringComparer.OrdinalIgnoreCase) && string.IsNullOrEmpty(d.LocateExe())).ToList();
         if (missing.Count == 0)
         {
-            // All pack tools installed — run auto-configuration on them immediately!
-            _ = Task.Run(async () =>
-            {
-                foreach (var tid in pack.ToolIds)
-                    await AutoConfigureToolAsync(tid, allowInteractiveUac: false);
-                InvalidateReadinessCache();
-            });
-            return new { ok = true, started = false, count = 0, message = $"All {pack.ToolIds.Length} tools in '{pack.Name}' are already installed — synced & auto-configured them!" };
+            return new { ok = true, started = false, count = 0, message = $"All {pack.ToolIds.Length} tools are present. Review configuration separately." };
         }
         return StartInstallQueue(missing);
     }
@@ -1247,39 +1200,28 @@ write-filename-in-watch-later-config=yes
         return StartInstallQueue(missing);
     }
 
-    public object StartUpdateInstalled(IEnumerable<string>? ids = null)
+    internal object StartUpdateInstalled(List<CompanionReview.Approval> approved)
     {
+        if (approved.Count == 0) return new { ok = false, message = "Select and review available versions first." };
         var all = BuildDefs();
-        var filter = ids != null ? new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase) : null;
-        List<Def> targets;
-        if (filter != null && filter.Count > 0)
+        var report = ReadOffers(true);
+        if (report.Status != "ok") return new { ok = false, message = report.Message };
+        var targets = new List<Def>();
+        var decisions = new Dictionary<string, CompanionReview.Approval>(StringComparer.OrdinalIgnoreCase);
+        foreach (var choice in approved)
         {
-            targets = all.Where(d => !string.IsNullOrEmpty(d.LocateExe()) && filter.Contains(d.Id)).ToList();
+            var def = all.FirstOrDefault(x => x.Id.Equals(choice.Id, StringComparison.OrdinalIgnoreCase));
+            var current = report.Rows.FirstOrDefault(x => x.Source == "winget" && x.Id.Equals(def?.WingetId, StringComparison.OrdinalIgnoreCase));
+            string? selected = def?.LocateExe();
+            if (def == null || def.InstallMethod != "winget" || string.IsNullOrWhiteSpace(selected) ||
+                !CompanionReview.SameExecutable(choice, selected, SelectedFileVersion(selected)) ||
+                current == null || CompanionReview.Decision(choice.PackageId ?? "", choice.Installed, choice.Offered,
+                    current.Id, current.Installed, current.Offered, false) != "ready")
+                return new { ok = false, message = $"{choice.Id} changed. Rescan. Nothing queued." };
+            targets.Add(def);
+            decisions[def.Id] = choice;
         }
-        else
-        {
-            // When clicking 'Update Outdated', upgrade ONLY tools that actually have a real pending update!
-            var wgUpgrades = QueryWingetUpgradesForCompanions(
-                all.Where(d => !string.IsNullOrWhiteSpace(d.WingetId)).Select(d => d.WingetId!),
-                forceRefresh: true);
-            targets = all.Where(d =>
-            {
-                string? exe = d.LocateExe();
-                if (string.IsNullOrEmpty(exe)) return false;
-                if (!string.IsNullOrWhiteSpace(d.WingetId) && wgUpgrades.ContainsKey(d.WingetId)) return true;
-                if (d.InstallMethod is "github_zip" or "renodx_bundle") return true;
-                if (d.InstallMethod == "pip_venv" && IsPythonVenvBelowTargetMinor(DetectInstalledExeVersion(d, exe), 3, 15)) return true;
-                return false;
-            }).ToList();
-            if (targets.Count == 0)
-            {
-                InvalidateReadinessCache();
-                return new { ok = true, started = false, count = 0, message = "All installed companion tools are already on their latest versions!" };
-            }
-        }
-        if (targets.Count == 0)
-            return new { ok = false, started = false, count = 0, message = "No matching installed companion tools to update." };
-        return StartInstallQueue(targets, isUpgrade: true);
+        return StartInstallQueue(targets, decisions);
     }
 
     public async Task<object> UninstallSingleAsync(string id)
@@ -1338,8 +1280,9 @@ write-filename-in-watch-later-config=yes
                 {
                     using var k = Registry.CurrentUser.CreateSubKey(@"Software\HWiNFO64\VSB");
                     k?.SetValue("SharedMemorySupport", 1, RegistryValueKind.DWord);
+                    if (k?.GetValue("SharedMemorySupport") is not 1) return new { ok = false, message = "HWiNFO preference readback failed." };
                 }
-                catch { }
+                catch (Exception ex) { return new { ok = false, message = ex.Message }; }
                 return new { ok = true, message = "Enabled HWiNFO64 Shared Memory Support preference — launch HWiNFO64 Sensors anytime for CPU die temps." };
             }
 
@@ -1360,42 +1303,20 @@ write-filename-in-watch-later-config=yes
                 else
                 {
                     string existingYaml = await File.ReadAllTextAsync(cfgPath);
-                    string legacyDir = Path.Combine(ProcessRunner.GameToolsDir, "LudusaviBackups").Replace("\\", "/");
-                    if (existingYaml.Contains(legacyDir, StringComparison.OrdinalIgnoreCase)
-                        || !existingYaml.Contains(safePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        string updatedYaml = Regex.Replace(
-                            existingYaml,
-                            @"(?m)^(\s*path:\s*)""[^""]+""",
-                            $"$1\"{safePath}\"");
-                        if (!updatedYaml.Contains("restore:", StringComparison.OrdinalIgnoreCase))
-                            updatedYaml = updatedYaml.TrimEnd() + $"\nrestore:\n  path: \"{safePath}\"\n";
-                        if (updatedYaml != existingYaml)
-                            await File.WriteAllTextAsync(cfgPath, updatedYaml, new System.Text.UTF8Encoding(false));
-                    }
+                    if (!existingYaml.Replace('\\', '/').Contains(safePath, StringComparison.OrdinalIgnoreCase))
+                        return new { ok = false, configPath = cfgPath, message = $"Existing Ludusavi settings kept. Check backup and restore paths in {cfgPath}." };
                 }
                 return new { ok = true, vaultPath = vaultDir, configPath = cfgPath, message = $"Linked canonical Ludusavi Save Vault at {vaultDir}!" };
             }
 
             case "eqapo":
             {
-                if (!allowInteractiveUac)
-                    return new { ok = true, message = "Equalizer APO installed — click 'Configure' once to unlock write permissions & open Device Selector." };
-                string apoDir = UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
-                if (!Directory.Exists(apoDir))
-                    return new { ok = false, message = "Equalizer APO is not installed yet." };
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "icacls.exe",
-                    Arguments = $"\"{apoDir}\" /grant \"*S-1-5-32-545:(OI)(CI)M\" /T",
-                    Verb = "runas",
-                    UseShellExecute = true
-                };
-                using var p = Process.Start(psi);
-                if (p != null) await p.WaitForExitAsync();
+                if (!allowInteractiveUac || PcProfileManager.LocalOnly)
+                    return new {ok=false,message="Use Audio to choose the device in Equalizer APO. No permissions changed."};
                 string devSel = UniversalPlatformResolver.ResolveEqualizerApoConfiguratorExe();
-                if (File.Exists(devSel)) _runner.LaunchDetached(devSel);
-                return new { ok = p?.ExitCode == 0, message = p?.ExitCode == 0 ? "Unlocked Equalizer APO config folder & opened Device Selector — tick your headset & mic!" : "UAC prompt cancelled." };
+                if (!File.Exists(devSel))return new {ok=false,message="Equalizer APO Device Selector is unavailable."};
+                _runner.LaunchDetached(devSel);
+                return new {ok=true,message="Requested Equalizer APO Device Selector. Check the selected playback and recording devices."};
             }
 
             case "tailscale":
@@ -1417,6 +1338,7 @@ write-filename-in-watch-later-config=yes
         var defs = BuildDefs();
         var installed = defs.Where(d => !string.IsNullOrEmpty(d.LocateExe())).Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var notes = new List<string>();
+        int verified = 0;
 
         foreach (var tid in new[] { "mpv", "qbittorrent", "ludusavi", "hwinfo", "rtss" })
         {
@@ -1426,24 +1348,25 @@ write-filename-in-watch-later-config=yes
                 var r = await AutoConfigureToolAsync(tid, allowInteractiveUac: false);
                 var n = JsonSerializer.SerializeToNode(r);
                 string m = n?["message"]?.GetValue<string>() ?? "";
-                if (!string.IsNullOrWhiteSpace(m)) notes.Add($"{tid}: {m}");
+                bool ok = n?["ok"]?.GetValue<bool>() == true;
+                if (ok) verified++;
+                notes.Add($"{tid} · {(ok ? "accepted" : "check")} · {m}");
             }
-            catch { }
+            catch (Exception ex) { notes.Add($"{tid} · {ex.Message}"); }
         }
         InvalidateReadinessCache();
         return new
         {
-            ok = true,
-            configuredCount = notes.Count,
+            ok = verified == notes.Count,
+            configuredCount = verified,
             details = notes,
-            message = notes.Count > 0
-                ? $"Auto-configured & connected {notes.Count} installed companion(s) (mpv 4K HDR shaders, qBittorrent WebUI/No-Seed, Save Vault, RTSS/HWiNFO & pc-profile.json)!"
-                : "Refreshed pc-profile.json — install tools from any Starter Pack first."
+            message = $"{verified} of {notes.Count} configuration requests accepted. Review the individual results."
         };
     }
 
-    private object StartInstallQueue(List<Def> queue, bool isUpgrade = false)
+    private object StartInstallQueue(List<Def> queue, Dictionary<string, CompanionReview.Approval>? approved = null)
     {
+        bool isUpgrade = approved != null;
         lock (_jobLock)
         {
             if (_jobRunning)
@@ -1461,7 +1384,7 @@ write-filename-in-watch-later-config=yes
         LiveEventBus.Emit(
             category: "download_started",
             title: queue.Count == 1 ? $"{verbTitle} Companion: {queue[0].Name}" : $"{verbTitle} {queue.Count} Companion Tools",
-            summary: $"{(isUpgrade ? "Upgrading" : "Downloading & auto-configuring")}: {string.Join(", ", queue.Select(q => q.Name).Take(4))}",
+            summary: $"{(isUpgrade ? "Upgrading" : "Downloading")}: {string.Join(", ", queue.Select(q => q.Name).Take(4))}",
             severity: "info",
             details: queue.Select(q => q.Name).ToList(),
             refreshTargets: new[] { "companions" },
@@ -1480,38 +1403,51 @@ write-filename-in-watch-later-config=yes
                         _currentId = def.Id;
                         _currentTool = def.Name;
                     }
-                    bool toolAlreadyPresent = isUpgrade || !string.IsNullOrEmpty(def.LocateExe());
-                    var res = await InstallOneAsync(def, toolAlreadyPresent);
-                    if (res.Ok)
+                    CompanionInstallResult res;
+                    try
                     {
-                        try
+                        if (approved != null)
                         {
-                            // Keep portable GameTools\tools\7z synchronized if system 7-Zip was upgraded
-                            if (def.Id.Equals("7zip", StringComparison.OrdinalIgnoreCase))
+                            var (code, verified, message, packageOk, exeOk) = await ApplyVerifiedPackageAsync(FindWingetExe() ?? "",
+                                approved[def.Id], def.WingetId!, def.Name, false, def);
+                            res = new CompanionInstallResult { Id = def.Id, Name = def.Name,
+                                Ok = verified, ExitCode = code, Message = message, PackageVerified = packageOk, ExecutableVerified = exeOk };
+                        }
+                        else if (!string.IsNullOrEmpty(def.LocateExe()))
+                        {
+                            res = new CompanionInstallResult { Id = def.Id, Name = def.Name, Ok = true,
+                                Message = "Already present. No changes. Review updates separately." };
+                        }
+                        else
+                        {
+                            res = await InstallOneAsync(def, false);
+                            if (res.Ok && string.IsNullOrEmpty(def.LocateExe()))
                             {
-                                SyncPortable7ZipFromSystemIfPresent();
-                            }
-                            // Automatically wire & configure the newly installed tool (zero-UAC safe mode) so it works out of the box!
-                            if (def.Id is "mpv" or "qbittorrent" or "ludusavi" or "hwinfo" or "rtss")
-                            {
-                                AddLog($"[{def.Name}] Running post-install auto-configuration...");
-                                await AutoConfigureToolAsync(def.Id, allowInteractiveUac: false);
+                                res.Ok = false;
+                                res.Pending = true;
+                                res.Message = "Setup ended. No executable verified. Rescan after setup finishes.";
                             }
                         }
-                        catch { }
+                    }
+                    catch (Exception ex)
+                    {
+                        res = new CompanionInstallResult { Id = def.Id, Name = def.Name, Ok = false, ExitCode = -1, Message = ex.Message };
                     }
                     lock (_jobLock)
                     {
                         _results.Add(res);
                         _completed++;
                     }
-                    AddLog(res.Ok ? $"OK: {def.Name} — {res.Message}" : $"FAIL: {def.Name} — {res.Message}");
+                    AddLog(res.Pending ? $"PENDING: {def.Name} — {res.Message}" : res.Ok ? $"OK: {def.Name} — {res.Message}" : $"FAIL: {def.Name} — {res.Message}");
                 }
                 // Immediately refresh PcProfile tool paths so the rest of the app can use newly installed tools with ZERO restart!
                 try
                 {
-                    PcProfileManager.RefreshInstalledTools();
-                    AddLog("Refreshed pc-profile.json tool paths automatically.");
+                    if (!isUpgrade)
+                    {
+                        PcProfileManager.RefreshInstalledTools();
+                        AddLog("Refreshed pc-profile.json tool paths automatically.");
+                    }
                 }
                 catch { }
             }
@@ -1529,16 +1465,13 @@ write-filename-in-watch-later-config=yes
                 InvalidateReadinessCache();
                 AddLog("Setup queue finished.");
                 int okCnt = resSnap.Count(r => r.Ok);
-                int failCnt = resSnap.Count - okCnt;
+                int waiting = resSnap.Count(r => r.Pending);
+                int failCnt = resSnap.Count - okCnt - waiting;
                 LiveEventBus.Emit(
                     category: failCnt > 0 && okCnt == 0 ? "error_warning" : "download_finished",
-                    title: resSnap.Count == 1
-                        ? (okCnt == 1 ? $"Installed: {resSnap[0].Name}" : $"Install Failed: {resSnap[0].Name}")
-                        : $"Companion Setup Finished ({okCnt}/{resSnap.Count} Ready)",
-                    summary: okCnt > 0
-                        ? $"Auto-configured tools and refreshed pc-profile.json with zero restart!"
-                        : (resSnap.FirstOrDefault()?.Message ?? "Companion installation did not succeed."),
-                    severity: failCnt > 0 ? (okCnt > 0 ? "warn" : "error") : "success",
+                    title: $"Companion results · {okCnt} confirmed · {waiting} pending · {failCnt} failed",
+                    summary: string.Join(" · ", resSnap.Take(3).Select(r => $"{r.Name} · {r.Message}")),
+                    severity: failCnt > 0 || waiting > 0 ? (okCnt > 0 || waiting > 0 ? "warn" : "error") : "success",
                     details: resSnap.Select(r => $"{(r.Ok ? "✓" : "✕")} {r.Name}: {r.Message}").ToList(),
                     refreshTargets: new[] { "companions", "dashboard" },
                     jumpTarget: new LiveEventJumpTarget { Tab = "tab-setup", SubTab = "companions", Label = "Open Companion Hub" },
@@ -1548,8 +1481,8 @@ write-filename-in-watch-later-config=yes
         });
 
         string msg = queue.Count == 1
-            ? $"Installing {queue[0].Name} in-app — watch live progress below."
-            : $"Installing {queue.Count} missing tools sequentially — watch live progress below.";
+            ? $"{verbTitle} {queue[0].Name}. Watch progress below."
+            : $"{verbTitle} {queue.Count} selected tools. Watch progress below.";
         return new { ok = true, started = true, count = queue.Count, message = msg };
     }
 
@@ -2275,7 +2208,8 @@ if __name__ == '__main__':
         {
             Id = def.Id,
             Name = def.Name,
-            Ok = true,
+            Ok = false,
+            Pending = true,
             ExitCode = 0,
             Message = "Official installer launched — complete the wizard, then click Rescan.",
             OfficialUrl = def.Url
@@ -2706,7 +2640,7 @@ if __name__ == '__main__':
         var prof = PcProfileManager.Current;
         bool hasFilmDir = !string.IsNullOrWhiteSpace(prof.PrimaryFilmDir) && Directory.Exists(prof.PrimaryFilmDir);
         bool hasTvDir = prof.SeriesRoots.Any(Directory.Exists);
-        bool hasMusicDir = !string.IsNullOrWhiteSpace(musicDl.LibraryRootDir) && Directory.Exists(musicDl.LibraryRootDir);
+        bool hasMusicDir = !string.IsNullOrWhiteSpace(prof.MusicLibraryDir) && Directory.Exists(prof.MusicLibraryDir);
         if (hasFilmDir && hasTvDir && hasMusicDir)
         {
             items.Add(new
@@ -2737,7 +2671,7 @@ if __name__ == '__main__':
                     "2. Or pick any existing external/SSD drive folders in Download Locations below."
                 },
                 fixAction = "create_media_folders",
-                fixLabel = "1-Click Create Standard Media Folders",
+                fixLabel = "Review media folders…",
                 tab = "tab-setup"
             });
         }
@@ -2798,46 +2732,18 @@ if __name__ == '__main__':
         // 9) Equalizer APO Parametric Headphone EQ & Mic DSP
         string apoCfgDir = UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
         bool apoInstalled = Directory.Exists(apoCfgDir);
-        bool apoWritable = false;
         if (apoInstalled)
         {
-            try
-            {
-                string probe = Path.Combine(apoCfgDir, ".ucc_write_probe");
-                File.WriteAllText(probe, "ok");
-                File.Delete(probe);
-                apoWritable = true;
-            }
-            catch { apoWritable = false; }
-        }
-        if (apoInstalled && apoWritable)
-        {
+            bool configured=File.Exists(Path.Combine(apoCfgDir,"config.txt"));
             items.Add(new
             {
-                id = "audio_eq", category = "Audio & Displays", title = "System-Wide Headphone Parametric EQ & Mic DSP",
-                status = "ready",
-                summary = "Equalizer APO is installed and unlocked for instant zero-UAC EQ & Mic DSP switching.",
-                whatDoesntWork = "", why = "", steps = Array.Empty<string>(),
-                fixAction = "", fixLabel = "", tab = "tab-audio"
-            });
-        }
-        else if (apoInstalled)
-        {
-            items.Add(new
-            {
-                id = "audio_eq", category = "Audio & Displays", title = "Equalizer APO Live EQ Folder Permission",
-                status = "action_needed",
-                summary = "Equalizer APO is installed, but Windows Program Files write lock blocks non-admin EQ edits.",
-                whatDoesntWork = "Volume, mute, and audio device switching work, but changing 4-band Parametric EQ curves or Studio Mic DSP will fail with Access Denied.",
-                why = $"Windows restricts '{apoCfgDir}' until user write permission is granted once.",
-                steps = new[]
-                {
-                    "1. Click '1-Click Unlock Equalizer APO Folder (UAC)' below and click Yes on the Windows prompt once.",
-                    "2. Make sure your headphones & mic are ticked inside Equalizer APO Configurator."
-                },
-                fixAction = "grant_eqapo_access",
-                fixLabel = "1-Click Unlock Equalizer APO Folder (UAC)",
-                tab = "tab-audio"
+                id = "audio_eq", category="Audio & Displays", title="Equalizer APO and microphone processing",
+                status = configured?"optional_hardware":"action_needed",
+                summary = configured?"Configuration found. Verify processing on the current audio device.":"Select devices to configure Equalizer APO.",
+                whatDoesntWork="The selected device, effects and write access are unverified.",
+                why="Status checks leave audio configuration and Windows permissions unchanged.",
+                steps=new[]{"Open the device selector if you want Equalizer APO. Windows may ask for permission.", "Confirm the output and microphone, then check the effect before and after."},
+                fixAction="open_eqapo_configurator",fixLabel="Open Device Selector…",tab="tab-audio"
             });
         }
         else
@@ -2853,7 +2759,7 @@ if __name__ == '__main__':
                 {
                     "1. Click '1-Click Install Equalizer APO' below to launch the official setup.",
                     "2. In the Configurator popup, tick your headphones & microphone and reboot once.",
-                    "3. Return here and click 'Unlock Equalizer APO Folder' once for zero-UAC live presets."
+                    "3. Confirm the selected device and compare the effect in Audio."
                 },
                 fixAction = "install_tool:eqapo",
                 fixLabel = "1-Click Install Equalizer APO",
@@ -2926,17 +2832,98 @@ if __name__ == '__main__':
             recommendedAiModelId = bestModelId,
             recommendedAiModelName = bestModelName,
             essentialMissingIds = essentialIds,
+            essentialFolders = EssentialFolders(prof),
+            essentialTools = essentialIds.Select(id => new { id, name = defs.TryGetValue(id, out var d) ? d.Name : id }).ToArray(),
+            modelMissing = aiModelCount == 0,
             canOneClickEssentialSetup = essentialIds.Count > 0 || aiModelCount == 0 || !hasFilmDir || !hasTvDir || !hasMusicDir,
             job = GetJobStatusInternal(),
             items
         };
     }
 
+    internal sealed record EssentialFolder(string Kind, string Path, string Status);
+    internal static EssentialFolder[] EssentialFolders(PcProfile p)
+    {
+        EssentialFolder Folder(string kind, string? configured, string fallback)
+        {
+            string target = string.IsNullOrWhiteSpace(configured) ? fallback : configured;
+            bool available = Directory.Exists(target);
+            string state = available ? string.IsNullOrWhiteSpace(configured) ? "link" : "ready"
+                : !target.Equals(fallback,StringComparison.OrdinalIgnoreCase) || !Path.IsPathFullyQualified(target)
+                  || !Directory.Exists(p.UserProfileDir) ? "offline" : "create";
+            return new(kind,target,state);
+        }
+        return [
+            Folder("Movies", string.IsNullOrWhiteSpace(p.PrimaryFilmDir) ? p.FilmRoots.FirstOrDefault() : p.PrimaryFilmDir, Path.Combine(p.UserProfileDir,"Videos","Movies")),
+            Folder("TV", p.SeriesRoots.FirstOrDefault(Directory.Exists) ?? p.SeriesRoots.FirstOrDefault(), Path.Combine(p.UserProfileDir,"Videos","TV Series")),
+            Folder("Music",p.MusicLibraryDir,Path.Combine(p.UserProfileDir,"Music","UCC Library"))
+        ];
+    }
+
+    private object ApplyEssentials(JsonElement review, AiAssistantService ai, bool foldersOnly)
+    {
+        if (review.ValueKind != JsonValueKind.Object || !review.TryGetProperty("reviewed",out var confirmed) || confirmed.ValueKind != JsonValueKind.True)
+            return new {ok=false, started=false, message="Review folders, installers and the optional model in PC Readiness first."};
+        string[] Values(string property) => review.TryGetProperty(property,out var list) && list.ValueKind==JsonValueKind.Array
+            ? list.EnumerateArray().Where(x=>x.ValueKind==JsonValueKind.String).Select(x=>x.GetString()!).Distinct().ToArray() : [];
+        string[] folders=Values("folders"), tools=Values("tools");
+        string model=review.TryGetProperty("modelId",out var m) && m.ValueKind==JsonValueKind.String ? m.GetString()??"" : "";
+        var outcomes=new List<object>();
+        var messages=new List<string>();
+        bool ok=true, started=false;
+        void Record(string label,bool success,string detail,bool queued=false)
+        {
+            ok &= success;
+            started |= success && queued;
+            outcomes.Add(new {label, ok=success, detail, started=success && queued});
+            messages.Add(label+" · "+detail);
+        }
+        var original=PcProfileManager.Current;
+        var plan=EssentialFolders(original);
+        string[] allowed=["mpv","ytdlp","ffmpeg","7zip","rtss","llamacpp"];
+        if (folders.Any(path=>!plan.Any(f=>f.Path==path && f.Status is "create" or "link")) ||
+            tools.Any(id=>!allowed.Contains(id)) || (foldersOnly && (tools.Length!=0 || model!="")))
+            return new {ok=false,started=false,message="The setup plan changed. Review it again."};
+        foreach(var f in plan.Where(f=>f.Status=="offline"))
+            Record(f.Kind,false,"Configured folder unavailable. Kept "+f.Path);
+        foreach (var f in plan.Where(f=>folders.Contains(f.Path)))
+        {
+            try
+            {
+                var current=PcProfileManager.Current;
+                if (!EssentialFolders(current).Contains(f)) {Record(f.Kind,false,"Folder changed. Review again.");continue;}
+                var p=JsonSerializer.Deserialize<PcProfile>(JsonSerializer.Serialize(current))!;
+                if (f.Status=="create") Directory.CreateDirectory(f.Path);
+                if (!Directory.Exists(f.Path)) {Record(f.Kind,false,"Folder unavailable.");continue;}
+                if (f.Kind=="Movies") {p.PrimaryFilmDir=f.Path;if (!p.FilmRoots.Contains(f.Path,StringComparer.OrdinalIgnoreCase)) p.FilmRoots.Add(f.Path);}
+                else if (f.Kind=="TV") {if (!p.SeriesRoots.Contains(f.Path,StringComparer.OrdinalIgnoreCase)) p.SeriesRoots.Add(f.Path);}
+                else p.MusicLibraryDir=f.Path;
+                bool saved=ReferenceEquals(current,PcProfileManager.Current) && PcProfileManager.Save(p);
+                Record(f.Kind,saved,saved?"Linked "+f.Path:"Folder exists but profile link could not be saved.");
+            }
+            catch(Exception e){Record(f.Kind,false,e.GetType().Name);}
+        }
+        void Run(string label, Func<object> action, bool download)
+        {
+            try
+            {
+                var r=JsonSerializer.SerializeToElement(action(),UccJson.Web);
+                bool success=r.TryGetProperty("ok",out var result) && result.ValueKind==JsonValueKind.True;
+                bool queued=download || r.TryGetProperty("started",out var flag) && flag.ValueKind==JsonValueKind.True;
+                Record(label,success,r.TryGetProperty("message",out var msg)?msg.ToString():"No confirmation",queued);
+            }
+            catch(Exception e){Record(label,false,e.GetType().Name);}
+        }
+        if (tools.Length>0) Run("Companions",()=>StartInstallBatch(tools),false);
+        if (model!="") Run("Optional model",()=>ai.StartModelDownload(model),true);
+        return new {ok=ok && outcomes.Count>0,started,outcomes,message=messages.Count==0?"No setup steps selected.":string.Join(" • ",messages)};
+    }
+
     public async Task<object> RunReadinessAutoFixAsync(
         string action,
         AiAssistantService ai,
         GameMetricsOverlayService overlay,
-        CollectionsAndMusicDlService musicDl)
+        CollectionsAndMusicDlService musicDl, JsonElement review = default)
     {
         InvalidateReadinessCache();
         string act = (action ?? "").Trim();
@@ -2951,51 +2938,8 @@ if __name__ == '__main__':
         switch (act.ToLowerInvariant())
         {
             case "install_essentials":
-            {
-                var msgs = new List<string>();
-                // 1) Create standard media folders if missing
-                var p = PcProfileManager.Current;
-                bool profDirty = false;
-                string stdMovies = Path.Combine(p.UserProfileDir, "Videos", "Movies");
-                string stdSeries = Path.Combine(p.UserProfileDir, "Videos", "TV Series");
-                string stdMusic = string.IsNullOrWhiteSpace(p.MusicLibraryDir) ? Path.Combine(p.UserProfileDir, "Music", "UCC Library") : p.MusicLibraryDir;
-                if (string.IsNullOrWhiteSpace(p.PrimaryFilmDir) || !Directory.Exists(p.PrimaryFilmDir))
-                {
-                    Directory.CreateDirectory(stdMovies);
-                    p.PrimaryFilmDir = stdMovies;
-                    if (!p.FilmRoots.Contains(stdMovies, StringComparer.OrdinalIgnoreCase)) p.FilmRoots.Add(stdMovies);
-                    profDirty = true;
-                }
-                if (!p.SeriesRoots.Any(Directory.Exists))
-                {
-                    Directory.CreateDirectory(stdSeries);
-                    if (!p.SeriesRoots.Contains(stdSeries, StringComparer.OrdinalIgnoreCase)) p.SeriesRoots.Add(stdSeries);
-                    profDirty = true;
-                }
-                if (!Directory.Exists(stdMusic))
-                {
-                    Directory.CreateDirectory(stdMusic);
-                    p.MusicLibraryDir = stdMusic;
-                    profDirty = true;
-                }
-                if (profDirty)
-                {
-                    PcProfileManager.Save(p);
-                    msgs.Add("Created & linked Movies/TV/Music folders");
-                }
-
-                // 2) Queue missing essential companions (mpv, ytdlp, ffmpeg, 7zip, rtss, llamacpp)
-                var batchRes = StartInstallBatch(new[] { "mpv", "ytdlp", "ffmpeg", "7zip", "rtss", "llamacpp" });
-                msgs.Add("Queued essential companion tools");
-
-                // 3) Start GPU-matched GGUF model download if no model exists yet
-                var aiAuto = ai.StartAutoBestModelDownload();
-                using var ad = JsonDocument.Parse(JsonSerializer.Serialize(aiAuto));
-                if (ad.RootElement.TryGetProperty("message", out var am))
-                    msgs.Add(am.GetString() ?? "");
-
-                return new { ok = true, started = true, message = string.Join(" • ", msgs.Where(s => !string.IsNullOrWhiteSpace(s))), batch = batchRes };
-            }
+            case "create_media_folders":
+                return ApplyEssentials(review, ai, act.Equals("create_media_folders",StringComparison.OrdinalIgnoreCase));
             case "auto_setup_ai":
             {
                 var parts = new List<string>();
@@ -3019,22 +2963,6 @@ if __name__ == '__main__':
                 return LaunchCompanion("rtss");
             case "launch_hwinfo":
                 return LaunchCompanion("hwinfo");
-            case "create_media_folders":
-            {
-                var p = PcProfileManager.Current;
-                string stdMovies = !string.IsNullOrWhiteSpace(p.PrimaryFilmDir) ? p.PrimaryFilmDir : Path.Combine(p.UserProfileDir, "Videos", "Movies");
-                string stdSeries = p.SeriesRoots.FirstOrDefault() ?? Path.Combine(p.UserProfileDir, "Videos", "TV Series");
-                string stdMusic = !string.IsNullOrWhiteSpace(p.MusicLibraryDir) ? p.MusicLibraryDir : Path.Combine(p.UserProfileDir, "Music", "UCC Library");
-                Directory.CreateDirectory(stdMovies);
-                Directory.CreateDirectory(stdSeries);
-                Directory.CreateDirectory(stdMusic);
-                p.PrimaryFilmDir = stdMovies;
-                if (!p.FilmRoots.Contains(stdMovies, StringComparer.OrdinalIgnoreCase)) p.FilmRoots.Add(stdMovies);
-                if (!p.SeriesRoots.Contains(stdSeries, StringComparer.OrdinalIgnoreCase)) p.SeriesRoots.Add(stdSeries);
-                p.MusicLibraryDir = stdMusic;
-                PcProfileManager.Save(p);
-                return new { ok = true, message = $"Created & linked folders: {stdMovies}, {stdSeries}, and {stdMusic}." };
-            }
             case "autodetect_profile":
             {
                 var fresh = PcProfileManager.ReAutoDetectAndSave();
@@ -3050,21 +2978,7 @@ if __name__ == '__main__':
                 return new { ok = true, message = "Opened Equalizer APO Device Selector — tick your headphones & microphone if needed." };
             }
             case "grant_eqapo_access":
-            {
-                string apoDir = UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
-                if (!Directory.Exists(apoDir)) return new { ok = false, message = "Equalizer APO is not installed yet." };
-                // Locale-independent Built-in Users SID (*S-1-5-32-545) works on English, German, Turkish & all Windows locales!
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "icacls.exe",
-                    Arguments = $"\"{apoDir}\" /grant \"*S-1-5-32-545:(OI)(CI)M\" /T",
-                    Verb = "runas",
-                    UseShellExecute = true
-                };
-                using var p = Process.Start(psi);
-                if (p != null) await p.WaitForExitAsync();
-                return new { ok = p?.ExitCode == 0, message = p?.ExitCode == 0 ? "Unlocked Equalizer APO config folder! Live zero-UAC EQ & Mic DSP switching is now ready." : "UAC prompt was cancelled or icacls returned non-zero." };
-            }
+                return new {ok=false,message="Use the Equalizer APO Device Selector. UCC does not change folder permissions."};
             default:
                 return new { ok = false, message = $"Unknown readiness fix action '{act}'." };
         }
@@ -3126,11 +3040,6 @@ if __name__ == '__main__':
             await File.WriteAllTextAsync(confPath, conf, new System.Text.UTF8Encoding(false));
             wroteConf = true;
         }
-        else
-        {
-            wroteConf = CinemaAndSystemService.PatchMpvConfForZeroFlash240Hz(confPath);
-        }
-        CinemaAndSystemService.EnsureMediaPlayersVrrOptOut(force: true);
 
         string tierLabel = tier switch
         {
@@ -3153,14 +3062,14 @@ if __name__ == '__main__':
     /// Single-button Out-of-the-Box Setup for non-tech-savvy Friends:
     /// 1) Creates/links smart Games/Movies/TV/Music folders on their best drive
     /// 2) Installs &amp; auto-configures essential media, game extraction, AI &amp; optional Mods/HDR companions
-    /// 3) Auto-downloads VRAM-matched local AI model
-    /// 4) Runs safe, 100% undoable PC, Display, Audio &amp; Installed Games optimization
+    /// 3) Optionally queues local AI using the detected hardware
+    /// 4) Optionally checks devices under existing consent. Game edits are separate.
     /// </summary>
     public async Task<object> RunFriendOneClickSetupAsync(
         bool includeModsAndHdr,
         bool includePcAutoOptimize,
         AiAssistantService ai,
-        UniversalAutoOptimizerService autoOpt)
+        UniversalAutoOptimizerService autoOpt, bool includeAi = false)
     {
         InvalidateReadinessCache();
         var msgs = new List<string>();
@@ -3169,23 +3078,27 @@ if __name__ == '__main__':
         PcProfileManager.Save(p);
         msgs.Add($"Ready folders: Games ({p.PrimaryGameVault}), Movies ({p.PrimaryFilmDir}), TV ({p.SeriesRoots.FirstOrDefault()}), Music ({p.MusicLibraryDir})");
 
-        var toolIds = new List<string> { "7zip", "ffmpeg", "ytdlp", "mpv", "rtss", "llamacpp" };
+        var toolIds = new List<string> { "7zip", "ffmpeg", "ytdlp", "mpv", "rtss" };
+        if(includeAi)toolIds.Add("llamacpp");
         if (includeModsAndHdr)
         {
             toolIds.Add("vortex");
             toolIds.Add("renodx_kit");
         }
         var batchRes = StartInstallBatch(toolIds);
-        msgs.Add($"Queued {toolIds.Count} hardware-matched companion tool(s)");
+        var batch=JsonSerializer.SerializeToElement(batchRes,UccJson.Web);
+        if(!batch.GetProperty("ok").GetBoolean())return batchRes;
+        msgs.Add(batch.GetProperty("message").ToString());
+        bool started=batch.GetProperty("started").GetBoolean();
 
-        try
+        if(includeAi)try
         {
             var aiAuto = ai.StartAutoBestModelDownload();
             using var ad = JsonDocument.Parse(JsonSerializer.Serialize(aiAuto));
             if (ad.RootElement.TryGetProperty("message", out var am) && !string.IsNullOrWhiteSpace(am.GetString()))
                 msgs.Add(am.GetString()!);
         }
-        catch { }
+        catch { msgs.Add("AI download could not start. Check AI Assistant."); }
 
         if (includePcAutoOptimize)
         {
@@ -3194,19 +3107,19 @@ if __name__ == '__main__':
                 var optRes = await autoOpt.RunFullPcGamesAndDevicesAutoOptimizeAsync(
                     includeOsAndPower: true,
                     includeDevices: true,
-                    includeAllGames: true,
-                    unpackDormantSfx: true);
+                    includeAllGames: false,
+                    unpackDormantSfx: false);
                 using var od = JsonDocument.Parse(JsonSerializer.Serialize(optRes));
                 if (od.RootElement.TryGetProperty("message", out var om) && !string.IsNullOrWhiteSpace(om.GetString()))
                     msgs.Add(om.GetString()!);
             }
-            catch { }
+            catch { msgs.Add("Device setup did not finish. Check the optimization ledger."); }
         }
 
         return new
         {
             ok = true,
-            started = true,
+            started,
             queuedTools = toolIds,
             batch = batchRes,
             message = string.Join(" • ", msgs)

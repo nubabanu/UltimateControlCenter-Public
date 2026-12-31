@@ -19,7 +19,10 @@ public record OstTrackEntry(
     string FilePath,
     string Format,
     double SizeMb
-);
+)
+{
+    public string ExperienceKey=>string.IsNullOrEmpty(FilePath)?"":CinemaAndSystemService.AvKey("music",FilePath);
+}
 
 public record OstAlbumEntry(
     string Id,
@@ -72,18 +75,10 @@ public sealed class MusicAndQobuzService
         @"(?i)\\(StreamingAssets|Content\\Paks|Data\\Sound|sfx|voice|voices|speech|dialog|dialogue|fmod|wwise|audiobanks?|mods|downloaded_|logs|saves?|shadercache|binaries|plugins|engine)\\",
         RegexOptions.Compiled);
 
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
-    private const byte VK_MEDIA_NEXT_TRACK = 0xB0;
-    private const byte VK_MEDIA_PREV_TRACK = 0xB1;
-    private const byte VK_MEDIA_STOP = 0xB2;
-    private const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
-    private const uint KEYEVENTF_KEYUP = 0x0002;
 
     private const uint WM_APPCOMMAND = 0x0319;
     private const int APPCOMMAND_MEDIA_NEXTTRACK = 11;
@@ -999,6 +994,8 @@ public sealed class MusicAndQobuzService
                 {
                     id = $"ost_{a.Id}_{t.Index}",
                     itemId = $"{a.Id}::{t.Index}",
+                    filePath=t.FilePath,
+                    experienceKey=CinemaAndSystemService.AvKey("music",t.FilePath),
                     albumId = a.Id,
                     trackIndex = t.Index,
                     title = t.Title,
@@ -1617,27 +1614,18 @@ public sealed class MusicAndQobuzService
 
     /// <summary>
     /// Tool #28: Sends Win32 WM_APPCOMMAND directly to Qobuz's MainWindowHandle first so transport controls
-    /// target Qobuz even when mpv or YouTube was focused last, falling back to keybd_event only if MainWindowHandle == IntPtr.Zero.
+    /// target only an available Qobuz window. Never dispatch to the system-wide media session.
     /// </summary>
     public object SendTargetedQobuzTransport(string action)
     {
         string norm = (action ?? "playPause").Trim().ToLowerInvariant();
-        (int appCmd, byte vk, string label) = norm switch
+        (int appCmd, string label) = norm switch
         {
-            "next" or "nexttrack" or "skip" => (APPCOMMAND_MEDIA_NEXTTRACK, VK_MEDIA_NEXT_TRACK, "next"),
-            "prev" or "previous" or "prevtrack" => (APPCOMMAND_MEDIA_PREVIOUSTRACK, VK_MEDIA_PREV_TRACK, "prev"),
-            "stop" => (APPCOMMAND_MEDIA_STOP, VK_MEDIA_STOP, "stop"),
-            _ => (APPCOMMAND_MEDIA_PLAY_PAUSE, VK_MEDIA_PLAY_PAUSE, "playPause")
+            "next" or "nexttrack" or "skip" => (APPCOMMAND_MEDIA_NEXTTRACK, "next"),
+            "prev" or "previous" or "prevtrack" => (APPCOMMAND_MEDIA_PREVIOUSTRACK, "prev"),
+            "stop" => (APPCOMMAND_MEDIA_STOP, "stop"),
+            _ => (APPCOMMAND_MEDIA_PLAY_PAUSE, "playPause")
         };
-
-        if (label is "next" or "prev" or "stop")
-        {
-            lock (_qobuzLiveLock)
-            {
-                _qobuzEstimatedPositionSec = 0.0;
-                _qobuzLastTickMs = Environment.TickCount64;
-            }
-        }
 
         var procSnap = InspectRunningQobuzProcesses();
         if (procSnap.MainWindowHandle != IntPtr.Zero)
@@ -1646,6 +1634,14 @@ public sealed class MusicAndQobuzService
             bool posted = PostMessage(procSnap.MainWindowHandle, WM_APPCOMMAND, IntPtr.Zero, lParam);
             if (posted)
             {
+                if(label is "next" or "prev" or "stop")
+                {
+                    lock(_qobuzLiveLock)
+                    {
+                        _qobuzEstimatedPositionSec=0;
+                        _qobuzLastTickMs=Environment.TickCount64;
+                    }
+                }
                 return new
                 {
                     ok = true,
@@ -1658,15 +1654,7 @@ public sealed class MusicAndQobuzService
             }
         }
 
-        keybd_event(vk, 0, 0, UIntPtr.Zero);
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-        return new
-        {
-            ok = true,
-            targeted = false,
-            method = "keybd_event",
-            action = label,
-            message = $"Qobuz window handle unavailable — sent global media key fallback ({label})."
-        };
+        return new {ok=false,targeted=false,action=label,
+            message="Qobuz did not accept the command. Open its player window and retry. Other players were left alone."};
     }
 }

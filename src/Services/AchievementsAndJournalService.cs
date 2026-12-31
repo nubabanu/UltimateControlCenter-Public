@@ -666,7 +666,7 @@ public sealed class AchievementsAndJournalService
         lock (_cacheLock)
         {
             if (!string.IsNullOrWhiteSpace(gameId)) _localLastPlayed[gameId.Trim()] = now;
-            if (!string.IsNullOrWhiteSpace(gameName)) _localLastPlayed["name:" + NormalizeName(gameName)] = now;
+            else if (!string.IsNullOrWhiteSpace(gameName)) _localLastPlayed["name:" + NormalizeName(gameName)] = now;
             try
             {
                 Directory.CreateDirectory(ProcessRunner.GameToolsDir);
@@ -697,7 +697,7 @@ public sealed class AchievementsAndJournalService
             long best = 0;
             if (!string.IsNullOrWhiteSpace(gameId) && _localLastPlayed.TryGetValue(gameId.Trim(), out var v1))
                 best = Math.Max(best, v1);
-            if (!string.IsNullOrWhiteSpace(gameName) && _localLastPlayed.TryGetValue("name:" + NormalizeName(gameName), out var v2))
+            if (string.IsNullOrWhiteSpace(gameId) && !string.IsNullOrWhiteSpace(gameName) && _localLastPlayed.TryGetValue("name:" + NormalizeName(gameName), out var v2))
                 best = Math.Max(best, v2);
             return best;
         }

@@ -363,7 +363,11 @@ public static class DownloadsEndpoints
 
         app.MapPost("/api/downloads/qbittorrent/no-seed", async (JsonElement body) =>
         {
-            bool autoRem = !body.TryGetProperty("autoRemove", out var el) || el.ValueKind != JsonValueKind.False;
+            if (body.ValueKind!=JsonValueKind.Object || !body.TryGetProperty("autoRemove",out var el) ||
+                el.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                !body.TryGetProperty("globalChangeReviewed",out var reviewed) || reviewed.ValueKind!=JsonValueKind.True)
+                return Results.Json(new {ok=false,message="Review the global qBittorrent settings before applying."});
+            bool autoRem = el.GetBoolean();
             return Results.Json(await DownloadsTrackerService.ApplyQbittorrentNoSeedAsync(autoRem));
         });
 
@@ -428,36 +432,34 @@ public static class DownloadsEndpoints
 
         app.MapPost("/api/downloads/torrent/speed-limit", async (JsonElement body, DownloadsTrackerService dl) =>
         {
-            static long ReadBytes(JsonElement b, string bytesKey, string altKey, string kbpsKey)
-            {
-                if (b.TryGetProperty(bytesKey, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out long v)) return v;
-                if (b.TryGetProperty(altKey, out var el2) && el2.ValueKind == JsonValueKind.Number && el2.TryGetInt64(out long v2)) return v2;
-                if (b.TryGetProperty(kbpsKey, out var elK) && elK.ValueKind == JsonValueKind.Number && elK.TryGetInt64(out long vk)) return vk * 1024L;
-                return 0;
-            }
-
-            long dlBytes = ReadBytes(body, "downloadLimitBytes", "downloadLimit", "downloadLimitKbps");
-            long ulBytes = ReadBytes(body, "uploadLimitBytes", "uploadLimit", "uploadLimitKbps");
-            return Results.Json(await dl.SetGlobalTorrentSpeedLimitsAsync(dlBytes, ulBytes));
+            var down=DownloadsTrackerService.LimitBytes(body,"download");
+            var up=DownloadsTrackerService.LimitBytes(body,"upload");
+            if(!down.HasValue || !up.HasValue)
+                return Results.Json(new {ok=false,message="Both rates are required in whole KiB/s. Use zero explicitly to remove a cap."});
+            return Results.Json(await dl.SetGlobalTorrentSpeedLimitsAsync(down.Value,up.Value));
         });
 
         app.MapPost("/api/downloads/torrent/ping-guard", async (JsonElement body, DownloadsTrackerService dl) =>
         {
-            bool? enabled = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("enabled", out var eEl) && eEl.ValueKind is JsonValueKind.True or JsonValueKind.False
-                ? eEl.GetBoolean()
-                : (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("autoGamePingGuardEnabled", out var aEl) && aEl.ValueKind is JsonValueKind.True or JsonValueKind.False
-                    ? aEl.GetBoolean()
-                    : null);
-            long? dlBytes = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("downloadLimitBytes", out var dEl) && dEl.ValueKind == JsonValueKind.Number && dEl.TryGetInt64(out long dv)
-                ? dv : null;
-            long? ulBytes = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("uploadLimitBytes", out var uEl) && uEl.ValueKind == JsonValueKind.Number && uEl.TryGetInt64(out long uv)
-                ? uv : null;
-            bool? isGameActive = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("isGameActive", out var gEl) && gEl.ValueKind is JsonValueKind.True or JsonValueKind.False
-                ? gEl.GetBoolean() : null;
-            string? activeExe = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("activeExe", out var xEl) && xEl.ValueKind == JsonValueKind.String
-                ? xEl.GetString() : null;
-
-            return Results.Json(await dl.ConfigureGamePingGuardAsync(enabled, dlBytes, ulBytes, isGameActive, activeExe));
+            if(body.ValueKind!=JsonValueKind.Object)
+                return Results.Json(new {ok=false,message="Review the bandwidth settings first."});
+            var changed=body.EnumerateObject().Select(x=>x.Name).ToList();
+            if(changed.Count==0 || changed.Distinct().Count()!=changed.Count ||
+                changed.Any(k=>k is not ("enabled" or "autoGamePingGuardEnabled" or "downloadLimitBytes" or "uploadLimitBytes" or "restore" or "keep")) ||
+                changed.Contains("enabled") && changed.Contains("autoGamePingGuardEnabled"))
+                return Results.Json(new{ok=false,message="Choose a supported bandwidth action."});
+            bool ValidFlag(string key)=>!body.TryGetProperty(key,out var v) || v.ValueKind is JsonValueKind.True or JsonValueKind.False;
+            if(!new[]{"enabled","autoGamePingGuardEnabled","restore","keep"}.All(ValidFlag))
+                return Results.Json(new {ok=false,message="Invalid bandwidth switch."});
+            bool? enabled=body.TryGetProperty("enabled",out var e) || body.TryGetProperty("autoGamePingGuardEnabled",out e)?e.GetBoolean():null;
+            bool restore=body.TryGetProperty("restore",out var r) && r.GetBoolean();
+            bool keep=body.TryGetProperty("keep",out var k) && k.GetBoolean();
+            var down=DownloadsTrackerService.LimitBytes(body,"download");
+            var up=DownloadsTrackerService.LimitBytes(body,"upload");
+            if((keep || restore) && changed.Count!=1 || !down.HasValue && changed.Contains("downloadLimitBytes") ||
+                !up.HasValue && changed.Contains("uploadLimitBytes"))
+                return Results.Json(new{ok=false,message="Choose valid whole KiB/s or a single recovery action."});
+            return Results.Json(await dl.ConfigureGamePingGuardAsync(enabled,down,up,restore:restore,keep:keep));
         });
 
         app.MapGet("/api/downloads/recent-all", (

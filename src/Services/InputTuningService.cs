@@ -162,21 +162,41 @@ public sealed class InputTuningService
         };
     }
 
-    private void SaveBackupIfMissing()
+    private static readonly Lock SettingsLock=new();
+    internal static string[] Mismatches(InputSettingsSnapshot requested,InputSettingsSnapshot actual) =>
+        typeof(InputSettingsSnapshot).GetProperties().Where(p=>!Equals(p.GetValue(requested),p.GetValue(actual))).Select(p=>p.Name).ToArray();
+
+    public object ApplySettings(InputSettingsSnapshot s,string? label=null)
     {
-        try
+        lock(SettingsLock)
         {
-            if (File.Exists(_backupPath)) return;
-            Directory.CreateDirectory(Path.GetDirectoryName(_backupPath)!);
-            File.WriteAllText(_backupPath, JsonSerializer.Serialize(ReadCurrent(), UccJson.Indented), new UTF8Encoding(false));
+            var original=ReadCurrent();
+            if(Mismatches(s,original).Length==0)
+                return new {ok=true,settings=original,hasBackup=File.Exists(_backupPath),message="Already active. No changes made."};
+            try
+            {
+                AtomicJsonStore.WriteJson(_backupPath,original,UccJson.Indented);
+                var backup=ReadBackup();
+                if(backup==null || Mismatches(original,backup).Length>0)throw new IOException("Backup mismatch.");
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                return new {ok=false,message="Input backup could not be verified. No changes made."};
+            }
+            return ApplyAndCheck(s,label);
         }
-        catch { }
     }
-
-    public object ApplySettings(InputSettingsSnapshot s, string? label = null)
+    private InputSettingsSnapshot? ReadBackup()
     {
-        SaveBackupIfMissing();
-
+        var raw=AtomicJsonStore.ReadTextOrRecoverPrev(_backupPath);
+        if(string.IsNullOrWhiteSpace(raw))return null;
+        using var doc=JsonDocument.Parse(raw);
+        if(doc.RootElement.ValueKind!=JsonValueKind.Object || !typeof(InputSettingsSnapshot).GetProperties().All(p=>
+            doc.RootElement.EnumerateObject().Any(x=>string.Equals(x.Name,p.Name,StringComparison.OrdinalIgnoreCase))))return null;
+        return JsonSerializer.Deserialize<InputSettingsSnapshot>(raw,UccJson.Web);
+    }
+    private object ApplyAndCheck(InputSettingsSnapshot s,string? label)
+    {
         int mSpeed = Math.Clamp(s.MouseSpeed, 1, 20);
         SystemParametersInfo(SPI_SETMOUSESPEED, 0, new IntPtr(mSpeed), SPIF_BOTH);
 
@@ -216,6 +236,9 @@ public sealed class InputTuningService
         ApplyAccessibilityFlags(s.StickyKeysHotkey, s.FilterKeysHotkey, s.ToggleKeysHotkey);
 
         var applied = ReadCurrent();
+        var failed=Mismatches(s,applied);
+        if(failed.Length>0)return new {ok=false,settings=applied,hasBackup=File.Exists(_backupPath),failed,
+            message="Windows readback differed for "+string.Join(", ",failed)+". Review or restore the input backup."};
         return new
         {
             ok = true,
@@ -302,13 +325,17 @@ public sealed class InputTuningService
 
     public object RestoreBackup()
     {
+        lock(SettingsLock)return RestoreBackupLocked();
+    }
+    private object RestoreBackupLocked()
+    {
         if (!File.Exists(_backupPath))
             return new { ok = false, message = "No saved backup yet — apply a change first." };
         try
         {
-            var snap = JsonSerializer.Deserialize<InputSettingsSnapshot>(File.ReadAllText(_backupPath));
+            var snap = ReadBackup();
             if (snap == null) return new { ok = false, message = "Backup file unreadable." };
-            return ApplySettings(snap, "Restored Pre-Tune Input Backup");
+            return ApplyAndCheck(snap, "Restored Pre-Tune Input Backup");
         }
         catch (Exception ex)
         {

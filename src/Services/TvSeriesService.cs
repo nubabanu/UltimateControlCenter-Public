@@ -1032,7 +1032,7 @@ public sealed class TvSeriesService
         }
     }
 
-    public async Task<object> PlayEpisodeAsync(string seriesId, string epCode, string filePath, string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null)
+    public async Task<object> PlayEpisodeAsync(string seriesId, string epCode, string filePath, string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null, bool measureWithMpv=false)
     {
         if (!File.Exists(filePath)) return new { ok = false, message = $"Episode file not found: {filePath}" };
         string? effectiveResume = resumeOverride;
@@ -1051,7 +1051,15 @@ public sealed class TvSeriesService
                 {
                     effectiveResume = s.ResumeAt;
                 }
-                if (startFromZero && s.LastWatchedEp.Equals(epCode, StringComparison.OrdinalIgnoreCase))
+            }
+        }
+        void RecordEpisodeStart()
+        {
+            lock (_lock)
+            {
+                var s = _tracked.FirstOrDefault(x => x.Id.Equals(seriesId, StringComparison.OrdinalIgnoreCase));
+                if(s==null)return;
+                if (startFromZero || !string.Equals(s.LastWatchedEp,epCode,StringComparison.OrdinalIgnoreCase))
                     s.ResumeAt = "";
                 if (!string.Equals(s.WatchStatus, "finished", StringComparison.OrdinalIgnoreCase))
                     s.WatchStatus = "in_progress";
@@ -1061,7 +1069,40 @@ public sealed class TvSeriesService
                 SaveTrackerLocked();
             }
         }
-        return await _cinema.PlayFilmAsync(filePath, "Auto", "SmartCinema", effectiveResume, startFromZero, effAudio, effSub, recordFilmState: false);
+        if(string.IsNullOrWhiteSpace(subLangOverride))
+        {
+            var profile=CinemaAndSystemService.ActiveRules(CinemaAndSystemService.AvKey("tv",filePath),
+                CinemaAndSystemService.ScreenNow(),CinemaAndSystemService.Outputs());
+            if(profile.Captions!="inherit")effSub=profile.Captions;
+        }
+        return await _cinema.PlayFilmAsync(filePath, "Auto", measureWithMpv?"mpv":"SmartCinema", effectiveResume, startFromZero, effAudio, effSub, recordFilmState: false, onStarted:RecordEpisodeStart);
+    }
+
+    internal async Task<object> PlayLocalKeyAsync(string key,string stamp,string? audio,string? sub,bool measureWithMpv=false)
+    {
+        List<TrackedTvSeries> shows;
+        lock(_lock) shows=_tracked.ToList();
+        foreach(var show in shows)
+        {
+            if(string.IsNullOrWhiteSpace(show.LocalFolder) || !Directory.Exists(show.LocalFolder))continue;
+            var ep=ScanEpisodesForSeries(show).FirstOrDefault(e=>CinemaAndSystemService.AvKey("tv",e.FilePath)==key);
+            if(ep==null)continue;
+            if(stamp=="" || CinemaAndSystemService.VideoStamp(ep.FilePath)!=stamp)break;
+            return await PlayEpisodeAsync(show.Id,ep.Code,ep.FilePath,audioLangOverride:audio,subLangOverride:sub,measureWithMpv:measureWithMpv);
+        }
+        return new {ok=false,message="Episode changed or unavailable. Refresh before playback."};
+    }
+
+    public async Task<object> PlaySelectionAsync(string seriesId, string? code, string? audio, string? sub)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return await PlayNextEpisodeAsync(seriesId);
+        TrackedTvSeries? show;
+        lock (_lock) show = _tracked.FirstOrDefault(x => x.Id == seriesId);
+        if (show == null || !Directory.Exists(show.LocalFolder))
+            return new { ok = false, message = "No local episodes found for this series." };
+        var ep = ScanEpisodesForSeries(show).FirstOrDefault(e => e.Code.Equals(code, StringComparison.OrdinalIgnoreCase));
+        if (ep == null) return new { ok = false, message = "Episode unavailable. Refresh the series." };
+        return await PlayEpisodeAsync(seriesId, ep.Code, ep.FilePath, audioLangOverride: audio, subLangOverride: sub);
     }
 
     public async Task<object> PlayNextEpisodeAsync(string seriesId)

@@ -1321,11 +1321,15 @@ public sealed partial class TasteDiscoveryAndSpaceService
         if (kind == "steamUninstall")
         {
             string appId = payload.GetProperty("steamAppId").GetString() ?? "";
-            bool backupFirst = !payload.TryGetProperty("backupFirst", out var bf) || bf.GetBoolean();
-            if (backupFirst)
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Backup-GameSaves.ps1"), null, 90000, true, "Pre-Uninstall Ludusavi Save Snapshot");
+            string dir=payload.TryGetProperty("dir",out var selected)?selected.GetString()??"":"";
+            bool Matching()=>appId.Length is >0 and <=10 && appId.All(char.IsAsciiDigit) &&
+                Directory.Exists(dir) && _hydraSvc.GetSteamLibraryData(true).ByAppId.TryGetValue(appId,out var row) &&
+                UniversalGameUpdaterService.SteamMatches(row,appId,dir);
+            if(!Matching())return new {ok=false,message="Select the installed game again. The Steam manifest and folder could not be matched."};
+            var backup=await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir,"Backup-GameSaves.ps1"),null,90000,true,"Pre-Uninstall Ludusavi Save Snapshot");
+            if(!backup.Ok || !Matching())return new {ok=false,message="Backup failed or the installation changed. Steam uninstall was cancelled."};
             _runner.LaunchDetached($"steam://uninstall/{appId}");
-            return new { ok = true, message = $"Backed up saves via Ludusavi and opened Steam Uninstall confirmation for AppID {appId}!" };
+            return new {ok=true,message=$"The backup command completed. Confirm removal of AppID {appId} in Steam and rescan afterwards."};
         }
         if (kind == "recycleDuplicateFilm")
         {
@@ -1377,11 +1381,14 @@ public sealed partial class TasteDiscoveryAndSpaceService
                 return new { ok = false, message = "Safety Guard: Folder must be a game subfolder inside one of your configured game library roots." };
 
             // Always run Ludusavi snapshot first!
-            await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Backup-GameSaves.ps1"), null, 90000, true, $"Pre-Uninstall Ludusavi Save Snapshot -> {Path.GetFileName(dir)}");
+            if(_hydraSvc.GetSteamLibraryData(true).ByDir.ContainsKey(dir.TrimEnd('\\')))
+                return new {ok=false,message="Steam manages this installation. Review it in Steam."};
+            var backup=await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Backup-GameSaves.ps1"), null, 90000, true, $"Pre-Uninstall Ludusavi Save Snapshot -> {Path.GetFileName(dir)}");
+            if(!backup.Ok)return new {ok=false,message="The backup failed. The game folder was left untouched."};
             string ps = $"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{dir.Replace("'", "''")}', 'OnlyErrorDialogs', 'SendToRecycleBin')";
             var res = await _runner.RunPsCommandAsync(ps, 45000, true, $"Send Game Folder to Recycle Bin: {dir}");
             string backupDir = Path.Combine(ProcessRunner.GameToolsDir, "SaveBackups");
-            return new { ok = res.Ok, message = res.Ok ? $"Snapshotted all saves to {backupDir} and moved '{dir}' safely to Windows Recycle Bin!" : res.Combined };
+            return new { ok = res.Ok, message = res.Ok ? $"Backup command completed ({backupDir}). Moved '{dir}' safely to Windows Recycle Bin!" : res.Combined };
         }
         return new { ok = false, message = "Unknown cleanup action." };
     }

@@ -30,7 +30,9 @@ public sealed class TransientToolProgressJob
 
 public sealed class TorrentPingGuardConfig
 {
-    public bool AutoGamePingGuardEnabled { get; set; } = true;
+    public bool AutoGamePingGuardEnabled { get; set; }
+    public int ConsentVersion {get;set;}
+    public BandwidthLease? Lease {get;set;}
     public long GameDownloadLimitBytes { get; set; } = 2L * 1024 * 1024; // 2 MB/s while gaming
     public long GameUploadLimitBytes { get; set; } = 256L * 1024;        // 256 KB/s while gaming
     public long BaselineDownloadLimitBytes { get; set; } = 0;            // 0 = unlimited
@@ -55,7 +57,7 @@ public sealed class DirectDownloadItem
     public DateTime? FinishedUtc { get; set; }
 }
 
-public sealed class DownloadsTrackerService
+public sealed partial class DownloadsTrackerService
 {
     private readonly ProcessRunner _runner;
     private readonly HydraAndSteamService _hydraSteam;
@@ -146,8 +148,6 @@ public sealed class DownloadsTrackerService
     private readonly Lock _pingGuardLock = new();
     private TorrentPingGuardConfig _pingGuardCfg = new();
     private bool _pingGuardThrottlingNow;
-    private long _preGameDownloadLimitBytes;
-    private long _preGameUploadLimitBytes;
     private string _activeGuardedGameExe = "";
     private static readonly FieldInfo? HydraJobsField = typeof(HydraParityService).GetField("_jobs", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly HashSet<string> SequentialVideoExts = new(StringComparer.OrdinalIgnoreCase) { ".mkv", ".mp4", ".avi", ".webm" };
@@ -157,14 +157,6 @@ public sealed class DownloadsTrackerService
     public bool AutoGamePingGuardEnabled
     {
         get { lock (_pingGuardLock) return _pingGuardCfg.AutoGamePingGuardEnabled; }
-        set
-        {
-            lock (_pingGuardLock)
-            {
-                _pingGuardCfg.AutoGamePingGuardEnabled = value;
-                SavePingGuardConfigLocked();
-            }
-        }
     }
 
     static DownloadsTrackerService()
@@ -183,7 +175,6 @@ public sealed class DownloadsTrackerService
     public void AttachHydraParity(HydraParityService hydraParity)
     {
         _hydraParity = hydraParity;
-        _staticHydraRef = hydraParity;
     }
 
     private void LoadHistory()
@@ -830,16 +821,6 @@ public sealed class DownloadsTrackerService
         return false;
     }
 
-    private static string GenerateQbitPbkdf2ByteArray()
-    {
-        byte[] pwBytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(24);
-        byte[] salt = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
-        string pw = Convert.ToBase64String(pwBytes);
-        byte[] dk = System.Security.Cryptography.Rfc2898DeriveBytes.Pbkdf2(
-            pw, salt, 100000, System.Security.Cryptography.HashAlgorithmName.SHA512, 64);
-        return $"\"@ByteArray({Convert.ToBase64String(salt)}:{Convert.ToBase64String(dk)})\"";
-    }
-
     public static (bool WebUiEnabled, bool NoSeedConfigured) ReadQbitIniFlags()
     {
         bool webUiLegacy = false, webUiV53 = false, hasCredsV53 = false, maxRatio0 = false, removeAct = false;
@@ -876,8 +857,13 @@ public sealed class DownloadsTrackerService
         catch { return (false, false); }
     }
 
+    internal static bool DownloadComplete(double progress,string state) =>
+        progress==1.0 && state is "uploading" or "stalledUP" or "pausedUP" or "stoppedUP" or "forcedUP" or "queuedUP";
+
     private async Task<object> ProbeLocalQbittorrentAsync()
     {
+        if (PcProfileManager.LocalOnly)
+            return new {connected=false,items=Array.Empty<object>(),reason="local-preview"};
         var (iniWebUi, iniNoSeed) = ReadQbitIniFlags();
         var ep = _userCustom?.GetRawStateSnapshot().Endpoints;
         string baseUrl = (ep?.QbittorrentUrl ?? ResolveEffectiveQbitBaseUrl()).TrimEnd('/');
@@ -905,7 +891,6 @@ public sealed class DownloadsTrackerService
                 if (doc.RootElement.ValueKind != JsonValueKind.Array)
                     return new { connected = false, items = Array.Empty<object>(), noSeedAutoRemove = PcProfileManager.Current.QbitNoSeedAutoRemove, iniWebUi, iniNoSeed };
                 var items = new List<object>();
-                var finishedHashes = new List<(string Hash, string Name, string SavePath)>();
                 foreach (var t in doc.RootElement.EnumerateArray().Take(40))
                 {
                     string hash = t.TryGetProperty("hash", out var h) ? (h.GetString() ?? "") : "";
@@ -922,11 +907,11 @@ public sealed class DownloadsTrackerService
 
                     if (!string.IsNullOrWhiteSpace(hash))
                     {
-                        if (prog < 0.999)
+                        if (prog >= 0 && prog < 1)
                         {
                             _qbitSeenInProgress[hash] = true;
                         }
-                        else if (prog >= 0.9999 && _qbitSeenInProgress.TryRemove(hash, out _) && _qbitNotifiedDone.TryAdd(hash, true))
+                        else if (DownloadComplete(prog,state) && _qbitSeenInProgress.TryRemove(hash, out _) && _qbitNotifiedDone.TryAdd(hash, true))
                         {
                             string dom = LiveEventBus.InferDomainFromPath(savePath);
                             var targets = new List<string> { "downloads", "quickhub" };
@@ -944,17 +929,11 @@ public sealed class DownloadsTrackerService
                         }
                     }
 
-                    if (PcProfileManager.Current.QbitNoSeedAutoRemove && prog >= 0.9999 && !string.IsNullOrWhiteSpace(hash))
-                    {
-                        finishedHashes.Add((hash, name, savePath));
-                        continue;
-                    }
-
                     items.Add(new
                     {
                         hash,
                         name,
-                        pct = (int)Math.Round(prog * 100),
+                        pct = prog is >=0 and <1?(int)Math.Floor(prog*100):(int)Math.Clamp(prog*100,0,100),
                         speedMbps = Math.Round(dlSpeed / (1024.0 * 1024.0), 2),
                         upSpeedMbps = Math.Round(upSpeed / (1024.0 * 1024.0), 2),
                         etaSec = (eta > 0 && eta < 8640000) ? eta : 0,
@@ -966,42 +945,9 @@ public sealed class DownloadsTrackerService
                     });
                 }
 
-                foreach (var (fh, fname, fpath) in finishedHashes)
-                {
-                    if (_qbitNotifiedDone.TryAdd(fh, true))
-                    {
-                        string dom = LiveEventBus.InferDomainFromPath(fpath);
-                        var targets = new List<string> { "downloads", "quickhub" };
-                        if (dom != "downloads") targets.Add(dom);
-                        LiveEventBus.Emit(
-                            category: "download_finished",
-                            title: $"Download Finished: {fname}",
-                            summary: $"Completed & auto-removed from seeding queue (files kept in {fpath})",
-                            severity: "success",
-                            details: new[] { $"Torrent: {fname}", $"Folder: {fpath}", "Zero-Seed auto-removed" },
-                            refreshTargets: targets,
-                            jumpTarget: LiveEventBus.BuildJumpForDomain(dom),
-                            source: "qBittorrent",
-                            soundSlot: "download_complete");
-                    }
-                    try
-                    {
-                        string qbBase = baseUrl.TrimEnd('/');
-                        using var delReq = BuildQbitPost(
-                            $"{qbBase}/api/v2/torrents/delete",
-                            new FormUrlEncodedContent(new Dictionary<string, string> { ["hashes"] = fh, ["deleteFiles"] = "false" }),
-                            qbBase);
-                        using var delResp = await LocalProbeHttp.SendAsync(delReq);
-                        if (delResp.IsSuccessStatusCode)
-                            _runner.Log("qBittorrent", $"Auto-removed finished torrent (no seeding, files kept on disk): {fname}");
-                        else
-                            _runner.Log("qBittorrent", $"Auto-remove finished torrent '{fname}' returned HTTP {(int)delResp.StatusCode} (check qBittorrent WebUI localhost auth).");
-                    }
-                    catch { }
-                }
-
+                // Refreshing the dashboard never modifies the external client's queue.
                 _lastKnownQbitBaseUrl = baseUrl.TrimEnd('/');
-                return new { connected = true, items, noSeedAutoRemove = PcProfileManager.Current.QbitNoSeedAutoRemove, iniWebUi = true, iniNoSeed, autoRemovedCount = finishedHashes.Count };
+                return new { connected = true, items, noSeedAutoRemove = PcProfileManager.Current.QbitNoSeedAutoRemove, iniWebUi = true, iniNoSeed, autoRemovedCount = 0 };
             }
             finally
             {
@@ -1018,7 +964,6 @@ public sealed class DownloadsTrackerService
     private static volatile string _lastKnownQbitBaseUrl = "";
     private static volatile string _lastKnownQbitUser = "";
     private static volatile string _lastKnownQbitPass = "";
-    private static HydraParityService? _staticHydraRef;
 
     internal static void UpdateCachedQbitCredentials(string? url, string? user, string? pass)
     {
@@ -1147,6 +1092,7 @@ public sealed class DownloadsTrackerService
 
     public static object EnableQbittorrentWebUi(bool? noSeedAutoRemoveOverride = null)
     {
+        if (PcProfileManager.LocalOnly) return new {ok=false,message="Open the desktop app to configure qBittorrent."};
         if (ActiveProcessSnapshotService.Shared.IsRunning("qbittorrent", maxAgeMs: 0))
             return new { ok = false, message = "Close qBittorrent first so it does not overwrite qBittorrent.ini on exit." };
         try
@@ -1197,60 +1143,66 @@ public sealed class DownloadsTrackerService
                 desiredPort = parsedQb.Port.ToString();
             bool applyNoSeed = noSeedAutoRemoveOverride ?? PcProfileManager.Current.QbitNoSeedAutoRemove;
 
-            if (v53)
+            if (!noSeedAutoRemoveOverride.HasValue && v53)
             {
                 // qBittorrent v5.3+ (MigrationVersion >= 12) moved WebUI settings to dedicated [WebUI] — keep CSRFProtection=true so browser pages cannot CSRF-RCE localhost!
                 Upsert("WebUI", "Enabled", "true");
                 Upsert("WebUI", "Address", "127.0.0.1");
                 if (!HasKey("WebUI", "Port=") || !string.IsNullOrWhiteSpace(_lastKnownQbitBaseUrl))
                     Upsert("WebUI", "Port", desiredPort);
-                Upsert("WebUI", "LocalHostAuth", "false");
                 Upsert("WebUI", "CSRFProtection", "true");
-                if (!HasKey("WebUI", "Username=")) Upsert("WebUI", "Username", "ucc-local");
-                if (!HasKey("WebUI", "Password_PBKDF2=") && !HasKey("WebUI", "Password="))
-                    Upsert("WebUI", "Password_PBKDF2", GenerateQbitPbkdf2ByteArray());
             }
-            else
+            else if (!noSeedAutoRemoveOverride.HasValue)
             {
                 Upsert("Preferences", "WebUI\\Enabled", "true");
                 Upsert("Preferences", "WebUI\\Address", "127.0.0.1");
                 if (!HasKey("Preferences", "WebUI\\Port=") || !string.IsNullOrWhiteSpace(_lastKnownQbitBaseUrl))
                     Upsert("Preferences", "WebUI\\Port", desiredPort);
-                Upsert("Preferences", "WebUI\\LocalHostAuth", "false");
                 Upsert("Preferences", "WebUI\\CSRFProtection", "true");
-                if (!HasKey("Preferences", "WebUI\\Password_PBKDF2=") && !HasKey("Preferences", "WebUI\\Password="))
-                {
-                    if (!HasKey("Preferences", "WebUI\\Username=")) Upsert("Preferences", "WebUI\\Username", "ucc-local");
-                    Upsert("Preferences", "WebUI\\Password_PBKDF2", GenerateQbitPbkdf2ByteArray());
-                }
             }
-            if (applyNoSeed)
+            if (noSeedAutoRemoveOverride==true)
             {
                 Upsert("BitTorrent", "Session\\GlobalMaxRatio", "0");
                 Upsert("BitTorrent", "Session\\GlobalMaxSeedingMinutes", "0");
                 Upsert("BitTorrent", "Session\\GlobalMaxInactiveSeedingMinutes", "0");
                 Upsert("BitTorrent", "Session\\ShareLimitAction", "Remove");
             }
-            else
+            else if (noSeedAutoRemoveOverride==false)
             {
                 Upsert("BitTorrent", "Session\\GlobalMaxRatio", "-1");
                 Upsert("BitTorrent", "Session\\GlobalMaxSeedingMinutes", "-1");
                 Upsert("BitTorrent", "Session\\GlobalMaxInactiveSeedingMinutes", "-1");
             }
-            File.WriteAllLines(QbitIniPath, lines, new System.Text.UTF8Encoding(false));
-            PcProfileManager.Current.QbitNoSeedAutoRemove = applyNoSeed;
-            PcProfileManager.Save(PcProfileManager.Current);
-            try { _staticHydraRef?.SyncStopSeedingFlag(applyNoSeed); } catch { }
-            return new { ok = true, noSeedAutoRemove = applyNoSeed, format = v53 ? "v5.3+[WebUI]" : "legacy[Preferences]", message = $"Configured qBittorrent localhost WebUI (127.0.0.1:{desiredPort}, {(v53 ? "v5.3 [WebUI]" : "legacy [Preferences]")}) + No-Seed Auto-Remove={(applyNoSeed ? "ON (ratio 0, keeps files)" : "OFF (normal seeding)")}. Reopen qBittorrent to apply!" };
+            string temp=QbitIniPath+".ucc-"+Guid.NewGuid().ToString("N")+".tmp";
+            string? backup=null;
+            try
+            {
+                File.WriteAllLines(temp, lines, new System.Text.UTF8Encoding(false));
+                if (ActiveProcessSnapshotService.Shared.IsRunning("qbittorrent", maxAgeMs: 0))
+                    return new {ok=false,message="qBittorrent started. No settings were changed."};
+                if (File.Exists(QbitIniPath))
+                {
+                    backup=QbitIniPath+"."+DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff",System.Globalization.CultureInfo.InvariantCulture)+".prev";
+                    File.Replace(temp,QbitIniPath,backup);
+                }
+                else File.Move(temp,QbitIniPath);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+            if (noSeedAutoRemoveOverride.HasValue)
+            {
+                PcProfileManager.Current.QbitNoSeedAutoRemove=applyNoSeed;
+                PcProfileManager.Save(PcProfileManager.Current);
+            }
+            return new {ok=true, noSeedAutoRemove=applyNoSeed, backup=Path.GetFileName(backup),format=v53?"v5.3+[WebUI]":"legacy[Preferences]",
+                message=noSeedAutoRemoveOverride.HasValue?"Updated qBittorrent share limits. WebUI settings preserved.":
+                $"Saved WebUI on 127.0.0.1:{desiredPort}. Authentication and share limits preserved. Reopen qBittorrent to apply."};
         }
         catch (Exception ex) { return new { ok = false, message = ex.Message }; }
     }
 
     public static async Task<object> ApplyQbittorrentNoSeedAsync(bool autoRemove)
     {
-        PcProfileManager.Current.QbitNoSeedAutoRemove = autoRemove;
-        PcProfileManager.Save(PcProfileManager.Current);
-        try { _staticHydraRef?.SyncStopSeedingFlag(autoRemove); } catch { }
+        if (PcProfileManager.LocalOnly) return new {ok=false,message="Open the desktop app to configure qBittorrent."};
 
         // Try live WebUI API first (works even while qBittorrent is running, and honors autoRemove=false!)
         try
@@ -1279,6 +1231,8 @@ public sealed class DownloadsTrackerService
                 () => new FormUrlEncodedContent(new Dictionary<string, string> { ["json"] = prefsJson }));
             if (resp.IsSuccessStatusCode)
             {
+                PcProfileManager.Current.QbitNoSeedAutoRemove = autoRemove;
+                PcProfileManager.Save(PcProfileManager.Current);
                 return new
                 {
                     ok = true,
@@ -1293,7 +1247,7 @@ public sealed class DownloadsTrackerService
 
         // WebUI not connected -> write INI if qBittorrent is closed (preserving requested autoRemove state!)
         if (ActiveProcessSnapshotService.IsProcessRunning("qbittorrent", maxAgeMs: 500))
-            return new { ok = false, needsClose = true, noSeedAutoRemove = autoRemove, message = "Saved preference, but qBittorrent WebUI is unreachable while running. Close qBittorrent once and click Apply so qBittorrent.ini is updated cleanly." };
+            return new { ok = false, needsClose = true, noSeedAutoRemove = autoRemove, message = "No change confirmed. qBittorrent WebUI is unreachable while running. Close qBittorrent once and click Apply so qBittorrent.ini is updated cleanly." };
 
         return EnableQbittorrentWebUi(autoRemove);
     }
@@ -1440,6 +1394,7 @@ public sealed class DownloadsTrackerService
 
     public static async Task<object> RestartQbittorrentAndEnableAsync(ProcessRunner runner)
     {
+        if (PcProfileManager.LocalOnly) return new {ok=false,message="Open the desktop app to configure qBittorrent."};
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
         string? exe = new[]
@@ -1461,7 +1416,7 @@ public sealed class DownloadsTrackerService
                 return new
                 {
                     ok = false,
-                    message = "qBittorrent is still sitting in the Windows system tray — right-click its tray icon -> Exit, then click 'Enable WebUI + No-Seed' again."
+                    message = "qBittorrent is still sitting in the Windows system tray — right-click its tray icon -> Exit, then click 'Enable WebUI' again."
                 };
             }
         }
@@ -1473,7 +1428,7 @@ public sealed class DownloadsTrackerService
         if (!string.IsNullOrEmpty(exe))
         {
             runner.LaunchDetached(exe);
-            return new { ok = true, restarted = true, message = "Restarted qBittorrent with localhost WebUI (127.0.0.1:8080) + No-Seed Auto-Remove (Ratio 0, Remove torrent, keep files)!" };
+            return new { ok = true, restarted = true, message = "Requested a restart with localhost WebUI. Share limits preserved. Check the connection status."  };
         }
         return writeRes;
     }
@@ -1637,12 +1592,9 @@ public sealed class DownloadsTrackerService
         }.FirstOrDefault(File.Exists);
 
         bool qbRunning = ActiveProcessSnapshotService.Shared.IsRunning("qbittorrent");
-        var (iniWebUi, iniNoSeed) = ReadQbitIniFlags();
+        var (iniWebUi, _) = ReadQbitIniFlags();
         if (!string.IsNullOrEmpty(qbExe) && (forceQbittorrent || qbRunning || iniWebUi || _hydraParity == null))
         {
-            if ((!iniWebUi || (enforceNoSeed && !iniNoSeed)) && !qbRunning)
-                EnableQbittorrentWebUi(enforceNoSeed);
-
             // Escape trailing backslash and quotes cleanly via ProcessStartInfo.ArgumentList (immune to CommandLineToArgvW quote escaping bugs!)
             string safeDir = targetDir.Length > 3 ? targetDir.TrimEnd('\\') : targetDir;
             string safeMag = mag.Replace("\"", "").Replace("\r", "").Replace("\n", "");
@@ -1705,6 +1657,7 @@ public sealed class DownloadsTrackerService
 
     public static object LaunchQbittorrent(ProcessRunner runner)
     {
+        if (PcProfileManager.LocalOnly) return new {ok=false,message="Launch qBittorrent from the desktop app."};
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
         string? exe = new[]
@@ -1718,11 +1671,8 @@ public sealed class DownloadsTrackerService
 
         if (!ActiveProcessSnapshotService.IsProcessRunning("qbittorrent", maxAgeMs: 500))
         {
-            // Ensure WebUI + No-Seed flags are up to date before launching!
-            var (iniWebUi, iniNoSeed) = ReadQbitIniFlags();
-            if (!iniWebUi || !iniNoSeed) EnableQbittorrentWebUi();
             runner.LaunchDetached(exe);
-            return new { ok = true, launched = true, message = "Launched qBittorrent (WebUI 127.0.0.1:8080 + No-Seed Auto-Remove active)." };
+            return new { ok = true, launched = true, message = "Requested qBittorrent. Settings preserved." };
         }
         return new { ok = true, launched = false, message = "qBittorrent is already running." };
     }
@@ -1757,54 +1707,6 @@ public sealed class DownloadsTrackerService
     // TOOL #4: QBITTORRENT DEEP WEBAPI v2 UPGRADES, MONOTORRENT FALLBACK,
     //          ONLINE GAME-PING BANDWIDTH GUARD & TRANSIENT TOOL PROGRESS
     // =========================================================================
-
-    private void LoadPingGuardConfig()
-    {
-        lock (_pingGuardLock)
-        {
-            try
-            {
-                var loaded = AtomicJsonStore.ReadJsonOrDefault(PingGuardPath, null, () => new TorrentPingGuardConfig());
-                if (loaded.GameDownloadLimitBytes < 0) loaded.GameDownloadLimitBytes = 2L * 1024 * 1024;
-                if (loaded.GameUploadLimitBytes < 0) loaded.GameUploadLimitBytes = 256L * 1024;
-                if (loaded.BaselineDownloadLimitBytes < 0) loaded.BaselineDownloadLimitBytes = 0;
-                if (loaded.BaselineUploadLimitBytes < 0) loaded.BaselineUploadLimitBytes = 0;
-                _pingGuardCfg = loaded;
-                _preGameDownloadLimitBytes = loaded.BaselineDownloadLimitBytes;
-                _preGameUploadLimitBytes = loaded.BaselineUploadLimitBytes;
-            }
-            catch
-            {
-                _pingGuardCfg = new TorrentPingGuardConfig();
-            }
-        }
-    }
-
-    private void SavePingGuardConfigLocked()
-    {
-        try
-        {
-            AtomicJsonStore.WriteJson(PingGuardPath, _pingGuardCfg, UccJson.Indented);
-        }
-        catch { }
-    }
-
-    public object GetPingGuardStatusSnapshot()
-    {
-        lock (_pingGuardLock)
-        {
-            return new
-            {
-                autoGamePingGuardEnabled = _pingGuardCfg.AutoGamePingGuardEnabled,
-                throttlingNow = _pingGuardThrottlingNow,
-                activeGameExe = _activeGuardedGameExe,
-                gameDownloadLimitBytes = _pingGuardCfg.GameDownloadLimitBytes,
-                gameUploadLimitBytes = _pingGuardCfg.GameUploadLimitBytes,
-                restoredDownloadLimitBytes = _preGameDownloadLimitBytes,
-                restoredUploadLimitBytes = _preGameUploadLimitBytes
-            };
-        }
-    }
 
     private string PrepareEffectiveQbitBaseUrl()
     {
@@ -2239,246 +2141,6 @@ public sealed class DownloadsTrackerService
         }
 
         return new { ok = false, hash = target, message = "Could not apply file priority — torrent not found in qBittorrent or MonoTorrent." };
-    }
-
-    private async Task<(bool Reachable, long DlLimit, long UlLimit)> QueryQbitCurrentSpeedLimitsAsync(string qbBase)
-    {
-        try
-        {
-            using var resp = await SendQbitGetWithAuthRetryAsync(qbBase, "/api/v2/transfer/info");
-            if (resp.IsSuccessStatusCode)
-            {
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-                var r = doc.RootElement;
-                long dl = r.TryGetProperty("dl_rate_limit", out var dEl) && dEl.ValueKind == JsonValueKind.Number ? Math.Max(0, dEl.GetInt64()) : 0;
-                long ul = r.TryGetProperty("up_rate_limit", out var uEl) && uEl.ValueKind == JsonValueKind.Number ? Math.Max(0, uEl.GetInt64()) : 0;
-                return (true, dl, ul);
-            }
-        }
-        catch { }
-        return (false, 0, 0);
-    }
-
-    private async Task<(bool Ok, int HttpCode, string Error)> ApplyQbitSpeedLimitsRawAsync(long downloadLimitBytes, long uploadLimitBytes)
-    {
-        long dl = Math.Max(0, downloadLimitBytes);
-        long ul = Math.Max(0, uploadLimitBytes);
-        string qbBase = PrepareEffectiveQbitBaseUrl();
-        try
-        {
-            using var dlResp = await SendQbitPostWithAuthRetryAsync(
-                qbBase,
-                "/api/v2/transfer/setDownloadLimit",
-                () => new FormUrlEncodedContent(new Dictionary<string, string> { ["limit"] = dl.ToString(CultureInfo.InvariantCulture) }));
-            using var ulResp = await SendQbitPostWithAuthRetryAsync(
-                qbBase,
-                "/api/v2/transfer/setUploadLimit",
-                () => new FormUrlEncodedContent(new Dictionary<string, string> { ["limit"] = ul.ToString(CultureInfo.InvariantCulture) }));
-
-            bool ok = dlResp.IsSuccessStatusCode && ulResp.IsSuccessStatusCode;
-            return (ok, (int)(!dlResp.IsSuccessStatusCode ? dlResp.StatusCode : ulResp.StatusCode), "");
-        }
-        catch (Exception ex)
-        {
-            return (false, 0, ex.Message);
-        }
-    }
-
-    /// <summary>
-    /// Sets global torrent download &amp; upload speed limits in bytes/sec (0 = unlimited) via qBittorrent WebAPI v2.
-    /// </summary>
-    public async Task<object> SetGlobalTorrentSpeedLimitsAsync(long downloadLimitBytes, long uploadLimitBytes)
-    {
-        long dl = Math.Max(0, downloadLimitBytes);
-        long ul = Math.Max(0, uploadLimitBytes);
-
-        lock (_pingGuardLock)
-        {
-            if (!_pingGuardThrottlingNow)
-            {
-                _preGameDownloadLimitBytes = dl;
-                _preGameUploadLimitBytes = ul;
-                _pingGuardCfg.BaselineDownloadLimitBytes = dl;
-                _pingGuardCfg.BaselineUploadLimitBytes = ul;
-                SavePingGuardConfigLocked();
-            }
-        }
-
-        var (ok, code, err) = await ApplyQbitSpeedLimitsRawAsync(dl, ul);
-        string dlLabel = dl <= 0 ? "Unlimited" : $"{dl / (1024.0 * 1024.0):0.00} MB/s";
-        string ulLabel = ul <= 0 ? "Unlimited" : $"{ul / 1024.0:0.0} KB/s";
-
-        return new
-        {
-            ok,
-            downloadLimitBytes = dl,
-            uploadLimitBytes = ul,
-            pingGuard = GetPingGuardStatusSnapshot(),
-            message = ok
-                ? $"Applied qBittorrent speed limits: Down {dlLabel} • Up {ulLabel}."
-                : (string.IsNullOrEmpty(err)
-                    ? $"qBittorrent WebUI returned HTTP {code} (saved baseline limits locally)."
-                    : $"qBittorrent WebUI not currently reachable (saved baseline Down {dlLabel} / Up {ulLabel}).")
-        };
-    }
-
-    /// <summary>
-    /// Automatic Online Game-Ping Bandwidth Guard: caps torrent bandwidth (default 2 MB/s down, 256 KB/s up)
-    /// while a 3D game is active and restores the user's previous limit (or 0 = unlimited) on game exit.
-    /// </summary>
-    public async Task<object> NotifyGameActivityForBandwidthGuardAsync(bool isGameActive, string? activeExe)
-    {
-        bool guardEnabled;
-        bool alreadyThrottling;
-        long guardDl, guardUl, restoreDl, restoreUl;
-
-        lock (_pingGuardLock)
-        {
-            guardEnabled = _pingGuardCfg.AutoGamePingGuardEnabled;
-            alreadyThrottling = _pingGuardThrottlingNow;
-            guardDl = _pingGuardCfg.GameDownloadLimitBytes;
-            guardUl = _pingGuardCfg.GameUploadLimitBytes;
-            restoreDl = _preGameDownloadLimitBytes;
-            restoreUl = _preGameUploadLimitBytes;
-        }
-
-        if (isGameActive)
-        {
-            if (!guardEnabled)
-            {
-                return new
-                {
-                    ok = true,
-                    throttled = false,
-                    autoGamePingGuardEnabled = false,
-                    pingGuard = GetPingGuardStatusSnapshot(),
-                    message = "Online Game-Ping Bandwidth Guard is disabled."
-                };
-            }
-
-            if (!alreadyThrottling)
-            {
-                string qbBase = PrepareEffectiveQbitBaseUrl();
-                var liveLimits = await QueryQbitCurrentSpeedLimitsAsync(qbBase);
-                lock (_pingGuardLock)
-                {
-                    if (liveLimits.Reachable && !(liveLimits.DlLimit == guardDl && liveLimits.UlLimit == guardUl))
-                    {
-                        _preGameDownloadLimitBytes = liveLimits.DlLimit;
-                        _preGameUploadLimitBytes = liveLimits.UlLimit;
-                        _pingGuardCfg.BaselineDownloadLimitBytes = liveLimits.DlLimit;
-                        _pingGuardCfg.BaselineUploadLimitBytes = liveLimits.UlLimit;
-                        SavePingGuardConfigLocked();
-                    }
-                    else
-                    {
-                        _preGameDownloadLimitBytes = _pingGuardCfg.BaselineDownloadLimitBytes;
-                        _preGameUploadLimitBytes = _pingGuardCfg.BaselineUploadLimitBytes;
-                    }
-                    _pingGuardThrottlingNow = true;
-                    _activeGuardedGameExe = activeExe ?? "";
-                }
-            }
-            else
-            {
-                lock (_pingGuardLock)
-                {
-                    if (!string.IsNullOrWhiteSpace(activeExe))
-                        _activeGuardedGameExe = activeExe;
-                }
-            }
-
-            var applied = await ApplyQbitSpeedLimitsRawAsync(guardDl, guardUl);
-            if (applied.Ok)
-                _runner.Log("Game Ping Guard", $"Active 3D game '{activeExe ?? "Game"}' -> capped qBittorrent to {guardDl / (1024.0 * 1024.0):0.0} MB/s down / {guardUl / 1024.0:0.0} KB/s up.");
-
-            return new
-            {
-                ok = true,
-                qbitApplied = applied.Ok,
-                throttled = true,
-                activeExe = activeExe ?? "",
-                downloadLimitBytes = guardDl,
-                uploadLimitBytes = guardUl,
-                pingGuard = GetPingGuardStatusSnapshot(),
-                message = $"Game-Ping Bandwidth Guard ENGAGED for '{(string.IsNullOrWhiteSpace(activeExe) ? "Active Game" : activeExe)}' ({guardDl / (1024.0 * 1024.0):0.0} MB/s down, {guardUl / 1024.0:0.0} KB/s up)."
-            };
-        }
-
-        // Game exited -> restore previous limits if we were throttling
-        if (alreadyThrottling)
-        {
-            lock (_pingGuardLock)
-            {
-                restoreDl = _preGameDownloadLimitBytes;
-                restoreUl = _preGameUploadLimitBytes;
-                _pingGuardThrottlingNow = false;
-                _activeGuardedGameExe = "";
-            }
-            var restored = await ApplyQbitSpeedLimitsRawAsync(restoreDl, restoreUl);
-            if (restored.Ok)
-                _runner.Log("Game Ping Guard", $"Game exited -> restored qBittorrent limits (Down={(restoreDl == 0 ? "Unlimited" : $"{restoreDl / (1024.0 * 1024.0):0.00} MB/s")}, Up={(restoreUl == 0 ? "Unlimited" : $"{restoreUl / 1024.0:0.0} KB/s")}).");
-
-            return new
-            {
-                ok = true,
-                qbitApplied = restored.Ok,
-                throttled = false,
-                restoredDownloadLimitBytes = restoreDl,
-                restoredUploadLimitBytes = restoreUl,
-                pingGuard = GetPingGuardStatusSnapshot(),
-                message = "Game exited — restored full torrent speed limits."
-            };
-        }
-
-        return new
-        {
-            ok = true,
-            throttled = false,
-            pingGuard = GetPingGuardStatusSnapshot(),
-            message = "No active Game-Ping throttle needed restoration."
-        };
-    }
-
-    public async Task<object> ConfigureGamePingGuardAsync(
-        bool? enabled = null,
-        long? gameDownloadLimitBytes = null,
-        long? gameUploadLimitBytes = null,
-        bool? isGameActive = null,
-        string? activeExe = null)
-    {
-        bool becameDisabledWhileThrottling = false;
-        lock (_pingGuardLock)
-        {
-            if (enabled.HasValue)
-            {
-                if (!enabled.Value && _pingGuardThrottlingNow)
-                    becameDisabledWhileThrottling = true;
-                _pingGuardCfg.AutoGamePingGuardEnabled = enabled.Value;
-            }
-            if (gameDownloadLimitBytes is >= 0)
-                _pingGuardCfg.GameDownloadLimitBytes = gameDownloadLimitBytes.Value;
-            if (gameUploadLimitBytes is >= 0)
-                _pingGuardCfg.GameUploadLimitBytes = gameUploadLimitBytes.Value;
-            SavePingGuardConfigLocked();
-        }
-
-        if (becameDisabledWhileThrottling)
-            return await NotifyGameActivityForBandwidthGuardAsync(false, null);
-
-        if (isGameActive.HasValue)
-            return await NotifyGameActivityForBandwidthGuardAsync(isGameActive.Value, activeExe);
-
-        bool nowEnabled = AutoGamePingGuardEnabled;
-        return new
-        {
-            ok = true,
-            autoGamePingGuardEnabled = nowEnabled,
-            pingGuard = GetPingGuardStatusSnapshot(),
-            message = nowEnabled
-                ? "Automatic Online Game-Ping Bandwidth Guard ENABLED."
-                : "Automatic Online Game-Ping Bandwidth Guard DISABLED."
-        };
     }
 
     /// <summary>

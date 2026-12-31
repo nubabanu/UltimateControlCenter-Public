@@ -390,16 +390,18 @@ public sealed class FullScreenControlService
             }
 
             var sdrInfo = new DC_SDR_GET { header = new DC_HDR { type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, size = Marshal.SizeOf<DC_SDR_GET>(), luid = p.Luid, id = p.TargetId } };
-            int sdrNits = DisplayConfigGetDeviceInfo(ref sdrInfo) == 0 && sdrInfo.level > 0
+            int? sdrNits = DisplayConfigGetDeviceInfo(ref sdrInfo) == 0 && sdrInfo.level > 0
                 ? SdrWhiteLevelUnitsToNits(sdrInfo.level)
-                : 80;
+                : null;
 
-            bool hdrSupported = false, hdrEnabled = false, acmSupported = false, acmEnabled = false;
+            bool? hdrSupported=null,hdrEnabled=null,hdrPreference=null,acmSupported=null,acmEnabled=null,wideActive=null;
             var c2 = new DC_COLOR2 { header = new DC_HDR { type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, size = Marshal.SizeOf<DC_COLOR2>(), luid = p.Luid, id = p.TargetId } };
             if (DisplayConfigGetColor2(ref c2) == 0)
             {
                 hdrSupported = (c2.value & 0x10) != 0;
-                hdrEnabled = (c2.value & 0x20) != 0;
+                hdrPreference = (c2.value & 0x20) != 0;
+                hdrEnabled = NativeDisplaySwitchHelper.IsHdrMode((uint)c2.activeColorMode);
+                if(hdrEnabled.HasValue)wideActive=c2.activeColorMode==1;
                 acmSupported = (c2.value & 0x40) != 0;
                 acmEnabled = (c2.value & 0x80) != 0;
             }
@@ -409,7 +411,7 @@ public sealed class FullScreenControlService
                 if (DisplayConfigGetColor1(ref c1) == 0)
                 {
                     hdrSupported = (c1.value & 0x1) != 0;
-                    hdrEnabled = (c1.value & 0x2) != 0;
+                    hdrEnabled=(c1.value&2)==0?false:(c1.value&4)!=0?null:true;
                 }
             }
 
@@ -427,7 +429,7 @@ public sealed class FullScreenControlService
                 dpiOptions,
                 sdrWhiteNits = sdrNits,
                 hdrSupported,
-                hdrEnabled,
+                hdrEnabled, hdrPreference, wideActive,
                 acmSupported,
                 acmEnabled,
                 icmSubKey = regSubKey,
@@ -497,13 +499,16 @@ public sealed class FullScreenControlService
             finalValue = 1
         };
         int rc = DisplayConfigSetDeviceInfo(ref req);
+        var actual=new DC_SDR_GET { header = new DC_HDR { type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size = Marshal.SizeOf<DC_SDR_GET>(), luid = target.Luid, id = target.TargetId } };
+        int? applied=DisplayConfigGetDeviceInfo(ref actual)==0 && actual.level>0?SdrWhiteLevelUnitsToNits(actual.level):null;
+        bool verified=rc==0 && applied==SdrWhiteLevelUnitsToNits(units);
         return new
         {
-            ok = rc == 0,
-            sdrWhiteNits = SdrWhiteLevelUnitsToNits(units),
-            message = rc == 0
-                ? $"Set SDR Content Brightness on {target.FriendlyName} to {SdrWhiteLevelUnitsToNits(units)} nits."
-                : $"Windows refused SDR white level update on {target.FriendlyName} (rc={rc} — ensure HDR is ON)."
+            ok=verified,
+            sdrWhiteNits=applied,
+            message=verified?$"Windows reports SDR content white at {applied} nits on {target.FriendlyName}.":
+                $"Windows did not confirm the requested SDR white level on {target.FriendlyName}. Check HDR status."
         };
     }
 
@@ -517,13 +522,15 @@ public sealed class FullScreenControlService
             value = enabled ? 1u : 0u
         };
         int rc = DisplayConfigSetState(ref req);
+        var actual = new DC_COLOR2 { header = new DC_HDR { type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+            size = Marshal.SizeOf<DC_COLOR2>(), luid = target.Luid, id = target.TargetId } };
+        bool? preference=DisplayConfigGetColor2(ref actual)==0?(actual.value&0x80)!=0:null;
+        bool verified=rc==0 && preference==enabled;
         return new
         {
-            ok = rc == 0,
-            acmEnabled = enabled,
-            message = rc == 0
-                ? $"Windows Auto Color Management (ACM) {(enabled ? "enabled" : "disabled")} on {target.FriendlyName}."
-                : $"ACM toggle unavailable on {target.FriendlyName} (rc={rc}; requires SDR + Windows 11 24H2+)."
+            ok=verified,acmEnabled=preference,
+            message = verified ? $"Windows confirmed the wide color preference on {target.FriendlyName}." :
+                $"Windows did not confirm the wide color preference on {target.FriendlyName}."
         };
     }
 
@@ -774,15 +781,23 @@ public sealed class FullScreenControlService
     }
 
     // ==================== #7 GLOBAL VRR, SCREEN SLEEP TIMEOUT & OLED BLACK WALLPAPER ====================
+    internal static bool? VrrPreference(string? global)
+    {
+        if(string.IsNullOrEmpty(global))return null;
+        var flags=global.Split(';',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)
+            .Where(s=>s.StartsWith("VRROptimizeEnable=",StringComparison.OrdinalIgnoreCase))
+            .Select(s=>s["VRROptimizeEnable=".Length..]).Distinct().ToList();
+        return flags.Count==1 ? flags[0] switch {"1"=>true,"0"=>false,_=>(bool?)null} : null;
+    }
+
     public async Task<object> GetVrrPowerWallpaperStatusAsync()
     {
-        bool vrrEnabled = true;
+        bool? vrrEnabled = null;
         try
         {
             using var rk = Registry.CurrentUser.OpenSubKey(DxPrefsPath);
             string global = rk?.GetValue("DirectXUserGlobalSettings") as string ?? "";
-            if (Regex.IsMatch(global, @"(^|;)VRROptimizeEnable=0(;|$)", RegexOptions.IgnoreCase))
-                vrrEnabled = false;
+            vrrEnabled=VrrPreference(global);
         }
         catch { }
 
@@ -818,7 +833,9 @@ public sealed class FullScreenControlService
             string cur = rk.GetValue("DirectXUserGlobalSettings") as string ?? "";
             string next = UpdateDirectXGlobalFlag(cur, "VRROptimizeEnable", enabled ? "1" : "0");
             rk.SetValue("DirectXUserGlobalSettings", next, RegistryValueKind.String);
-            return new { ok = true, vrrEnabled = enabled, message = $"Global Windows VRR (FreeSync / G-Sync optimization) turned {(enabled ? "ON" : "OFF")}. Media players stay locked at native Hz." };
+            var value=VrrPreference(rk.GetValue("DirectXUserGlobalSettings") as string);
+            return new { ok = value==enabled, vrrEnabled = value, message = value==enabled ?
+                "Windows VRR preference verified. Check active VRR in the display's own menu." : "Windows did not confirm the VRR preference." };
         }
         catch (Exception ex)
         {

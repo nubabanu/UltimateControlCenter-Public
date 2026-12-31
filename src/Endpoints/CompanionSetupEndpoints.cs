@@ -37,14 +37,7 @@ public static class CompanionSetupEndpoints
         });
 
         app.MapPost("/api/setup/update-installed", (JsonElement body, CompanionSetupService setup) =>
-        {
-            var ids = new List<string>();
-            if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("ids", out var arr) && arr.ValueKind == JsonValueKind.Array)
-                foreach (var el in arr.EnumerateArray()) if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString())) ids.Add(el.GetString()!);
-            else if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idEl.GetString()))
-                ids.Add(idEl.GetString()!);
-            return Results.Json(setup.StartUpdateInstalled(ids.Count > 0 ? ids : null));
-        });
+            Results.Json(setup.StartUpdateInstalled(CompanionReview.Approvals(body))));
 
         app.MapPost("/api/setup/uninstall", async (JsonElement body, CompanionSetupService setup) =>
         {
@@ -91,7 +84,7 @@ public static class CompanionSetupEndpoints
             CollectionsAndMusicDlService musicDl) =>
         {
             string action = body.TryGetProperty("action", out var aEl) ? (aEl.GetString() ?? "") : "";
-            return Results.Json(await setup.RunReadinessAutoFixAsync(action, ai, overlay, musicDl));
+            return Results.Json(await setup.RunReadinessAutoFixAsync(action, ai, overlay, musicDl, body));
         });
 
         app.MapPost("/api/setup/mpv-tier", async (JsonElement body, CompanionSetupService setup) =>
@@ -107,9 +100,8 @@ public static class CompanionSetupEndpoints
             AiAssistantService ai,
             UniversalAutoOptimizerService autoOpt) =>
         {
-            bool includeMods = body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("includeModsAndHdr", out var mEl) || mEl.GetBoolean();
-            bool includeOpt = body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("includePcAutoOptimize", out var oEl) || oEl.GetBoolean();
-            return Results.Json(await setup.RunFriendOneClickSetupAsync(includeMods, includeOpt, ai, autoOpt));
+            bool Chosen(string key)=>body.ValueKind==JsonValueKind.Object && body.TryGetProperty(key,out var item) && item.ValueKind==JsonValueKind.True;
+            return Results.Json(await setup.RunFriendOneClickSetupAsync(Chosen("includeModsAndHdr"),Chosen("includePcAutoOptimize"),ai,autoOpt,Chosen("includeAi")));
         });
 
         // All-PC Windows Software Updater (winget upgrade across every installed program on the PC)
@@ -124,25 +116,8 @@ public static class CompanionSetupEndpoints
 
         app.MapPost("/api/setup/system-updates/apply", async (JsonElement body, CompanionSetupService setup) =>
         {
-            var ids = new List<string>();
-            bool includeRunning = false;
-            if (body.ValueKind == JsonValueKind.Object)
-            {
-                if (body.TryGetProperty("ids", out var arr) && arr.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var el in arr.EnumerateArray())
-                        if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
-                            ids.Add(el.GetString()!);
-                }
-                else if (body.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idEl.GetString()))
-                {
-                    ids.Add(idEl.GetString()!);
-                }
-
-                if (body.TryGetProperty("includeRunning", out var ir) && ir.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                    includeRunning = ir.GetBoolean();
-            }
-            return Results.Json(await setup.StartSystemWingetUpdateJobAsync(ids.Count > 0 ? ids : null, includeRunning));
+            bool includeRunning = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("includeRunning", out var ir) && ir.ValueKind == JsonValueKind.True;
+            return Results.Json(await setup.StartSystemWingetUpdateJobAsync(CompanionReview.Approvals(body), includeRunning));
         });
 
         app.MapPost("/api/setup/system-updates/cancel", (CompanionSetupService setup) =>

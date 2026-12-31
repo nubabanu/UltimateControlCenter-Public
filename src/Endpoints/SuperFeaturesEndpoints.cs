@@ -336,7 +336,8 @@ public static class SuperFeaturesEndpoints
             bool enabled = body.TryGetProperty("enabled", out var e) && e.GetBoolean();
             bool regen = body.TryGetProperty("regeneratePin", out var r) && r.GetBoolean();
             int? port = body.TryGetProperty("port", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetInt32() : null;
-            return Results.Json(await autoAud.ConfigureLanRemoteAsync(enabled, regen, port));
+            bool boot = body.TryGetProperty("startWithUcc",out var opt) && opt.ValueKind==JsonValueKind.True;
+            return Results.Json(await autoAud.ConfigureLanRemoteAsync(enabled, regen, port, boot));
         });
 
         // 10. v6.1 Ultimate Per-Game Adaptive Tuning Engine (Hardware Tier, VRAM Writer, CapFrameX 1% Lows, Zero-Blur & QoL)

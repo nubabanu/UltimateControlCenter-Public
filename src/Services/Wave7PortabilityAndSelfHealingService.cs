@@ -12,11 +12,12 @@ namespace UltimateControlCenter.Services;
 
 public sealed class Wave7StudioConfig
 {
-    public bool AutoHealPathsOnBoot { get; set; } = true;
-    public bool AutoSyncLudusaviConfig { get; set; } = true;
-    public bool AutoBindDualPinkMicsInApo { get; set; } = true;
-    public bool AutoUnloadAiVramOnGameLaunch { get; set; } = true;
-    public bool FullStopLlamaSubprocessOnGameLaunch { get; set; } = true;
+    public int StartupChoicesVersion { get; set; }
+    public bool AutoHealPathsOnBoot { get; set; }
+    public bool AutoSyncLudusaviConfig { get; set; }
+    public bool AutoBindDualPinkMicsInApo { get; set; }
+    public bool AutoUnloadAiVramOnGameLaunch { get; set; }
+    public bool FullStopLlamaSubprocessOnGameLaunch { get; set; }
     public bool NvmeThermalWatchdogEnabled { get; set; } = true;
     public double NvmeThermalAlertThresholdC { get; set; } = 70.0;
     public Dictionary<string, string> PerDeviceApoIncludes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -101,6 +102,9 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
 
     private CancellationTokenSource? _watchdogCts;
     private bool _prevGameActive;
+    private bool _gameObserved;
+    private AiAssistantService? _ownedChat;
+    public void AttachOwnedChat(AiAssistantService chat)=>_ownedChat=chat;
     private DateTime _lastThermalAlertUtc = DateTime.MinValue;
     private DateTime _lastVramUnloadUtc = DateTime.MinValue;
     private int _vramUnloadsSessionCount;
@@ -152,7 +156,13 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
             if (File.Exists(_cfgPath))
             {
                 var loaded = JsonSerializer.Deserialize<Wave7StudioConfig>(File.ReadAllText(_cfgPath), JsonOpts);
-                if (loaded != null) return loaded;
+                if (loaded != null)
+                {
+                    if (loaded.StartupChoicesVersion < 11)
+                        loaded.AutoHealPathsOnBoot=loaded.AutoSyncLudusaviConfig=loaded.AutoBindDualPinkMicsInApo=
+                            loaded.AutoUnloadAiVramOnGameLaunch=loaded.FullStopLlamaSubprocessOnGameLaunch=false;
+                    return loaded;
+                }
             }
         }
         catch { }
@@ -217,18 +227,19 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
         bool isGameNow = overlaySnap?.IsGameActive ?? false;
         string activeApp = overlaySnap?.ActiveApp ?? "3D Game";
         string? activeExe = overlaySnap?.ActiveExe;
-        if (isGameNow != _prevGameActive && _dlTracker != null)
+        if (_dlTracker != null && (_gameObserved && isGameNow!=_prevGameActive || !isGameNow && _dlTracker.RetryGameLimits))
         {
             try { await _dlTracker.NotifyGameActivityForBandwidthGuardAsync(isGameNow, activeExe); } catch { }
         }
-        if (snap.AutoUnloadAiVramOnGameLaunch && isGameNow && !_prevGameActive)
+        if (_gameObserved && snap.AutoUnloadAiVramOnGameLaunch && isGameNow && !_prevGameActive)
         {
             if ((DateTime.UtcNow - _lastVramUnloadUtc).TotalSeconds > 10)
             {
-                await UnloadAllLocalAiVramImmediatelyAsync($"3D Game Launched ({activeApp})", emitToast: true);
+                await UnloadAllLocalAiVramImmediatelyAsync($"Game started ({activeApp})", emitToast:true, onGame:true);
             }
         }
         _prevGameActive = isGameNow;
+        _gameObserved = true;
 
         // 2. Zero-Admin NVMe Thermal Watchdog (every ~60s, never wakes sleeping mechanical HDDs)
         if (snap.NvmeThermalWatchdogEnabled && (DateTime.UtcNow - _lastThermalAlertUtc).TotalSeconds >= 60)
@@ -351,6 +362,7 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
     {
         lock (_lock)
         {
+            _cfg.StartupChoicesVersion=11;
             if (body.TryGetProperty("autoHealPathsOnBoot", out var ah) && ah.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _cfg.AutoHealPathsOnBoot = ah.GetBoolean();
             if (body.TryGetProperty("autoSyncLudusaviConfig", out var al) && al.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -1354,137 +1366,27 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
             Math.Round(weightsGb + vulkanRuntimeOverhead + kv16k, 2));
     }
 
-    public async Task<object> UnloadAllLocalAiVramImmediatelyAsync(string reason = "Manual VRAM Free", bool emitToast = true)
+    public Task<object> UnloadAllLocalAiVramImmediatelyAsync(string reason="Manual",bool emitToast=true,bool onGame=false)
     {
-        var actions = new List<string>();
-        bool fullStop;
-        lock (_lock) fullStop = _cfg.FullStopLlamaSubprocessOnGameLaunch;
-
-        // 1. Call llama-server Router Mode /models/unload on ports 8080 and 18080
-        foreach (int port in new[] { 8080, 18080 })
+        bool includeChat;
+        lock(_lock)includeChat=!onGame || _cfg.FullStopLlamaSubprocessOnGameLaunch;
+        var stopped=new List<string>();
+        if(!PcProfileManager.LocalOnly)
         {
-            try
-            {
-                using var mResp = await LocalProbeHttp.GetAsync($"http://127.0.0.1:{port}/models");
-                if (mResp.IsSuccessStatusCode)
-                {
-                    using var doc = JsonDocument.Parse(await mResp.Content.ReadAsStringAsync());
-                    if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var item in dataArr.EnumerateArray())
-                        {
-                            string id = item.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
-                            if (string.IsNullOrEmpty(id)) continue;
-                            using var req = new StringContent(JsonSerializer.Serialize(new { model = id }), Encoding.UTF8, "application/json");
-                            using var _ = await LocalProbeHttp.PostAsync($"http://127.0.0.1:{port}/models/unload", req);
-                            actions.Add($"Unloaded '{id}' on llama-server :{port}");
-                        }
-                    }
-                }
-            }
-            catch { }
+            if(includeChat && _ownedChat?.TryParkOwnedIdleChat(onGame)==true)stopped.Add("local chat");
+            if(MobileRemoteAndVoiceAlertsService.TryParkOwnedWhisper())stopped.Add("dictation");
         }
-
-        // 2. Evict any loaded Ollama models from VRAM via keep_alive: 0
-        try
-        {
-            using var psResp = await LocalProbeHttp.GetAsync("http://127.0.0.1:11434/api/ps");
-            if (psResp.IsSuccessStatusCode)
-            {
-                using var doc = JsonDocument.Parse(await psResp.Content.ReadAsStringAsync());
-                if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var m in arr.EnumerateArray())
-                    {
-                        string name = m.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
-                        if (string.IsNullOrEmpty(name)) continue;
-                        using var body = new StringContent(JsonSerializer.Serialize(new { model = name, keep_alive = 0 }), Encoding.UTF8, "application/json");
-                        using var _ = await LocalProbeHttp.PostAsync("http://127.0.0.1:11434/api/generate", body);
-                        actions.Add($"Evicted Ollama '{name}' from GPU VRAM");
-                    }
-                }
-            }
-        }
-        catch { }
-
-        // 2b. Evict AMD Lemonade Server GPU VRAM across both :13305 and :8000
-        foreach (int lemPort in new[] { 13305, 8000 })
-        {
-            try
-            {
-                using var emptyJson = new StringContent("{}", Encoding.UTF8, "application/json");
-                using var lemResp = await LocalProbeHttp.PostAsync($"http://127.0.0.1:{lemPort}/api/v1/unload", emptyJson);
-                if (lemResp.IsSuccessStatusCode)
-                    actions.Add($"Unloaded AMD Lemonade models on :{lemPort}");
-            }
-            catch { }
-        }
-
-        // 2c. Immediately terminate any warm whisper-server.exe loopback daemon to free resident STT memory/VRAM
-        try
-        {
-            int stoppedWhisper = MobileRemoteAndVoiceAlertsService.StopWarmWhisperServerStatic(reason);
-            if (stoppedWhisper > 0)
-                actions.Add("Parked warm whisper-server daemon (:18179)");
-            else if (!PcProfileManager.PortableIsolatedMode)
-            {
-                foreach (var wp in Process.GetProcessesByName("whisper-server"))
-                {
-                    try
-                    {
-                        int wpid = wp.Id;
-                        wp.Kill(entireProcessTree: true);
-                        actions.Add($"Parked whisper-server (PID {wpid})");
-                    }
-                    catch { }
-                    finally { try { wp.Dispose(); } catch { } }
-                }
-            }
-        }
-        catch { }
-
-        // 3. Optionally terminate resident llama-server process to release the final ~450 MB Vulkan context handle
-        if (fullStop && !PcProfileManager.PortableIsolatedMode)
-        {
-            foreach (var proc in Process.GetProcessesByName("llama-server"))
-            {
-                try
-                {
-                    int pid = proc.Id;
-                    proc.Kill(entireProcessTree: true);
-                    actions.Add($"Parked llama-server (PID {pid}) -> 0 MB Vulkan VRAM");
-                }
-                catch { }
-                finally { try { proc.Dispose(); } catch { } }
-            }
-        }
-
-        _lastVramUnloadUtc = DateTime.UtcNow;
-        if (actions.Count > 0)
+        _lastVramUnloadUtc=DateTime.UtcNow;
+        string message=stopped.Count>0?"Stopped idle UCC helpers · "+string.Join(", ",stopped):
+            "No idle UCC helper was stopped. Active requests and other applications are unchanged.";
+        _lastVramUnloadNote=$"{DateTime.Now:HH:mm:ss} · {reason} · {message}";
+        if(stopped.Count>0)
         {
             Interlocked.Increment(ref _vramUnloadsSessionCount);
-            _lastVramUnloadNote = $"{DateTime.Now:HH:mm:ss} ({reason}): {string.Join(" • ", actions)}";
-            if (emitToast)
-            {
-                LiveEventBus.Emit(
-                    category: "vram_unloaded",
-                    title: "Freed 100% Local AI GPU VRAM for Gaming",
-                    summary: $"{reason} -> {string.Join(" • ", actions)} (Copilot seamlessly routed to Zero-VRAM Cloud Turbo).",
-                    severity: "success",
-                    afterValue: "0 MB Local AI VRAM",
-                    source: "AI VRAM Guard");
-            }
+            if(emitToast)LiveEventBus.Emit(category:"vram_unloaded",title:"Idle UCC models stopped",
+                summary:message,severity:"success",source:"AI memory");
         }
-
-        return new Dictionary<string, object?>
-        {
-            ["ok"] = true,
-            ["freedAny"] = actions.Count > 0,
-            ["actions"] = actions,
-            ["message"] = actions.Count > 0
-                ? $"Freed Local AI GPU VRAM ({string.Join(", ", actions)})!"
-                : "0 MB Local AI GPU VRAM is currently allocated — 100% of VRAM is already free for games."
-        };
+        return Task.FromResult<object>(new {ok=true,freedAny=stopped.Count>0,actions=stopped,message});
     }
 
     // =========================================================================
@@ -1776,6 +1678,8 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
 
         try
         {
+            if (!emitToast && File.Exists(yamlPath))
+                return new Dictionary<string, object?> { ["ok"] = true, ["message"] = "Existing Ludusavi settings preserved." };
             if (File.Exists(yamlPath) && !File.Exists(yamlPath + ".ucc.bak"))
                 File.Copy(yamlPath, yamlPath + ".ucc.bak", overwrite: false);
             File.WriteAllText(yamlPath, sb.ToString(), new UTF8Encoding(false));

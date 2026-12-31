@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -9,10 +10,76 @@ using UltimateControlCenter.Services;
 
 namespace UltimateControlCenter.Endpoints;
 
+public sealed record LibraryPlayRequest(string Kind, string Id, string? EpisodeCode = null,
+    string? SubLang = null, string? AudioLang = null, string? SecondarySubLang = null, string? ExperienceKey = null, string? Stamp = null, bool MeasureWithMpv=false);
+
 public static class LibraryAndModsEndpoints
 {
     public static void MapLibraryAndModsEndpoints(this IEndpointRouteBuilder app)
     {
+        // Play resolves the current catalog entry by ID. An install, a persistent
+        // tuning recipe or an arbitrary path is never implicit in this action.
+        app.MapPost("/api/library/play", async (LibraryPlayRequest req, GamesCoopAndOverlaysService games,
+            CinemaAndSystemService cinema, TvSeriesService series) =>
+        {
+            bool Changed(string path) => req.ExperienceKey!=null &&
+                (string.IsNullOrWhiteSpace(req.Stamp) || CinemaAndSystemService.AvKey(req.Kind,path)!=req.ExperienceKey ||
+                 (req.Kind=="film"?CinemaAndSystemService.VideoStamp(path):CinemaAndSystemService.ContentStamp(path))!=req.Stamp);
+            if (string.IsNullOrWhiteSpace(req.Id))
+                return Results.Json(new { ok = false, message = "Choose a library entry." });
+            if (req.Kind == "game")
+            {
+                var game = games.GetAllGames().FirstOrDefault(g => g["id"]?.ToString() == req.Id);
+                if (game == null || game["isInstalled"]?.GetValue<bool>() != true)
+                    return Results.Json(new { ok = false, message = "No installed match. Refresh Games or choose Install." });
+                if(Changed(game["exe"]?.ToString()??""))return Results.Json(new {ok=false,message="Game changed. Refresh first."});
+                return Results.Json(await games.ExecuteGameActionAsync("launch", JsonSerializer.SerializeToElement(game)));
+            }
+            if (req.Kind == "film")
+            {
+                var film = cinema.GetFilms().FirstOrDefault(f => f.Id == req.Id);
+                if (film == null)
+                    return Results.Json(new { ok = false, message = "Refresh Movies and choose a local film." });
+                if(Changed(film.FilePath))return Results.Json(new {ok=false,message="Film changed. Refresh first."});
+                return Results.Json(await cinema.PlayFilmAsync(film.FilePath, player:req.MeasureWithMpv?"mpv":"SmartCinema",audioLangOverride: req.AudioLang,
+                    subLangOverride: req.SubLang, secondarySubOverride: req.SecondarySubLang));
+            }
+            if (req.Kind=="tv" && req.ExperienceKey!=null)
+                return Results.Json(await series.PlayLocalKeyAsync(req.ExperienceKey,req.Stamp??"",req.AudioLang,req.SubLang,req.MeasureWithMpv));
+            if (req.Kind == "tv")
+                return Results.Json(await series.PlaySelectionAsync(req.Id, req.EpisodeCode, req.AudioLang, req.SubLang));
+            return Results.Json(new { ok = false, message = "Unknown library." });
+        });
+
+        app.ServiceProvider.GetRequiredService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>().ApplicationStopping.Register(
+            ()=>CinemaAndSystemService.CloseLocalMusicAsync().GetAwaiter().GetResult());
+        app.MapPost("/api/experience/music-transport", async (MusicCommand cmd) =>
+            Results.Json(await CinemaAndSystemService.MusicControlAsync(cmd)));
+        app.MapPost("/api/experience/music-rules", async (JsonElement body, CinemaAndSystemService cinema, CollectionsAndMusicDlService music, MusicAndQobuzService ost) =>
+        {
+            string? path = body.TryGetProperty("file", out var file) && file.ValueKind == JsonValueKind.String ? file.GetString() : null;
+            if (string.IsNullOrWhiteSpace(path) && body.TryGetProperty("albumId",out var a) && a.ValueKind == JsonValueKind.String &&
+                body.TryGetProperty("trackIndex",out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetInt32(out int idx))
+                path = ost.ResolveValidatedTrackStream(a.GetString()??"",idx).FilePath;
+            if(string.IsNullOrWhiteSpace(path) && body.TryGetProperty("trackId",out var id) && id.ValueKind==JsonValueKind.String)
+                path=music.ResolveLocalTrackStream(id.GetString()??"").FilePath;
+            var (safe, _) = music.ResolveSafeAudioFileStream(path);
+            if (safe == null) return Results.Json(new {ok=false,message="No playable local audio source."});
+            if(body.TryGetProperty("expectedKey",out var k) && k.ValueKind==JsonValueKind.String &&
+                k.GetString() is {Length:>0} key && key!=CinemaAndSystemService.AvKey("music",safe))
+                return Results.Json(new {ok=false,message="Track identity changed. Refresh the album."});
+            return Results.Json(await cinema.MusicIntentAsync(safe));
+        });
+        app.MapPost("/api/experience", async (ExperienceRequest req, CinemaAndSystemService cinemaSys,
+            GamesCoopAndOverlaysService games, HardwareAndTvService hw, TvSeriesService series,
+            CollectionsAndMusicDlService music, MusicAndQobuzService ost, GameMetricsOverlayService metrics,
+            InputTuningService input, UniversalGameUpdaterService updates, DlcAndIntegrityService dlc, CancellationToken ct) =>
+        {
+            try { return Results.Json(await cinemaSys.ExperienceAsync(req,games,hw,series,music,ost,metrics,input,updates,dlc,ct)); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            { return Results.Json(new { ok=false, message="Inspection stopped", reason=ex.GetType().Name }); }
+        });
+
         app.MapPost("/api/av/desk", async (AvRequest request, CinemaAndSystemService cinemaSys,
             GamesCoopAndOverlaysService games, GameOptimizationEngineService tuning, GameMetricsOverlayService metrics, CancellationToken ct) =>
         {
@@ -277,7 +344,8 @@ public static class LibraryAndModsEndpoints
             string? dualSubLang = body.TryGetProperty("secondarySubLang", out var dsl) && dsl.ValueKind == JsonValueKind.String ? dsl.GetString() : null;
             int subDelayMs = body.TryGetProperty("subDelayMs", out var sdm) && sdm.ValueKind == JsonValueKind.Number ? sdm.GetInt32() : 0;
             int audioDelayMs = body.TryGetProperty("audioDelayMs", out var adm) && adm.ValueKind == JsonValueKind.Number ? adm.GetInt32() : 0;
-            return Results.Json(await cinemaSys.PlayFilmAsync(path, prof, player, resumeAt, startFromZero, audioLang, subLang, true, dualSubLang, subDelayMs, audioDelayMs));
+            return Results.Json(await cinemaSys.PlayFilmAsync(path, prof, player, resumeAt, startFromZero, audioLang, subLang, true, dualSubLang, subDelayMs, audioDelayMs,
+                confirmWindowsMix: body.TryGetProperty("confirmWindowsMix",out var confirmation) && confirmation.ValueKind==JsonValueKind.True));
         });
 
         app.MapPost("/api/cinema/open-folder", (JsonElement body, ProcessRunner runner) =>
@@ -572,7 +640,8 @@ public static class LibraryAndModsEndpoints
             string? steamAppId = req.Query["steamAppId"].FirstOrDefault();
             string? gameDir = req.Query["gameDir"].FirstOrDefault();
             bool refresh = req.Query["refresh"] == "1";
-            return Results.Json(await dlcIntegrity.GetComprehensiveGameDlcsAsync(title, steamAppId, gameDir, refresh));
+            int.TryParse(req.Query["offset"].FirstOrDefault(),out int offset);
+            return Results.Json(await dlcIntegrity.GetComprehensiveGameDlcsAsync(title, steamAppId, gameDir, refresh, offset));
         });
 
         app.MapGet("/api/cinema/settings", (CinemaAndSystemService cinemaSys) =>

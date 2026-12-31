@@ -231,7 +231,7 @@ public sealed class PlayniteParityService : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    private static string TryQueryProcessImagePathFast(int pid)
+    internal static string TryQueryProcessImagePathFast(int pid)
     {
         if (pid <= 4) return "";
         IntPtr h = OpenProcessLimited(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
@@ -276,7 +276,14 @@ public sealed class PlayniteParityService : IDisposable
         public string PostExitScript { get; init; } = "";
         public string AutoCloseMode { get; init; } = "default";
         public bool LauncherWasRunningBefore { get; init; }
-        public DateTime StartUtc { get; init; } = DateTime.UtcNow;
+        public string? SteamAppId { get; init; }
+        public int RequestedLimit { get; init; }
+        public Func<GameImage,Task>? OnConfirmed {get;init;}
+        public DateTime RequestedUtc { get; init; }
+        public int Pid { get; set; }
+        public DateTime ImageStartedUtc { get; set; }
+        public long LastFrameAt { get; set; }
+        public DateTime StartUtc { get; set; }
         public DateTime LastSeenAliveUtc { get; set; } = DateTime.UtcNow;
         public bool SawProcessAlive { get; set; }
         public bool PostLaunchRan { get; set; }
@@ -584,7 +591,7 @@ public sealed class PlayniteParityService : IDisposable
         }
         else
         {
-            var scanned = ScanAllNonSteamStoresNatively();
+            var scanned = PcProfileManager.PortableIsolatedMode ? new List<JsonObject>() : ScanAllNonSteamStoresNatively();
             _cachedNativeStoreGames = scanned;
             _lastNativeStoreScanUtc = DateTime.UtcNow;
             foreach (var g in scanned)
@@ -1886,6 +1893,7 @@ public sealed class PlayniteParityService : IDisposable
         {
             string steamRoot = !string.IsNullOrWhiteSpace(steamRootOverride)
                 ? steamRootOverride
+                : PcProfileManager.PortableIsolatedMode ? PcProfileManager.Current.SteamRoot
                 : UniversalPlatformResolver.ResolveSteamRoot(PcProfileManager.Current.SteamRoot);
             if (!Directory.Exists(steamRoot)) return results;
 
@@ -3303,7 +3311,7 @@ public sealed class PlayniteParityService : IDisposable
         return string.IsNullOrWhiteSpace(cleaned) ? raw : cleaned;
     }
 
-    public object LaunchEmulatorRom(string romId)
+    public async Task<object> LaunchEmulatorRomAsync(string romId)
     {
         var rom = GetScannedRoms().FirstOrDefault(r => r.Id.Equals(romId, StringComparison.OrdinalIgnoreCase));
         if (rom == null || !File.Exists(rom.RomPath))
@@ -3326,10 +3334,13 @@ public sealed class PlayniteParityService : IDisposable
             .Replace("{ImageDir}", rom.RomDir, StringComparison.OrdinalIgnoreCase)
             .Replace("{ImageNameNoExt}", Path.GetFileNameWithoutExtension(rom.RomPath), StringComparison.OrdinalIgnoreCase);
 
-        _achJournal.RecordGameLaunched(rom.Id, rom.CleanTitle);
-        RegisterLaunchedSession(rom.Id, rom.CleanTitle, $"{rom.Platform} ({emu.Name})", emu.ExePath, rom.RomDir, null);
+        var target = GameStart.Target(emu.ExePath);
+        using var hold=GameStart.Reserve(target);
+        if(hold==null || IsTrackingTarget(target) || GameStart.Find(target,default)!=null)
+            return new {ok=false,message="Select a valid emulator and close other sessions before starting a ROM."};
+        await RunPreLaunchScriptsAsync(rom.Id,rom.CleanTitle,rom.RomDir,emu.ExePath);
         _runner.LaunchDetached(emu.ExePath, args, Path.GetDirectoryName(emu.ExePath));
-        return new { ok = true, message = $"Launched {rom.CleanTitle} on {emu.Name} ({rom.Platform})!" };
+        return new { ok = true,state="requested",message = $"Requested {rom.CleanTitle} on {emu.Name}. The loaded ROM cannot be confirmed from the emulator process alone. No automatic playtime added." };
     }
 
     private static string ResolveRetroArchCorePath(string retroArchExe, string platform, string explicitCore)
@@ -3975,35 +3986,82 @@ public sealed class PlayniteParityService : IDisposable
             await ExecuteHookScriptAsync($"{gameName} Pre-Launch", ov.PreLaunchScript, gameName, gameDir, exePath);
     }
 
-    public void RegisterLaunchedSession(string gameId, string gameName, string source, string exePath, string gameDir, string? playniteId)
+    internal static bool PassiveEligible(JsonObject g)
     {
-        if (string.IsNullOrWhiteSpace(gameId) && string.IsNullOrWhiteSpace(gameName)) return;
-        string key = !string.IsNullOrWhiteSpace(gameId) ? gameId : gameName;
-        var settings = GetSettings();
-        var ov = FindOverride(gameId, playniteId);
+        static bool Flag(JsonNode? n,bool expected,bool optional=false) =>
+            n==null ? optional : n is JsonValue scalar && scalar.TryGetValue<bool>(out var value) && value==expected;
+        return Flag(g["isInstalled"],true) && Flag(g["isEmulatorRom"],false,true) && Flag(g["avPrimary"],true,true) &&
+            !(g["id"]?.ToString()??"").TrimStart().StartsWith("rom_",StringComparison.OrdinalIgnoreCase);
+    }
 
-        string procName = !string.IsNullOrWhiteSpace(exePath) ? Path.GetFileNameWithoutExtension(exePath) : "";
-        string? launcherProc = LauncherProcForSource(source);
-        bool wasRunning = !string.IsNullOrEmpty(launcherProc) && ActiveProcessSnapshotService.IsProcessRunning(launcherProc);
+    internal static bool LauncherActive(string source)
+    {
+        string? stem=LauncherProcForSource(source);
+        return !string.IsNullOrEmpty(stem) && ActiveProcessSnapshotService.IsProcessRunning(stem);
+    }
 
-        string postLaunch = CombineScripts(settings.GlobalPostLaunchScript, ov?.PostLaunchScript);
-        string postExit = CombineScripts(ov?.PostExitScript, settings.GlobalPostExitScript);
+    internal bool IsTrackingTarget(string target)=>target.Length!=0 && _activeSessions.ContainsKey(target);
 
-        _activeSessions[key] = new ActiveTrackedSession
+    internal bool RegisterLaunchedSession(string gameId, string gameName, string source, string exePath, string gameDir,
+        string? playniteId, DateTime requestedUtc, int pid=0, string? steamId=null, bool passive=false,int requestedLimit=0,
+        bool launcherActive=true,Func<GameImage,Task>? onConfirmed=null)
+    {
+        string target=GameStart.Target(exePath);
+        if (target.Length==0 || string.IsNullOrWhiteSpace(gameId) && string.IsNullOrWhiteSpace(gameName))return false;
+        var settings=GetSettings();
+        var ov=FindOverride(gameId, playniteId, steamId);
+        bool wasRunning=passive || launcherActive;
+        var session=new ActiveTrackedSession
         {
-            GameId = key,
+            GameId = string.IsNullOrWhiteSpace(gameId) ? gameName : gameId,
             GameName = gameName,
             Source = string.IsNullOrWhiteSpace(source) ? "PC" : source,
-            ExePath = exePath,
-            ProcName = procName,
+            ExePath = target,
+            ProcName = Path.GetFileNameWithoutExtension(target),
             GameDir = gameDir,
-            PostLaunchScript = postLaunch,
-            PostExitScript = postExit,
-            AutoCloseMode = ov?.AutoCloseLauncher ?? "default",
+            PostLaunchScript = passive ? "" : CombineScripts(settings.GlobalPostLaunchScript,ov?.PostLaunchScript),
+            PostExitScript = passive ? "" : CombineScripts(ov?.PostExitScript,settings.GlobalPostExitScript),
+            AutoCloseMode = passive ? "never" : ov?.AutoCloseLauncher ?? "default",
             LauncherWasRunningBefore = wasRunning,
-            StartUtc = DateTime.UtcNow,
-            LastSeenAliveUtc = DateTime.UtcNow
+            SteamAppId = steamId,
+            RequestedLimit=requestedLimit,
+            OnConfirmed=onConfirmed,
+            RequestedUtc = requestedUtc,
+            Pid = pid
         };
+        if(!_activeSessions.TryAdd(target,session))return false;
+        if(!passive && pid>0 && GameStart.Find(target,requestedUtc,pid) is { } observed)
+            ConfirmGame(session,observed,DateTime.UtcNow);
+        return true;
+    }
+
+    private void ConfirmGame(ActiveTrackedSession sess,GameImage image,DateTime now)
+    {
+        lock(sess)
+        {
+            if(sess.SawProcessAlive)return;
+            GameCapProfiles.Attach(image,sess.RequestedLimit);
+            sess.Pid=image.Pid;
+            sess.ImageStartedUtc=image.StartedUtc;
+            sess.StartUtc=now;
+            sess.LastSeenAliveUtc=now;
+            sess.SawProcessAlive=true;
+        }
+        if(sess.OnConfirmed is {} callback)
+            _=Task.Run(async ()=>
+            {
+                try
+                {
+                    if(GameStart.Find(image.Path,default,image.Pid,image.StartedUtc)!=null)
+                        await callback(image);
+                }
+                catch(Exception ex){_runner.Log("Game recipe","Could not confirm all optional changes.",ex.Message,true);}
+            });
+        _achJournal.RecordGameLaunched(sess.GameId,sess.GameName,sess.GameDir,sess.SteamAppId);
+        InvalidateAllGameCaches();
+        LiveEventBus.Emit(category:"action_applied",title:"Game process confirmed",
+            summary:$"{sess.GameName} · PID {sess.Pid}",severity:"info",source:"Playtime",
+            refreshTargets:new[] {"games","dashboard"},suppressPopup:true);
     }
 
     private static string CombineScripts(string? a, string? b)
@@ -4070,74 +4128,43 @@ public sealed class PlayniteParityService : IDisposable
             try
             {
                 await Task.Delay(2500, ct);
-                if (!_passiveSessionTrackingEnabled) continue;
+                if (!_passiveSessionTrackingEnabled && _activeSessions.IsEmpty) continue;
                 var now = DateTime.UtcNow;
-
-                // Snapshot running process names via shared <0.25 ms Toolhelp32 snapshot (zero per-process handle churn!)
-                var procSnap = ActiveProcessSnapshotService.Shared.GetSnapshot(1200);
-                var runningNames = new HashSet<string>(procSnap.Stems, StringComparer.OrdinalIgnoreCase);
-                var runningByDir = new List<(string Name, string Path)>();
-                bool needDirCheck = _activeSessions.Values.Any(s => !string.IsNullOrWhiteSpace(s.GameDir))
-                                 || (now - _lastPassiveExeScanUtc).TotalSeconds >= 10;
-
-                if (needDirCheck)
-                {
-                    foreach (var kv in procSnap.PidsByStem)
-                    {
-                        foreach (int pid in kv.Value)
-                        {
-                            string fn = TryQueryProcessImagePathFast(pid);
-                            if (!string.IsNullOrEmpty(fn))
-                                runningByDir.Add((kv.Key, fn));
-                        }
-                    }
-                }
-
-                // Passive detection: if user started an installed library game directly via Steam/Desktop, track its session too!
-                if ((now - _lastPassiveExeScanUtc).TotalSeconds >= 10 && _gamesSvc != null && runningByDir.Count > 0)
+                var snapshot = ActiveProcessSnapshotService.Shared.GetSnapshot(1000);
+                if (_passiveSessionTrackingEnabled && (now - _lastPassiveExeScanUtc).TotalSeconds >= 10 && _gamesSvc != null)
                 {
                     _lastPassiveExeScanUtc = now;
                     try
                     {
-                        var lib = _gamesSvc.GetAllGames(false);
-                        foreach (var g in lib)
+                        foreach (var g in _gamesSvc.GetAllGames(false))
                         {
-                            bool inst = g["isInstalled"]?.GetValue<bool>() ?? false;
-                            if (!inst) continue;
-                            string gid = g["id"]?.GetValue<string>() ?? "";
-                            if (string.IsNullOrEmpty(gid) || _activeSessions.ContainsKey(gid)) continue;
-                            string proc = g["procName"]?.GetValue<string>() ?? "";
-                            string gDir = (g["dir"]?.GetValue<string>() ?? "").TrimEnd('\\');
-                            if (string.IsNullOrEmpty(proc) || proc.Length < 3) continue;
-                            if (proc.Equals("steam", StringComparison.OrdinalIgnoreCase) || proc.Equals("explorer", StringComparison.OrdinalIgnoreCase)) continue;
-
-                            bool alive = runningNames.Contains(proc) &&
-                                         (string.IsNullOrEmpty(gDir) || runningByDir.Any(r => r.Path.StartsWith(gDir + "\\", StringComparison.OrdinalIgnoreCase)));
-                            if (alive)
-                            {
-                                string gName = g["name"]?.GetValue<string>() ?? proc;
-                                string gSrc = g["source"]?.GetValue<string>() ?? "PC";
-                                string gExe = g["exe"]?.GetValue<string>() ?? "";
-                                RegisterLaunchedSession(gid, gName, gSrc, gExe, gDir, g["playniteId"]?.GetValue<string>());
-                                _achJournal.RecordGameLaunched(gid, gName, gDir, g["steamAppId"]?.GetValue<string>());
-                            }
+                            if(!PassiveEligible(g))continue;
+                            string gid=g["id"]?.ToString()??"";
+                            string target=GameStart.Target(g["exe"]?.ToString());
+                            if (gid.Length==0 || target.Length==0 || IsTrackingTarget(target) ||
+                                !snapshot.IsRunning(target))continue;
+                            using var hold=GameStart.Reserve(target);
+                            if(hold==null || IsTrackingTarget(target) || GameStart.Find(target,default,snapshot:snapshot) is not { } image)continue;
+                            RegisterLaunchedSession(gid,g["name"]?.ToString()??Path.GetFileNameWithoutExtension(target),
+                                g["source"]?.ToString()??"PC",target,g["dir"]?.ToString()??"",
+                                g["playniteId"]?.ToString(),image.StartedUtc,image.Pid,g["steamAppId"]?.ToString(),true);
                         }
                     }
                     catch { }
                 }
-
-                // Update active sessions
                 foreach (var kv in _activeSessions.ToArray())
                 {
-                    var sess = kv.Value;
-                    bool isAlive = (!string.IsNullOrWhiteSpace(sess.ProcName) && runningNames.Contains(sess.ProcName))
-                        || (!string.IsNullOrWhiteSpace(sess.GameDir) && runningByDir.Any(r =>
-                            r.Path.StartsWith(sess.GameDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase) &&
-                            !Regex.IsMatch(r.Name, @"^(unins|crash|UnityCrashHandler|EasyAntiCheat|BEService)", RegexOptions.IgnoreCase)));
-
-                    if (isAlive)
+                    var sess=kv.Value;
+                    GameImage? match;
+                    lock(sess)
                     {
-                        sess.SawProcessAlive = true;
+                        match=GameStart.Find(sess.ExePath,sess.RequestedUtc,sess.Pid,sess.ImageStartedUtc,snapshot);
+                        if(!sess.SawProcessAlive && !match.HasValue && sess.Pid>0)
+                            match=GameStart.Find(sess.ExePath,sess.RequestedUtc,snapshot:snapshot);
+                    }
+                    if (match is { } image)
+                    {
+                        if (!sess.SawProcessAlive) ConfirmGame(sess,image,now);
                         sess.LastSeenAliveUtc = now;
 
                         if (!sess.PostLaunchRan)
@@ -4153,9 +4180,10 @@ public sealed class PlayniteParityService : IDisposable
                             try
                             {
                                 var live = _metricsOverlay.GetLiveSnapshot();
-                                if (live.LiveFps > 1)
-                                    sess.FpsSamples.Add(live.LiveFps);
-                                if (live.Low1Fps > 1)
+                                if (live.ActiveProcessId!=sess.Pid || !GameStart.CurrentFrame(live.Reading,sess.Pid,sess.LastFrameAt,Environment.TickCount64))continue;
+                                sess.LastFrameAt=live.Reading.At;
+                                sess.FpsSamples.Add(live.Reading.Fps);
+                                if (live.Low1Fps > 1 && double.IsFinite(live.Low1Fps))
                                     sess.OnePctSamples.Add(live.Low1Fps);
                                 if (live.GpuTemp is double gt && gt > sess.MaxGpuTempC)
                                     sess.MaxGpuTempC = gt;
@@ -4166,9 +4194,9 @@ public sealed class PlayniteParityService : IDisposable
                     else
                     {
                         // Give Steam/Epic/launcher stubs up to 35s to spawn the game, and 10s grace after last seen alive
-                        double sinceStart = (now - sess.StartUtc).TotalSeconds;
+                        double sinceStart = (now - sess.RequestedUtc).TotalSeconds;
                         double sinceAlive = (now - sess.LastSeenAliveUtc).TotalSeconds;
-                        bool timedOutWaitingForSpawn = !sess.SawProcessAlive && sinceStart >= 35;
+                        bool timedOutWaitingForSpawn = !sess.SawProcessAlive && sinceStart >= 90;
                         bool exitedAfterRunning = sess.SawProcessAlive && sinceAlive >= 10;
 
                         if (timedOutWaitingForSpawn || exitedAfterRunning)
@@ -4176,6 +4204,10 @@ public sealed class PlayniteParityService : IDisposable
                             _activeSessions.TryRemove(kv.Key, out _);
                             if (exitedAfterRunning)
                                 await FinalizeCompletedSessionAsync(sess);
+                            else
+                                LiveEventBus.Emit(category:"action_applied",title:"Game start unconfirmed",
+                                    summary:$"{sess.GameName} · no matching process in 90 s. No playtime added.",severity:"warning",
+                                    source:"Playtime",refreshTargets:new[] {"games","dashboard"});
                         }
                     }
                 }
@@ -4187,8 +4219,9 @@ public sealed class PlayniteParityService : IDisposable
 
     private async Task FinalizeCompletedSessionAsync(ActiveTrackedSession sess)
     {
+        GameCapProfiles.Forget(sess.Pid,sess.ImageStartedUtc);
         DateTime endUtc = sess.LastSeenAliveUtc;
-        int durSec = Math.Max(5, (int)Math.Round((endUtc - sess.StartUtc).TotalSeconds));
+        int durSec = Math.Max(0, (int)Math.Round((endUtc - sess.StartUtc).TotalSeconds));
         long startTs = new DateTimeOffset(sess.StartUtc).ToUnixTimeSeconds();
         long endTs = new DateTimeOffset(endUtc).ToUnixTimeSeconds();
 
@@ -4305,11 +4338,15 @@ public sealed class PlayniteParityService : IDisposable
             return new
             {
                 ok = true,
-                activeSessions = _activeSessions.Values.Select(a => new
+                pendingLaunches = _activeSessions.Values.Where(a => !a.SawProcessAlive).Select(a => new
+                {
+                    a.GameId,a.GameName,a.Source,a.RequestedUtc
+                }).ToList(),
+                activeSessions = _activeSessions.Values.Where(a => a.SawProcessAlive).Select(a => new
                 {
                     a.GameId,
                     a.GameName,
-                    a.Source,
+                    a.Source, a.Pid,
                     runningSec = (int)(DateTime.UtcNow - a.StartUtc).TotalSeconds
                 }).ToList(),
                 aggregate = agg,

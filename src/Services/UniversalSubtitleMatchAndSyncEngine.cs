@@ -846,9 +846,11 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
     }
 
     /// <summary>
-    /// Extracts exact packet PTS timestamps (in ms) from ANY embedded subtitle stream (0:s:0) in &lt; 2s —
+    /// Extracts exact packet PTS timestamps (in ms) from ANY embedded subtitle stream (0:s:0). Large files may take minutes —
     /// works even for non-OCR DVD VobSub and BluRay PGS bitmap subtitle tracks!
     /// </summary>
+    internal static int PacketTimeout(long bytes)=>(int)Math.Clamp(35000L+Math.Max(0,bytes)/(96*1024),35000,240000);
+
     public static async Task<List<long>> ExtractEmbeddedSubtitlePacketTimestampsMsAsync(ProcessRunner runner, string videoPath, int? trackIndex = null, bool pgs = false)
     {
         var list = new List<long>();
@@ -861,7 +863,7 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
                 ProcessRunner.FfprobeExe,
                 ["-v", "error", "-protocol_whitelist", "file", "-select_streams", trackIndex?.ToString(CultureInfo.InvariantCulture) ?? "s:0",
                  "-show_entries", "packet=pts_time,size", "-of", "csv=p=0", videoPath],
-                35_000,
+                PacketTimeout(new FileInfo(videoPath).Length),
                 logActivity: false);
             if (!res.Ok || string.IsNullOrWhiteSpace(res.StdOut))
                 return list;

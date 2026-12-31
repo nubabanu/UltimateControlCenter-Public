@@ -179,7 +179,9 @@ public static class HardwareAndAudioEndpoints
                         DeviceNameHint = el.TryGetProperty("deviceNameHint", out var h) ? (h.GetString() ?? "") : "",
                         GainPct = el.TryGetProperty("gainPct", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetInt32() : 100,
                         Muted = el.TryGetProperty("muted", out var mu) && mu.ValueKind == JsonValueKind.True,
-                        DelayMs = el.TryGetProperty("delayMs", out var dl) && dl.ValueKind == JsonValueKind.Number ? dl.GetInt32() : 0
+                        DelayMs = el.TryGetProperty("delayMs", out var dl) && dl.ValueKind == JsonValueKind.Number ? dl.GetInt32() : 0,
+                        DownmixHeadroom = !el.TryGetProperty("downmixHeadroom",out var headroom) || headroom.ValueKind!=JsonValueKind.False,
+                        LfePct = el.TryGetProperty("lfePct",out var lfe) && lfe.ValueKind==JsonValueKind.Number && lfe.TryGetInt32(out int pct)?Math.Clamp(pct,0,100):35
                     });
                 }
             }
@@ -205,7 +207,9 @@ public static class HardwareAndAudioEndpoints
                         DeviceNameHint = el.TryGetProperty("deviceNameHint", out var h) ? (h.GetString() ?? "") : "",
                         GainPct = el.TryGetProperty("gainPct", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetInt32() : 100,
                         Muted = el.TryGetProperty("muted", out var mu) && mu.ValueKind == JsonValueKind.True,
-                        DelayMs = el.TryGetProperty("delayMs", out var dl) && dl.ValueKind == JsonValueKind.Number ? dl.GetInt32() : 0
+                        DelayMs = el.TryGetProperty("delayMs", out var dl) && dl.ValueKind == JsonValueKind.Number ? dl.GetInt32() : 0,
+                        DownmixHeadroom = !el.TryGetProperty("downmixHeadroom",out var headroom) || headroom.ValueKind!=JsonValueKind.False,
+                        LfePct = el.TryGetProperty("lfePct",out var lfe) && lfe.ValueKind==JsonValueKind.Number && lfe.TryGetInt32(out int pct)?Math.Clamp(pct,0,100):35
                     });
                 }
             }
@@ -400,6 +404,8 @@ public static class HardwareAndAudioEndpoints
         {
             ok = true,
             profilePath = PcProfileManager.ProfilePath,
+            profileState=PcProfileManager.ProfileState, readOnly=PcProfileManager.ReadOnly,
+            warning=PcProfileManager.LastSaveError,
             isolatedMode = PcProfileManager.PortableIsolatedMode,
             profile = PcProfileManager.Current
         }));
@@ -410,13 +416,15 @@ public static class HardwareAndAudioEndpoints
                 profile.GameToolsDir = PcProfileManager.Current.GameToolsDir;
             if (string.IsNullOrWhiteSpace(profile.WorkspaceDir))
                 profile.WorkspaceDir = PcProfileManager.Current.WorkspaceDir;
-            PcProfileManager.Save(profile);
-            return Results.Json(new { ok = true, message = "Saved pc-profile.json!", profile });
+            return PcProfileManager.Save(profile)?Results.Json(new {ok=true,message="Saved pc-profile.json!",profile}):
+                Results.Json(new {ok=false,message=PcProfileManager.LastSaveError});
         });
 
+        app.MapPost("/api/system/profile/restore-backup", () => Results.Json(PcProfileManager.RestoreProfileBackup()));
         app.MapPost("/api/system/profile/autodetect", () =>
         {
             var fresh = PcProfileManager.ReAutoDetectAndSave();
+            if(PcProfileManager.LastSaveError!="")return Results.Json(new {ok=false,message=PcProfileManager.LastSaveError});
             return Results.Json(new { ok = true, message = "Re-detected PC hardware, drives, Steam, and tools!", profile = fresh });
         });
 
@@ -499,7 +507,10 @@ public static class HardwareAndAudioEndpoints
             bool playing = body.TryGetProperty("playing", out var p) && p.GetBoolean();
             string? title = body.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
             bool onMusic = body.TryGetProperty("onMusicTab", out var m) && m.GetBoolean();
-            return Results.Json(audioMic.UpdateJukeboxLiveState(active, playing, title, onMusic));
+            string owner=body.TryGetProperty("owner",out var o) && o.ValueKind==JsonValueKind.String ? o.GetString()??"" : "";
+            string[]? receipt=body.TryGetProperty("receipt",out var r) && r.ValueKind==JsonValueKind.Array
+                ? r.EnumerateArray().Where(x=>x.ValueKind==JsonValueKind.String).Take(32).Select(x=>x.GetString()??"").ToArray():null;
+            return Results.Json(audioMic.UpdateJukeboxLiveState(active,playing,title,onMusic,owner,receipt));
         });
 
         app.MapPost("/api/audio/heal-apo", (AudioAndMicService audioMic) =>

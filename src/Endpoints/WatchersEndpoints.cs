@@ -9,6 +9,9 @@ public static class WatchersEndpoints
 {
     public static void MapWatchersEndpoints(this WebApplication app)
     {
+        app.MapGet("/api/watchers/sharing", (FriendsAndPartyService friends,AudioAutomationAndRemoteService remote,UniversalSmartTvAndCastService tv) =>
+            Results.Json(new {localOnly=PcProfileManager.LocalOnly,services=new[]{friends.ShareSummary(),remote.ShareSummary(),tv.ShareSummary()}}));
+
         app.MapGet("/api/watchers/status", async (HttpRequest req, NativeAutomationWatchersService watchers) =>
         {
             bool refresh = req.Query["refresh"].FirstOrDefault() is "1" or "true";
@@ -27,6 +30,9 @@ public static class WatchersEndpoints
             return Results.Json(await watchers.SetModeAsync(useNative));
         });
 
+        app.MapPost("/api/watchers/recover", (NativeAutomationWatchersService watchers) =>
+            Results.Json(watchers.RecoverWatcherSettings()));
+
         app.MapPost("/api/watchers/reset-defaults", (NativeAutomationWatchersService watchers) =>
             Results.Json(watchers.ResetDefaults()));
 
@@ -39,7 +45,7 @@ public static class WatchersEndpoints
         app.MapPost("/api/watchers/autostart", (JsonElement body, NativeAutomationWatchersService watchers) =>
         {
             bool enable = !body.TryGetProperty("enable", out var e) || e.GetBoolean();
-            return Results.Json(watchers.SetAutoStartEnabled(enable));
+            return Results.Json(watchers.SetAutoStartEnabled(enable,body.TryGetProperty("tray",out var tray)?tray.GetBoolean():null));
         });
 
         app.MapGet("/api/watchers/shortcuts", (NativeAutomationWatchersService watchers) =>

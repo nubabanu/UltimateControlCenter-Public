@@ -15,6 +15,8 @@ public sealed class OutputMirrorTargetConfig
     public int GainPct { get; set; } = 100; // 0..200 software gain multiplier
     public bool Muted { get; set; }
     public int DelayMs { get; set; } // 0..250 ms lip-sync offset
+    public bool DownmixHeadroom { get; set; } = true;
+    public int LfePct { get; set; } = 35; // applied only when there is no dedicated LFE output
 }
 
 public sealed class InputMixRouteConfig
@@ -47,6 +49,25 @@ public sealed class NativeAudioRouterService : IDisposable
     private readonly ProcessRunner _runner;
     private readonly Lock _outLock = new();
     private readonly Lock _inLock = new();
+    private object? _movieOwner;
+    private bool _saveVolumeSync;
+    private long _movieUntil;
+    internal void MoviePlayback(object owner,bool allow)
+    {
+        lock(_outLock)
+        {
+            if(!ReferenceEquals(owner,_movieOwner))return;
+            if(!allow && _movieUntil!=0)
+                foreach(var sink in _outSinks)sink.ClearBuffer();
+            _movieUntil=allow?Environment.TickCount64+1350:0;
+        }
+    }
+    internal bool HasMirror {get {lock(_outLock)return _loopback!=null || _outSinks.Count>0;}}
+    internal bool IsMovieMirror(object owner,string id,bool needFrames=false)
+    {
+        lock (_outLock) return ReferenceEquals(owner,_movieOwner) && _loopback!=null &&
+            !_pausedByNucleus && _outLastErrors.Count==0 && _outSinks.Any(s=>s.DeviceId==id && s.Playing && (!needFrames || s.HasFrames));
+    }
 
     private volatile WasapiLoopbackCapture? _loopback;
     private MMDevice? _loopbackSourceDev;
@@ -78,7 +99,11 @@ public sealed class NativeAudioRouterService : IDisposable
         }
         NativeAutomationWatchersService.KeyboardMediaChangedStatic += kb =>
         {
-            lock (_outLock) _syncVolumeWithSource = kb.SyncVolumeWheelAcrossActiveOutputs;
+            lock (_outLock)
+            {
+                if(_movieOwner!=null)_saveVolumeSync=kb.SyncVolumeWheelAcrossActiveOutputs;
+                else _syncVolumeWithSource=kb.SyncVolumeWheelAcrossActiveOutputs;
+            }
         };
     }
 
@@ -97,24 +122,30 @@ public sealed class NativeAudioRouterService : IDisposable
         string? sourceDeviceId,
         List<OutputMirrorTargetConfig> targets,
         bool pauseOnNucleus = true,
-        bool? syncVolumeWithSource = null)
+        bool? syncVolumeWithSource = null,
+        object? movieOwner = null)
     {
-        StopOutputGroup(silent: true);
 
         var cleanTargets = (targets ?? new())
             .Where(t => !string.IsNullOrWhiteSpace(t.DeviceId) || !string.IsNullOrWhiteSpace(t.DeviceNameHint))
             .ToList();
 
         if (cleanTargets.Count == 0)
+        {
+            if (movieOwner!=null || targets is {Count:>0})
+                return new NativeAudioRouterResult {Ok=false,Message="Choose a connected output."};
+            StopOutputGroup(silent:true);
             return new NativeAudioRouterResult { Ok = true, Message = "Output mirroring stopped (solo mode)." };
+        }
 
         bool effectiveSyncVol = syncVolumeWithSource ?? (_watchers?.GetKeyboardMediaConfigSnapshot().SyncVolumeWheelAcrossActiveOutputs ?? true);
 
         lock (_outLock)
         {
+            if (HasMirror) return new NativeAudioRouterResult {Ok=false,Message="A mirror is running. Stop it in Audio & Mic before starting another group."};
             _outLastErrors.Clear();
             _pauseOnNucleus = pauseOnNucleus;
-            _syncVolumeWithSource = effectiveSyncVol;
+            _saveVolumeSync = _syncVolumeWithSource;
             _volumeSyncEvents = 0;
             _pausedByNucleus = false;
 
@@ -124,7 +155,7 @@ public sealed class NativeAudioRouterService : IDisposable
             MMDevice? src = null;
             if (!string.IsNullOrWhiteSpace(sourceDeviceId))
                 src = activeRender.FirstOrDefault(d => d.ID.Equals(sourceDeviceId, StringComparison.OrdinalIgnoreCase));
-            if (src == null)
+            if (src == null && string.IsNullOrWhiteSpace(sourceDeviceId))
             {
                 try { src = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia); }
                 catch { }
@@ -144,8 +175,11 @@ public sealed class NativeAudioRouterService : IDisposable
                 MMDevice? dst = null;
                 if (!string.IsNullOrWhiteSpace(t.DeviceId))
                     dst = activeRender.FirstOrDefault(d => d.ID.Equals(t.DeviceId, StringComparison.OrdinalIgnoreCase));
-                if (dst == null && !string.IsNullOrWhiteSpace(t.DeviceNameHint))
-                    dst = activeRender.FirstOrDefault(d => d.FriendlyName.Contains(t.DeviceNameHint, StringComparison.OrdinalIgnoreCase));
+                if (dst == null && string.IsNullOrWhiteSpace(t.DeviceId) && !string.IsNullOrWhiteSpace(t.DeviceNameHint))
+                {
+                    var candidates=activeRender.Where(d=>d.FriendlyName.Equals(t.DeviceNameHint,StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (candidates.Length==1)dst=candidates[0];
+                }
 
                 if (dst == null)
                 {
@@ -161,7 +195,9 @@ public sealed class NativeAudioRouterService : IDisposable
                     DeviceNameHint = dst.FriendlyName,
                     GainPct = Math.Clamp(t.GainPct < 0 ? 100 : t.GainPct, 0, 200),
                     Muted = t.Muted,
-                    DelayMs = Math.Clamp(t.DelayMs, 0, 250)
+                    DelayMs = Math.Clamp(t.DelayMs, 0, 250),
+                    DownmixHeadroom=t.DownmixHeadroom,
+                    LfePct=Math.Clamp(t.LfePct,0,100)
                 }));
             }
 
@@ -186,6 +222,18 @@ public sealed class NativeAudioRouterService : IDisposable
             }
 
             var srcFmt = capture.WaveFormat;
+            int captureMask=SmartChannelAdapter.MaskFor(srcFmt);
+            try
+            {
+                using var client=src.CreateAudioClient();
+                if(client.MixFormat is WaveFormatExtensible mix && mix.Channels==srcFmt.Channels && mix.ChannelMask!=0)
+                    captureMask=mix.ChannelMask;
+            }
+            catch(Exception ex)
+            {
+                capture.Dispose();
+                return new NativeAudioRouterResult {Ok=false,Message="Could not confirm the source format. "+ex.Message};
+            }
             _loopbackSourceId = src.ID;
             _loopbackSourceName = SafeFriendlyName(src);
             _loopbackSourceFmt = $"{srcFmt.Channels}ch {srcFmt.SampleRate}Hz";
@@ -195,10 +243,9 @@ public sealed class NativeAudioRouterService : IDisposable
                 string dName = SafeFriendlyName(dst);
                 try
                 {
-                    try { if (dst.AudioEndpointVolume.Mute) dst.AudioEndpointVolume.Mute = false; } catch { }
-
-                    var dstMix = dst.AudioClient.MixFormat;
-                    var pipe = OutputSinkPipe.Create(dst, dName, srcFmt, dstMix, cfg);
+                    using var client=dst.CreateAudioClient();
+                    var dstMix = client.MixFormat;
+                    var pipe = OutputSinkPipe.Create(dst, dName, srcFmt, dstMix, cfg,captureMask);
                     _outSinks.Add(pipe);
                 }
                 catch (Exception ex)
@@ -223,6 +270,7 @@ public sealed class NativeAudioRouterService : IDisposable
                 {
                     lock (_outLock)
                     {
+                        if(!ReferenceEquals(_loopback,capture))return;
                         _outLastErrors.Add($"Loopback stopped: {e.Exception.Message}");
                     }
                     _runner.Log("Native Audio Router", "Loopback stopped", e.Exception.Message, true);
@@ -234,6 +282,9 @@ public sealed class NativeAudioRouterService : IDisposable
                 foreach (var s in _outSinks) s.Play();
                 capture.StartRecording();
                 _loopback = capture;
+                _movieOwner = movieOwner;
+                _movieUntil = 0;
+                _syncVolumeWithSource = movieOwner==null && effectiveSyncVol;
                 _loopbackSourceDev = src;
                 try
                 {
@@ -285,6 +336,7 @@ public sealed class NativeAudioRouterService : IDisposable
     {
         lock (_outLock)
         {
+            if (_movieOwner!=null) return new {ok=false,message="Movie mirrors keep independent volumes. Finish playback before linking volumes."};
             _syncVolumeWithSource = enabled;
             if (enabled && _loopbackSourceDev != null)
             {
@@ -360,7 +412,7 @@ public sealed class NativeAudioRouterService : IDisposable
         catch { }
     }
 
-    public object StopOutputGroup(bool silent = false)
+    public object StopOutputGroup(bool silent = false, object? movieOwner = null)
     {
         int stopped;
         MMDevice? oldSourceDev;
@@ -370,6 +422,9 @@ public sealed class NativeAudioRouterService : IDisposable
         // Detach references inside _outLock, then dispose OUTSIDE _outLock to eliminate AB-BA deadlock with OnLoopbackData!
         lock (_outLock)
         {
+            if(movieOwner!=null && !ReferenceEquals(_movieOwner,movieOwner))return new {ok=false,stopped=0,message="Output group has changed."};
+            if(_movieOwner!=null)_syncVolumeWithSource=_saveVolumeSync;
+            _movieOwner=null;
             stopped = _outSinks.Count;
             oldSourceDev = _loopbackSourceDev;
             oldLoopback = _loopback;
@@ -402,8 +457,6 @@ public sealed class NativeAudioRouterService : IDisposable
             try { s.Dispose(); } catch { }
         }
 
-        // Also ensure any legacy Start-MultiAudioRouter.ps1 PID file is cleaned up
-        CleanupLegacyRouterFiles();
         if (!silent && stopped > 0)
             _runner.Log("Native Audio Router", $"Stopped output mirror group ({stopped} target(s)).");
         return new { ok = true, stopped, message = stopped > 0 ? $"Stopped mirroring ({stopped} target(s))." : "Mirroring is already off." };
@@ -414,6 +467,12 @@ public sealed class NativeAudioRouterService : IDisposable
         if (_pausedByNucleus || e.BytesRecorded <= 0) return;
         lock (_outLock)
         {
+            if(!ReferenceEquals(sender,_loopback) || _pausedByNucleus)return;
+            if(_movieOwner!=null && (_movieUntil==0 || Environment.TickCount64>_movieUntil))
+            {
+                if(_movieUntil!=0)MoviePlayback(_movieOwner,false);
+                return;
+            }
             for (int i = 0; i < _outSinks.Count; i++)
                 _outSinks[i].PushBytes(e.Buffer, e.BytesRecorded);
         }
@@ -471,14 +530,20 @@ public sealed class NativeAudioRouterService : IDisposable
                 var inDev = !string.IsNullOrWhiteSpace(r.InputDeviceId)
                     ? caps.FirstOrDefault(d => d.ID.Equals(r.InputDeviceId, StringComparison.OrdinalIgnoreCase))
                     : null;
-                if (inDev == null && !string.IsNullOrWhiteSpace(r.InputNameHint))
-                    inDev = caps.FirstOrDefault(d => d.FriendlyName.Contains(r.InputNameHint, StringComparison.OrdinalIgnoreCase));
+                if (inDev == null && string.IsNullOrWhiteSpace(r.InputDeviceId) && !string.IsNullOrWhiteSpace(r.InputNameHint))
+                {
+                    var matched = caps.Where(d=>d.FriendlyName.Equals(r.InputNameHint,StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                    if(matched.Length==1)inDev=matched[0];
+                }
 
                 var outDev = !string.IsNullOrWhiteSpace(r.OutputDeviceId)
                     ? rens.FirstOrDefault(d => d.ID.Equals(r.OutputDeviceId, StringComparison.OrdinalIgnoreCase))
                     : null;
-                if (outDev == null && !string.IsNullOrWhiteSpace(r.OutputNameHint))
-                    outDev = rens.FirstOrDefault(d => d.FriendlyName.Contains(r.OutputNameHint, StringComparison.OrdinalIgnoreCase));
+                if (outDev == null && string.IsNullOrWhiteSpace(r.OutputDeviceId) && !string.IsNullOrWhiteSpace(r.OutputNameHint))
+                {
+                    var matched = rens.Where(d=>d.FriendlyName.Equals(r.OutputNameHint,StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                    if(matched.Length==1)outDev=matched[0];
+                }
 
                 if (inDev == null || outDev == null)
                 {
@@ -660,31 +725,6 @@ public sealed class NativeAudioRouterService : IDisposable
             || name.Contains("Oculus Virtual", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void CleanupLegacyRouterFiles()
-    {
-        try
-        {
-            string pidFile = Path.Combine(ProcessRunner.GameToolsDir, "multi-audio-router.pid");
-            string stateFile = Path.Combine(ProcessRunner.GameToolsDir, "multi-audio-router-state.json");
-            if (File.Exists(pidFile))
-            {
-                if (int.TryParse(File.ReadAllText(pidFile).Trim(), out int pid))
-                {
-                    try
-                    {
-                        using var pr = Process.GetProcessById(pid);
-                        if (pr.ProcessName.Equals("powershell", StringComparison.OrdinalIgnoreCase))
-                            pr.Kill();
-                    }
-                    catch { }
-                }
-                File.Delete(pidFile);
-            }
-            if (File.Exists(stateFile)) File.Delete(stateFile);
-        }
-        catch { }
-    }
-
     private static string SafeFriendlyName(MMDevice d)
     {
         try { return d.FriendlyName; } catch { return d.ID; }
@@ -701,69 +741,143 @@ public sealed class NativeAudioRouterService : IDisposable
     // =========================================================================
     // INTERNAL DSP SAMPLE PROVIDERS & PIPES
     // =========================================================================
+    // A provider can return a short interleaved buffer in the middle of a frame.
+    // Finish that frame before advancing the channel index. A terminal fragment
+    // cannot be played without assigning samples to nonexistent speakers.
+    private static int ReadFinite(ISampleProvider source, Span<float> destination, int channels)
+    {
+        int total = 0;
+        while (total < destination.Length)
+        {
+            int got = source.Read(destination[total..]);
+            if (got <= 0) break;
+            total += got;
+            if (total % channels == 0) break;
+        }
+        total -= total % channels;
+        for (int i = 0; i < total; i++)
+            if (!float.IsFinite(destination[i])) destination[i] = 0;
+        return total;
+    }
+
     internal sealed class SmartChannelAdapter : ISampleProvider
     {
         private readonly ISampleProvider _src;
         private readonly int _srcCh;
         private readonly int _dstCh;
-        private float[] _srcBuf = Array.Empty<float>();
+        private readonly float[][] _matrix;
+        private readonly bool _identity;
+        private float[] _srcBuf = [];
+        private readonly float[] _spill;
+        private int _unread;
         public WaveFormat WaveFormat { get; }
+        internal float CoefficientScale { get; }
+        internal string SignalPath { get; }
 
-        public SmartChannelAdapter(ISampleProvider src, int dstChannels)
+        internal static int MaskFor(WaveFormat format) =>
+            format is WaveFormatExtensible ext && ext.ChannelMask!=0?ext.ChannelMask:DefaultMask(format.Channels);
+
+        // Conventional PCM order when no WAVEFORMATEXTENSIBLE speaker positions are supplied.
+        private static int DefaultMask(int count)=>count switch
         {
-            _src = src;
-            _srcCh = Math.Max(1, src.WaveFormat.Channels);
-            _dstCh = Math.Max(1, dstChannels);
-            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(src.WaveFormat.SampleRate, _dstCh);
+            1=>4,2=>3,3=>7,4=>0x33,5=>0x37,6=>0x3f,7=>0x70f,8=>0x63f,_=>0
+        };
+
+        public SmartChannelAdapter(ISampleProvider src,int dstChannels,int sourceMask=0,int targetMask=0,
+            bool reserveHeadroom=true,int lfePct=35)
+        {
+            _src=src;
+            _srcCh=src.WaveFormat.Channels;
+            _dstCh=dstChannels;
+            if (sourceMask==0)sourceMask=MaskFor(src.WaveFormat);
+            if (targetMask==0)targetMask=DefaultMask(dstChannels);
+            if (_srcCh is <1 or >18 || _dstCh is <1 or >18 || (sourceMask&~0x3ffff)!=0 || (targetMask&~0x3ffff)!=0 ||
+                System.Numerics.BitOperations.PopCount((uint)sourceMask)!=_srcCh ||
+                System.Numerics.BitOperations.PopCount((uint)targetMask)!=_dstCh)
+                throw new NotSupportedException("Unrecognized speaker layout. Check the Windows channel configuration.");
+            WaveFormat=WaveFormat.CreateIeeeFloatWaveFormat(src.WaveFormat.SampleRate,_dstCh);
+            _spill=new float[_dstCh];
+            _identity=sourceMask==targetMask;
+            _matrix=Enumerable.Range(0,_dstCh).Select(_=>new float[_srcCh]).ToArray();
+            int[] Speakers(int mask) => Enumerable.Range(0,18).Select(i=>1<<i).Where(bit=>(bit&mask)!=0).ToArray();
+            int[] input=Speakers(sourceMask),output=Speakers(targetMask);
+            const int fl=1,fr=2,fc=4,lfe=8,bl=16,br=32,flc=64,frc=128,bc=256,sl=512,sr=1024;
+            const float fold=.70710678f;
+            for (int i=0;i<input.Length;i++)
+            {
+                int bit=input[i];
+                bool Add(int target,float weight)
+                {
+                    int j=Array.IndexOf(output,target);
+                    if (j<0)return false;
+                    _matrix[j][i]+=weight;
+                    return true;
+                }
+                bool Pair(int left,int right,float weight) => (targetMask&(left|right))==(left|right) &&
+                    Add(left,weight) && Add(right,weight);
+                if (Add(bit,1f))continue;
+                float bass=Math.Clamp(lfePct,0,100)*.01f;
+                bool routed=bit switch
+                {
+                    fl or fr when _dstCh==1=>Add(fc,.5f),
+                    fc=>Pair(fl,fr,_srcCh==1?1f:fold),
+                    lfe=>Pair(fl,fr,bass)||Add(fc,bass),
+                    flc=>Add(fl,fold)||Add(fc,.5f*fold),
+                    frc=>Add(fr,fold)||Add(fc,.5f*fold),
+                    bl=>Add(sl,1f)||Add(bc,fold)||Add(fl,fold)||Add(fc,.5f*fold),
+                    br=>Add(sr,1f)||Add(bc,fold)||Add(fr,fold)||Add(fc,.5f*fold),
+                    sl=>Add(bl,1f)||Add(bc,fold)||Add(fl,fold)||Add(fc,.5f*fold),
+                    sr=>Add(br,1f)||Add(bc,fold)||Add(fr,fold)||Add(fc,.5f*fold),
+                    bc=>Pair(bl,br,fold)||Pair(sl,sr,fold)||Pair(fl,fr,.5f)||Add(fc,.5f),
+                    _=>false
+                };
+                if(!routed)throw new NotSupportedException($"Cannot route speaker 0x{bit:X}. Choose a compatible output layout.");
+            }
+            // Fixed headroom preserves dynamics. Per-sample peak limiting here would distort dialogue.
+            float peak=_matrix.Max(row=>row.Sum(Math.Abs));
+            CoefficientScale=reserveHeadroom && peak>1f ? 1f/peak : 1f;
+            foreach(var row in _matrix)
+                for(int ch=0;ch<row.Length;ch++)row[ch]*=CoefficientScale;
+            SignalPath=$"{_srcCh} ch (0x{sourceMask:X}) → {_dstCh} ch (0x{targetMask:X}) · {20*Math.Log10(CoefficientScale):0.0} dB";
         }
 
-        private static float Clamp(float v) => v > 1f ? 1f : (v < -1f ? -1f : v);
-
-        public int Read(float[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
-
+        public int Read(float[] buffer,int offset,int count)=>Read(buffer.AsSpan(offset,count));
         public int Read(Span<float> buffer)
         {
-            if (_srcCh == _dstCh) return _src.Read(buffer);
-
-            int frames = buffer.Length / _dstCh;
-            int srcNeeded = frames * _srcCh;
-            if (_srcBuf.Length < srcNeeded) _srcBuf = new float[srcNeeded];
-
-            int srcRead = _src.Read(_srcBuf.AsSpan(0, srcNeeded));
-            int framesRead = srcRead / _srcCh;
-
-            for (int f = 0; f < framesRead; f++)
+            if (_identity) return ReadFinite(_src,buffer,1);
+            int copied=Math.Min(_unread,buffer.Length);
+            if (copied>0)
             {
-                int si = f * _srcCh;
-                int di = f * _dstCh;
-
-                float l = _srcBuf[si];
-                float r = _srcCh >= 2 ? _srcBuf[si + 1] : l;
-
-                if (_srcCh >= 6)
-                {
-                    float c = _srcBuf[si + 2];
-                    float lfe = _srcBuf[si + 3];
-                    float bl = _srcBuf[si + 4];
-                    float br = _srcBuf[si + 5];
-                    float sl = _srcCh >= 8 ? _srcBuf[si + 6] : 0f;
-                    float sr = _srcCh >= 8 ? _srcBuf[si + 7] : 0f;
-                    l = Clamp(l + 0.7071f * c + 0.35f * lfe + 0.7071f * bl + 0.7071f * sl);
-                    r = Clamp(r + 0.7071f * c + 0.35f * lfe + 0.7071f * br + 0.7071f * sr);
-                }
-
-                if (_dstCh == 1)
-                {
-                    buffer[di] = 0.5f * (l + r);
-                }
-                else
-                {
-                    buffer[di] = l;
-                    buffer[di + 1] = r;
-                    for (int ch = 2; ch < _dstCh; ch++) buffer[di + ch] = 0f;
-                }
+                _spill.AsSpan(_dstCh-_unread,copied).CopyTo(buffer);
+                _unread-=copied;
+                buffer=buffer[copied..];
             }
-            return framesRead * _dstCh;
+            if (buffer.IsEmpty) return copied;
+            int frames=1+(buffer.Length-1)/_dstCh;
+            int needed=checked(frames*_srcCh);
+            if (_srcBuf.Length<needed)_srcBuf=new float[needed];
+            int framesRead=ReadFinite(_src,_srcBuf.AsSpan(0,needed),_srcCh)/_srcCh;
+            for(int f=0;f<framesRead;f++)
+            {
+                bool split=buffer.Length<_dstCh;
+                Span<float> output=split?_spill.AsSpan():buffer[.._dstCh];
+                for(int d=0;d<_dstCh;d++)
+                {
+                    float sample=0;
+                    var weights=_matrix[d];
+                    for(int i=0;i<_srcCh;i++)sample+=weights[i]*_srcBuf[f*_srcCh+i];
+                    output[d]=float.IsFinite(sample)?sample:0;
+                }
+                if (split)
+                {
+                    _unread=_dstCh-buffer.Length;
+                    output[..buffer.Length].CopyTo(buffer);
+                    return copied+buffer.Length;
+                }
+                buffer=buffer[_dstCh..];
+                copied+=_dstCh;
+            }
+            return copied;
         }
     }
 
@@ -824,7 +938,7 @@ public sealed class NativeAudioRouterService : IDisposable
                 const int chunkFrames = 256;
                 int neededSamples = chunkFrames * _channels;
                 if (_pullBuf.Length < neededSamples) _pullBuf = new float[neededSamples];
-                int got = _src.Read(_pullBuf.AsSpan(0, neededSamples));
+                int got = ReadFinite(_src, _pullBuf.AsSpan(0, neededSamples), _channels);
                 _pullAvailFrames = got / _channels;
                 _pullReadFrameIdx = 0;
                 if (_pullAvailFrames <= 0) return false;
@@ -883,10 +997,10 @@ public sealed class NativeAudioRouterService : IDisposable
                         buffer[..outSamples].Clear();
                         return outSamples;
                     }
-                    Array.Copy(_currFrame, 0, _prevFrame, 0, _channels);
                     if (!PullNextSourceFrame())
                     {
-                        buffer[..outSamples].Clear();
+                        _currFrame.AsSpan().CopyTo(buffer);
+                        buffer[_channels..outSamples].Clear();
                         return outSamples;
                     }
                     _primed = true;
@@ -909,8 +1023,13 @@ public sealed class NativeAudioRouterService : IDisposable
                     int outBase = f * _channels;
                     if (underflow)
                     {
-                        // Clean silence zero-fill & phase hold on underflow (prevents DC pop/buzz and _fracPhase runaway)
-                        buffer.Slice(outBase, (outFrames - f) * _channels).Clear();
+                        // The last frame has no lookahead. Emit it once, interpolate
+                        // toward silence, and require fresh data on the next callback.
+                        float tail = (float)Math.Clamp(1.0 - _fracPhase, 0.0, 1.0);
+                        for (int c = 0; c < _channels; c++)
+                            buffer[outBase+c] = _currFrame[c] * tail;
+                        buffer[(outBase+_channels)..outSamples].Clear();
+                        _primed = false;
                         _fracPhase = 0.0;
                         break;
                     }
@@ -957,7 +1076,8 @@ public sealed class NativeAudioRouterService : IDisposable
             for (int i = 0; i < read; i++)
             {
                 float s = buffer[i] * g;
-                if (s > 1f) s = 1f;
+                if (!float.IsFinite(s)) s = 0;
+                else if (s > 1f) s = 1f;
                 else if (s < -1f) s = -1f;
                 buffer[i] = s;
                 float a = s < 0f ? -s : s;
@@ -993,7 +1113,7 @@ public sealed class NativeAudioRouterService : IDisposable
             && dstMix.Channels == ieeeFloatWaveProvider.WaveFormat.Channels
             && dstMix.SampleRate == ieeeFloatWaveProvider.WaveFormat.SampleRate
             && dstMix.BitsPerSample == 32
-            && (dstMix.Encoding == WaveFormatEncoding.IeeeFloat || dstMix is WaveFormatExtensible))
+            && (dstMix.Encoding == WaveFormatEncoding.IeeeFloat || dstMix is WaveFormatExtensible ext && ext.SubFormat==new Guid("00000003-0000-0010-8000-00aa00389b71")))
         {
             return new ExactMixFormatWaveProvider(ieeeFloatWaveProvider, dstMix);
         }
@@ -1017,7 +1137,7 @@ public sealed class NativeAudioRouterService : IDisposable
         private long _framesPushed;
         private long _hardResets;
 
-        public static OutputSinkPipe Create(MMDevice dst, string dName, WaveFormat srcFmt, WaveFormat dstMix, OutputMirrorTargetConfig cfg)
+        public static OutputSinkPipe Create(MMDevice dst, string dName, WaveFormat srcFmt, WaveFormat dstMix, OutputMirrorTargetConfig cfg,int captureMask)
         {
             var buf = new BufferedWaveProvider(srcFmt, TimeSpan.FromMilliseconds(650))
             {
@@ -1028,8 +1148,9 @@ public sealed class NativeAudioRouterService : IDisposable
             ISampleProvider sp = buf.ToSampleProvider();
             if (sp.WaveFormat.SampleRate != dstMix.SampleRate)
                 sp = new WdlResamplingSampleProvider(sp, dstMix.SampleRate);
-            if (sp.WaveFormat.Channels != dstMix.Channels)
-                sp = new SmartChannelAdapter(sp, dstMix.Channels);
+            var mixer=new SmartChannelAdapter(sp,dstMix.Channels,captureMask,SmartChannelAdapter.MaskFor(dstMix),
+                cfg.DownmixHeadroom,cfg.LfePct);
+            sp=mixer;
             var drift = new AdaptiveClockDriftSampleProvider(sp, () => buf.BufferedDuration.TotalMilliseconds, cfg.DelayMs);
             var gm = new GainMuteMeterProvider(drift, cfg.GainPct, cfg.Muted);
             // Preserve the target endpoint's exact WaveFormatExtensible (ChannelMask) so WASAPI accepts 5.1 (6ch) & 7.1 (8ch) targets!
@@ -1051,12 +1172,18 @@ public sealed class NativeAudioRouterService : IDisposable
             }
 
             string fmt = $"{dstMix.Channels}ch {dstMix.SampleRate}Hz";
-            var pipe = new OutputSinkPipe(dst, dst.ID, dName, fmt, syncMode, buf, drift, gm, outDev, cfg, srcFmt);
+            var pipe = new OutputSinkPipe(dst, dst.ID, dName, fmt, syncMode, buf, drift, gm, outDev, cfg, srcFmt)
+            {
+                DownmixHeadroom=cfg.DownmixHeadroom, LfePct=cfg.LfePct, SignalPath=mixer.SignalPath
+            };
             pipe.ApplySilenceDelayPad(cfg.DelayMs);
             return pipe;
         }
 
         private readonly WaveFormat _srcFmt;
+        private bool DownmixHeadroom {get;init;}
+        private int LfePct {get;init;}
+        private string SignalPath {get;init;}="";
 
         private OutputSinkPipe(MMDevice dev, string id, string name, string fmt, string syncMode, BufferedWaveProvider buf, AdaptiveClockDriftSampleProvider drift, GainMuteMeterProvider gm, WasapiOut output, OutputMirrorTargetConfig cfg, WaveFormat srcFmt)
         {
@@ -1087,10 +1214,19 @@ public sealed class NativeAudioRouterService : IDisposable
             if (bytes > 0) _buffer.AddSamples(new byte[bytes], 0, bytes);
         }
 
+        private long _lastAudio;
+        public bool HasFrames=>Interlocked.Read(ref _framesPushed)>0;
+        public bool Playing => _output.PlaybackState==PlaybackState.Playing;
         public void Play() => _output.Play();
 
         public void PushBytes(byte[] data, int count)
         {
+            long now=Environment.TickCount64;
+            // Silence drains the shared output. Rebuild a requested delay once
+            // when actual input resumes, without replaying the old data.
+            if(_lastAudio==0 || (now-_lastAudio>120 && _buffer.BufferedBytes==0))
+                ApplySilenceDelayPad(_delayMs);
+            _lastAudio=now;
             // Adaptive fractional resampler continuously holds bufferedMs near (_delayMs + 32ms);
             // only perform emergency hard resync if OS hibernation/device stall exceeds +240ms!
             double emergencyMaxMs = Math.Max(260, _delayMs + 240);
@@ -1103,7 +1239,13 @@ public sealed class NativeAudioRouterService : IDisposable
             Interlocked.Add(ref _framesPushed, count);
         }
 
-        public void ClearBuffer() => _buffer.ClearBuffer();
+        public void ClearBuffer()
+        {
+            _buffer.ClearBuffer();
+            _driftResampler.ResetPhase(_delayMs);
+            Interlocked.Exchange(ref _framesPushed,0);
+            _lastAudio=0;
+        }
 
         public void UpdateControls(int? gainPct, bool? muted, int? delayMs)
         {
@@ -1137,6 +1279,7 @@ public sealed class NativeAudioRouterService : IDisposable
             gainPct = _gainPct,
             muted = _muted,
             delayMs = _delayMs,
+            DownmixHeadroom,LfePct,SignalPath,
             targetBufferMs = _delayMs + 32,
             bufferedMs = (int)Math.Round(_buffer.BufferedDuration.TotalMilliseconds),
             emaBufferedMs = Math.Round(_driftResampler.SmoothedBufferedMs, 1),
@@ -1204,8 +1347,7 @@ public sealed class NativeAudioRouterService : IDisposable
             ISampleProvider sp = buf.ToSampleProvider();
             if (sp.WaveFormat.SampleRate != dstMix.SampleRate)
                 sp = new WdlResamplingSampleProvider(sp, dstMix.SampleRate);
-            if (sp.WaveFormat.Channels != dstMix.Channels)
-                sp = new SmartChannelAdapter(sp, dstMix.Channels);
+            sp=new SmartChannelAdapter(sp,dstMix.Channels,SmartChannelAdapter.MaskFor(srcFmt),SmartChannelAdapter.MaskFor(dstMix));
             var gm = new GainMuteMeterProvider(sp, gainPct, muted);
             IWaveProvider wp = WrapForWasapiMixFormat(new SampleToWaveProvider(gm), dstMix);
 

@@ -56,6 +56,9 @@ public sealed class CinemaUserState
     public string SubtitlesMode { get; set; } = "auto"; // "auto" | "off"
     public string DualSubMode { get; set; } = "off";    // "off" | "en" | "tr" | "de" ... (Top+Bottom Bilingual Dual-Subtitles in mpv)
     public bool AutoFetchSubOnPlay { get; set; } = true;
+    public bool DualSubExplicit { get; set; }
+    public bool TranslateMissingSubtitles { get; set; }
+    public CinemaDevices OutputRoles { get; set; } = new();
     public Dictionary<string, string> AudioLangOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> SubLangOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> DualSubOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -301,29 +304,13 @@ public sealed partial class CinemaAndSystemService
         }
         if (!changed) return;
         SaveCinemaUserState(st);
-        try
-        {
-            using var mpc = Registry.CurrentUser.CreateSubKey(@"Software\MPC-HC\MPC-HC\Settings");
-            mpc.SetValue("AudioLanguageOrder", BuildMpcLangOrder(st.PreferredAudioLang, st.SecondaryAudioLang), RegistryValueKind.String);
-            if (!string.Equals(st.SubtitlesMode, "off", StringComparison.OrdinalIgnoreCase))
-                mpc.SetValue("SubtitlesLanguageOrder", BuildMpcLangOrder(st.PreferredSubLang, st.SecondarySubLang), RegistryValueKind.String);
-        }
-        catch { }
-        try
-        {
-            string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-            if (File.Exists(mpvConf))
-            {
-                string raw = File.ReadAllText(mpvConf);
-                string alang = BuildLangPriorityList(st.PreferredAudioLang, st.SecondaryAudioLang, includeAliases: true);
-                string slang = BuildLangPriorityList(st.PreferredSubLang, st.SecondarySubLang, includeAliases: true);
-                string next = Regex.IsMatch(raw, @"(?m)^alang=.*$") ? Regex.Replace(raw, @"(?m)^alang=.*$", $"alang={alang}") : raw.TrimEnd() + $"\nalang={alang}\n";
-                next = Regex.IsMatch(next, @"(?m)^slang=.*$") ? Regex.Replace(next, @"(?m)^slang=.*$", $"slang={slang}") : next.TrimEnd() + $"\nslang={slang}\n";
-                if (next != raw) File.WriteAllText(mpvConf, next, new UTF8Encoding(false));
-            }
-        }
-        catch { }
+        FilmsCacheInvalidated?.Invoke();
     }
+
+    private AudioAndMicService? _playbackAudio;
+    private HdrGuardAndModUpdaterService? _playbackHdr;
+    internal void AttachPlaybackHardware(AudioAndMicService audio, HdrGuardAndModUpdaterService hdr) =>
+        (_playbackAudio,_playbackHdr)=(audio,hdr);
 
     public CinemaAndSystemService(ProcessRunner runner)
     {
@@ -2792,15 +2779,15 @@ end)
     }
 
     // --- PER-FILM PLAYBACK, FFPROBE HDR/DOVI INSPECTOR & 1-CLICK SUBTITLE AUTO-PATCHER ---
-    public async Task<object> PlayFilmAsync(string pathOrFolder, string profile = "Auto", string player = "SmartCinema", string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null, bool recordFilmState = true, string? secondarySubOverride = null, int subDelayMs = 0, int audioDelayMs = 0)
+    public async Task<object> PlayFilmAsync(string pathOrFolder, string profile = "Auto", string player = "SmartCinema", string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null, bool recordFilmState = true, string? secondarySubOverride = null, int subDelayMs = 0, int audioDelayMs = 0, Action? onStarted = null, bool confirmWindowsMix = false)
     {
-        EnsureMediaPlayersVrrOptOut();
+        // Keep driver preferences intact. Presentation is selected at launch.
         string videoFile = ResolveRealVideoFile(pathOrFolder);
         if (!File.Exists(videoFile))
             return new { ok = false, message = $"Video file not found: {videoFile}" };
 
-        if(EmptyMatroskaHeader(videoFile))
-            return new {ok=false,message="Empty MKV header. Restore the original from a verified backup before playback. No media or subtitle changes were made."};
+        if(EmptyMediaHeader(videoFile))
+            return new {ok=false,message="Empty media header. Check download progress or restore a verified copy. No files were changed."};
 
         // Resolve resume timestamp BEFORE updating state (hash normalized real videoFile path!)
         var playState = LoadCinemaUserState();
@@ -2809,22 +2796,22 @@ end)
         long startMs = startFromZero ? 0 : ResolveBestResumeMs(videoFile, playState, resumeOverride);
         string resumedLabel = (!startFromZero && startMs >= 5000) ? FormatMsToTimestamp(startMs) : "";
 
-        // Record in Last Watched & mark "in_progress" (Started — Not Finished!) unless already Finished or playing a TV episode!
-        if (recordFilmState)
+        void RecordStart()
         {
+            onStarted?.Invoke();
+            if (!recordFilmState) return;
             try
             {
-                playState.LastPlayedId = fid;
-                if (!playState.Watched.Contains(fid))
-                    playState.WatchStatus[fid] = "in_progress";
-                if (startFromZero)
-                    playState.ResumeAt.Remove(fid);
-                else if (!string.IsNullOrWhiteSpace(resumeOverride) && startMs >= 5000)
-                    playState.ResumeAt[fid] = resumedLabel;
-                playState.LastWatchedTs[fid] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                SaveCinemaUserState(playState);
+                // Reload because a player can take time to open.
+                var latest = LoadCinemaUserState();
+                latest.LastPlayedId = fid;
+                if (!latest.Watched.Contains(fid)) latest.WatchStatus[fid] = "in_progress";
+                if (startFromZero) latest.ResumeAt.Remove(fid);
+                else if (!string.IsNullOrWhiteSpace(resumeOverride) && startMs >= 5000) latest.ResumeAt[fid] = resumedLabel;
+                latest.LastWatchedTs[fid] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                SaveCinemaUserState(latest);
             }
-            catch { }
+            catch (Exception ex) { _runner.Log("Cinema", "Could not save playback history", ex.GetType().Name); }
         }
 
         // Resolve effective Audio & Text/Subtitle languages (per-call -> per-film override -> global default)
@@ -2833,7 +2820,26 @@ end)
             ? "off"
             : (string.IsNullOrWhiteSpace(playState.PreferredSubLang) ? "de" : playState.PreferredSubLang);
         string effSubLang = ResolveEffectiveLang(subLangOverride, playState.SubLangOverrides, fid, globalSubDefault, allowOff: true);
-        string globalDualSubDefault = !string.IsNullOrWhiteSpace(playState.DualSubMode) && !string.Equals(playState.DualSubMode, "off", StringComparison.OrdinalIgnoreCase)
+        string mpvExe = ProcessRunner.MpvExe;
+        bool tvScene=player is "CoupleCouchTv" or "TvSpeakersCinema" or "TvPlusSpeakersCinema";
+        bool useMpv = tvScene || player=="mpv" || player=="SmartCinema" &&
+            string.Equals(playState.CinemaPlayer,"mpv",StringComparison.OrdinalIgnoreCase);
+        if (useMpv && !File.Exists(mpvExe))
+            return new {ok=false,message="mpv is unavailable. Select another player or use Companion Tools to locate it."};
+        await using var scene=tvScene ? new MovieScene(this,player,playState.OutputRoles??new CinemaDevices()) : null;
+        if(scene!=null && await scene.PrepareAsync(confirmWindowsMix) is {} problem)
+            return new {ok=false,message=problem};
+
+        var activeScreen = useMpv?ScreenNow():new AvScreen("",0,0,null);
+        var outputs = useMpv?Outputs():new List<AvOutput>();
+        string avKey = AvKey(recordFilmState ? "film" : "tv", videoFile);
+        var policy = useMpv?ActiveRules(avKey,activeScreen,outputs):new AvProfile();
+        if(scene!=null)policy=scene.Override(policy);
+        if (policy.Route!="" && !outputs.Any(x=>x.Id.Equals(policy.Route,StringComparison.OrdinalIgnoreCase)) && policy.PauseOnDisconnect)
+            return new {ok=false,message="Your selected audio device is offline. Reconnect it or select another output in Experience."};
+        if (policy.Captions != "inherit" && string.IsNullOrWhiteSpace(subLangOverride))
+            effSubLang=policy.Captions;
+        string globalDualSubDefault = playState.DualSubExplicit || !string.IsNullOrWhiteSpace(playState.DualSubMode) && !string.Equals(playState.DualSubMode, "off", StringComparison.OrdinalIgnoreCase)
             ? playState.DualSubMode
             : (_wave4?.GetDefaultSecondarySubLang() ?? "off");
         string effDualSub = ResolveEffectiveLang(secondarySubOverride, playState.DualSubOverrides, fid, globalDualSubDefault, allowOff: true);
@@ -2846,9 +2852,6 @@ end)
         string dualSlangList = effDualSub == "off" ? "" : BuildLangPriorityList(effDualSub, effDualSub, includeAliases: true);
         string dualTag = effDualSub == "off" ? "" : $" + Top Sub: {effDualSub.ToUpperInvariant()}";
         string langTag = $" [Audio: {effAudioLang.ToUpperInvariant()} | Text: {(effSubLang == "off" ? "OFF" : effSubLang.ToUpperInvariant())}{dualTag}]";
-
-        string mpvExe = ProcessRunner.MpvExe;
-        bool useMpv = File.Exists(mpvExe) && (player == "mpv" || ((player is "SmartCinema" or "CoupleCouchTv" or "TvSpeakersCinema" or "TvPlusSpeakersCinema") && playState.CinemaPlayer.Equals("mpv", StringComparison.OrdinalIgnoreCase)));
 
         // Auto-fetch missing primary (and optional bilingual secondary) subtitle:
         // - For mpv: NEVER block playback startup! Launch mpv in <0.3s and hot-attach any missing synced .srt live over \\.\pipe\ucc-mpv.
@@ -2884,50 +2887,6 @@ end)
         if (preferredDub != null)
             langTag = $" [Dub Audio: {preferredDub.Lang.ToUpperInvariant()} ({preferredDub.FileName}) | Text: {(effSubLang == "off" ? "OFF" : effSubLang.ToUpperInvariant())}]";
 
-        if (player is "CoupleCouchTv" or "TvSpeakersCinema" or "TvPlusSpeakersCinema")
-        {
-            await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Switch-CouchTvMode.ps1"), new[] { "-Mode", "TV" }, 35000, true, "Switch to 48\" LG TV Cinema");
-            await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-CinemaAudioMode.ps1"), new[] { "-Target", "TV" }, 8000, true, "HDMI Atmos Bitstream -> 48\" LG C1");
-            // Keep mpv & MPC-VR peak luminance synced to canonical TV Peak Nits (hdr-nits-config.json) immediately before launching
-            try
-            {
-                int tvNits = new HdrGuardAndModUpdaterService(_runner).LoadNitsConfig().Tv48PeakNits;
-                if (tvNits < 400) tvNits = 800;
-                // mpv output is scoped to this file through launch options.
-                using var vrKey = Registry.CurrentUser.OpenSubKey(@"Software\MPC-BE Filters\MPC Video Renderer", writable: true);
-                vrKey?.SetValue("HdrDisplayNits", tvNits, RegistryValueKind.DWord);
-            }
-            catch { }
-
-            if (player == "CoupleCouchTv")
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-AudioMatrix.ps1"), new[] { "-Mode", "DualHeadphonesSame", "-NoPopup" }, 12000, true, "2 Headphones Couple Movie Sync");
-            else if (player == "TvPlusSpeakersCinema")
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-AudioMatrix.ps1"), new[] { "-Mode", "TvPlusSpeakers", "-NoPopup" }, 12000, true, "48\" LG TV + Logitech Surround Cinema");
-            // TvSpeakersCinema keeps Switch-CouchTvMode's direct LG TV SSCR2 HDMI 2.1 speaker output
-        }
-        else if (player is "SmartCinema" or "mpv")
-        {
-            // Sync mpv & MPC-VR peak luminance to the ACTUAL active display (TV vs Desk), never blindly overwriting with the wrong panel!
-            try
-            {
-                var nCfg = new HdrGuardAndModUpdaterService(_runner).LoadNitsConfig();
-                bool onTvNow = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode.Contains("TV", StringComparison.OrdinalIgnoreCase);
-                int activeNits = onTvNow ? nCfg.Tv48PeakNits : NativeDisplaySwitchHelper.GetPrimaryRefreshRateHz() >= 360
-                    ? nCfg.Desk480PeakNits : nCfg.Desk32PeakNits;
-                if (activeNits < 400) activeNits = onTvNow ? 800 : 1200;
-                string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-                if (File.Exists(mpvConf))
-                {
-                    string raw = File.ReadAllText(mpvConf);
-                    string next = Regex.Replace(raw, @"(?m)^target-peak=\d+", $"target-peak={activeNits}");
-                    if (next != raw) File.WriteAllText(mpvConf, next, new UTF8Encoding(false));
-                }
-                using var vrKey = Registry.CurrentUser.OpenSubKey(@"Software\MPC-BE Filters\MPC Video Renderer", writable: true);
-                vrKey?.SetValue("HdrDisplayNits", activeNits, RegistryValueKind.DWord);
-            }
-            catch { }
-        }
-
         string resumeSuffix = !string.IsNullOrEmpty(resumedLabel) ? $" (resumed from {resumedLabel})" : (startFromZero ? " (from 00:00:00)" : "");
 
         if (player == "vlc")
@@ -2937,16 +2896,11 @@ end)
             string vlcDub = preferredDub != null ? $" --input-slave=\"{preferredDub.FilePath}\"" : "";
             string vlcHttp = $" --extraintf=http --http-host=127.0.0.1 --http-port=8080 --http-password={ResolveVlcHttpPassword()}";
             _runner.LaunchDetached(ProcessRunner.VlcExe, $"\"{videoFile}\" --fullscreen{vlcHttp}{vlcStart}{vlcLang}{vlcDub}");
-            return new { ok = true, audioLang = effAudioLang, subLang = effSubLang, dubAudio = preferredDub?.FileName ?? "", resumedAt = resumedLabel, message = $"Playing in VLC: {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}" };
+            RecordStart();
+            return new { ok = true, audioLang = effAudioLang, subLang = effSubLang, dubAudio = preferredDub?.FileName ?? "", resumedAt = resumedLabel, message = $"Requested VLC: {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}" };
         }
         if (useMpv)
         {
-            try
-            {
-                string mpvConfHeal = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-                PatchMpvConfForZeroFlash240Hz(mpvConfHeal);
-            }
-            catch { }
             string wlDir = Path.Combine(ProcessRunner.GameToolsDir, "mpv-watch-later").Replace('\\', '/');
             string shaderCacheDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "mpv-shader-cache").Replace('\\', '/');
             try { Directory.CreateDirectory(wlDir); Directory.CreateDirectory(shaderCacheDir); } catch { }
@@ -2954,7 +2908,7 @@ end)
             string startArg = startFromZero
                 ? " --start=0"
                 : (startMs >= 5000 ? $" --start={(startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture)}" : "");
-            string mpvLang = $" --alang={alangList}" + (effSubLang == "off" ? " --sid=no" : $" --slang={slangList}");
+            string mpvLang = $" --alang={alangList}" + (effSubLang == "off" ? " --sid=no --secondary-sid=no" : $" --slang={slangList} --sub-visibility=yes");
             var orderedDubs = new List<ExternalDubAudioDto>();
             if (preferredDub != null) orderedDubs.Add(preferredDub);
             foreach (var d in attachedDubs)
@@ -2967,16 +2921,13 @@ end)
             string secSubOpt = !string.IsNullOrEmpty(dualSlangList) ? $",ucc_sec_slang={dualSlangList}" : "";
             string subFilesAutoArg = !string.IsNullOrEmpty(dualSlangList) ? " --sub-auto=fuzzy --secondary-sub-pos=8" : "";
             var media = await ProbeAvAsync(videoFile);
-            var activeScreen = ScreenNow();
-            var outputs = Outputs();
-            string avKey = AvKey("film", videoFile);
-            var policy = ActiveRules(avKey, activeScreen, outputs);
             var german = effSubLang is "de" or "deu" or "ger" ? GermanSidecar(videoFile) : null;
             var measured = KnownTiming(avKey, videoFile, german);
             var options = AvOptions(media, activeScreen, policy with {Timing="off"}, null, false, subDelayMs, audioDelayMs);
             string inputArgs=options.Remove("vf-add",out string? filter)?" --vf-add="+filter:"";
+            if (AudioFilter(policy.Dynamics) is { } audioFilter) inputArgs += " --af-add=" + audioFilter;
             string delayArgs = string.Concat(options.Select(opt => $" --{opt.Key}={opt.Value}"));
-            if (outputs.Any(o=>o.Id==policy.Route) && WasapiRoute(policy.Route) is {} route)
+            if (outputs.Any(o=>o.Id.Equals(policy.Route,StringComparison.OrdinalIgnoreCase)) && WasapiRoute(policy.Route) is {} route)
                 delayArgs += " --audio-device=" + route;
             else delayArgs += " --audio-device=auto";
             if (german != null && effDualSub == "off")
@@ -2984,20 +2935,33 @@ end)
             string native4KShaderOverride = ShaderPolicy(policy, media, activeScreen, playState.MpvUpscaler);
 
             string scriptArg = File.Exists(luaPath) ? $" --script=\"{luaPath}\" --script-opts=ucc_out=\"{telDir}\"{extAudioOpt}{secSubOpt}" : "";
-            string mpvArgs = $"--{{ \"{videoFile}\"{inputArgs} --}} --reset-on-next-file=vf --fullscreen --d3d11-flip=no --video-sync=audio --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --resume-playback=yes --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
-            _runner.LaunchDetached(mpvExe, mpvArgs);
-            _ = FollowPlaybackAsync(videoFile, media, activeScreen, german, german!=null && measured==null && media.Subs.Length>0, subDelayMs, audioDelayMs, measured);
+            string presentation=PresentationOptions(policy,native4KShaderOverride.Contains("ArtCNN",StringComparison.Ordinal));
+            string actualScaling=policy.Scaling=="player"?"player":native4KShaderOverride.Contains("ArtCNN",StringComparison.Ordinal)?"ArtCNN":
+                native4KShaderOverride.Contains("FSRCNNX",StringComparison.Ordinal)?"FSRCNNX":native4KShaderOverride.Contains("ewa_lanczos",StringComparison.Ordinal)?"EWA Lanczos":"native";
+            string mpvArgs = $"--{{ \"{videoFile}\"{inputArgs} --}} --reset-on-next-file=vf,af --fullscreen {presentation} --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --watch-later-options=start --resume-playback=no --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
+            if(scene!=null)mpvArgs+=" --pause=yes --ao=wasapi";
+            using var process=Process.Start(new ProcessStartInfo(mpvExe,mpvArgs) {
+                UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(mpvExe)!
+            });
+            if(process==null || process.WaitForExit(160))
+                return new {ok=false,message="mpv stopped before playback. Check the file and player settings."};
+            if(scene!=null && await scene.ConfirmAsync(process,videoFile) is {} error)
+                return new {ok=false,message=error};
+            _runner.Log("Cinema",$"Requested {Path.GetFileName(videoFile)} · {activeScreen.Label}",mpvArgs);
+            _ = FollowPlaybackAsync(videoFile, media, activeScreen, german, german!=null && measured==null && media.Subs.Length>0, subDelayMs, audioDelayMs, measured, avKey, process.Id, policy, RecordStart,
+                policy.Scaling=="player"?null:native4KShaderOverride.Split('"') is {Length:>=3} parts?parts[1]:"",presentation,scene);
 
             if (needBgPrimarySub || needBgDualSub)
             {
-                _ = FetchAndHotAttachSubtitlesToRunningMpvAsync(videoFile, effSubLang, needBgPrimarySub, effDualSub, needBgDualSub);
+                _ = FetchAndHotAttachSubtitlesToRunningMpvAsync(videoFile, effSubLang, needBgPrimarySub, effDualSub, needBgDualSub,
+                    process.Id,Interlocked.Read(ref _generation));
             }
-            string msg = $"mpv • {Path.GetFileName(videoFile)} • {media.Width}×{media.Height} • {media.Transfer} → {options.GetValueOrDefault("target-trc","player")} • {activeScreen.Mode}{langTag}{resumeSuffix}";
+            string msg = $"mpv • {Path.GetFileName(videoFile)} • {media.Width}×{media.Height} • {media.Transfer} → {options.GetValueOrDefault("target-trc","player")} • {activeScreen.Label}{langTag}{resumeSuffix}"+(scene!=null?" • "+scene.Summary:"");
             return new
             {
                 ok = true,
                 player = "mpv",
-                upscaler = native4KShaderOverride.Length > 0 ? "native" : playState.MpvUpscaler,
+                upscaler = actualScaling,
                 requested = options,
                 audioLang = effAudioLang,
                 subLang = effSubLang,
@@ -3006,60 +2970,16 @@ end)
             };
         }
 
-        // Sync effective Audio & Subtitle order + Loopback Web Server (:13579) to MPC-HC64 registry before launching
-        try
-        {
-            using var mpcLangKey = Registry.CurrentUser.CreateSubKey(@"Software\MPC-HC\MPC-HC\Settings");
-            mpcLangKey?.SetValue("AllowWebServer", 1, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("ListenPort", 13579, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("LocalHostOnly", 1, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("EnableWebServer", 1, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("WebServerPort", 13579, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("WebServerLocalhostOnly", 1, RegistryValueKind.DWord);
-            mpcLangKey?.SetValue("AudioLanguageOrder", BuildMpcLangOrder(effAudioLang, secAudio), RegistryValueKind.String);
-            if (effSubLang == "off")
-            {
-                mpcLangKey?.SetValue("SubtitlesLanguageOrder", "", RegistryValueKind.String);
-            }
-            else
-            {
-                mpcLangKey?.SetValue("SubtitlesLanguageOrder", BuildMpcLangOrder(effSubLang, secSub), RegistryValueKind.String);
-            }
-        }
-        catch { }
-
-        string smartScript = Path.Combine(ProcessRunner.GameToolsDir, "Start-SmartCinema.ps1");
-        bool suppressPopup = !File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "notification-policy.json"))
-                          || File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "quiet-popups.flag"));
-        string popupArg = suppressPopup ? " -NoPopup" : "";
-        string startMsArg = (startFromZero || startMs >= 5000) ? $" -StartMs {(startFromZero ? 0 : startMs)}" : "";
-        string dubScriptArg = preferredDub != null ? $" -DubPath \"{preferredDub.FilePath}\"" : "";
-        if (File.Exists(smartScript))
-        {
-            _runner.LaunchDetached(ProcessRunner.PsExe, $"-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{smartScript}\" -Profile {profile} -MoviePath \"{videoFile}\"{dubScriptArg}{startMsArg}{popupArg}");
-        }
-        else
-        {
-            string mpcDirect = UniversalPlatformResolver.ResolveToolExe("mpc-hc");
-            string mpcDub = preferredDub != null ? $" /dub \"{preferredDub.FilePath}\"" : "";
-            string mpcStart = (startFromZero || startMs >= 5000) ? $" /start {(startFromZero ? 0 : startMs)}" : "";
-            if (File.Exists(mpcDirect))
-                _runner.LaunchDetached(mpcDirect, $"\"{videoFile}\" /play /fullscreen{mpcStart}{mpcDub}");
-            else if (File.Exists(ProcessRunner.VlcExe))
-                _runner.LaunchDetached(ProcessRunner.VlcExe, $"\"{videoFile}\" --fullscreen" + (preferredDub != null ? $" --input-slave=\"{preferredDub.FilePath}\"" : ""));
-            else
-                _runner.LaunchDetached(videoFile);
-        }
-        return new
-        {
-            ok = true,
-            audioLang = effAudioLang,
-            subLang = effSubLang,
-            resumedAt = resumedLabel,
-            message = player == "CoupleCouchTv"
-                ? $"Date-Night Movie Started on 48\" LG OLED TV + Both Headphones Synchronized: {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}!"
-                : $"Launched {Path.GetFileName(videoFile)} in MPC-HC64 Smart Cinema ({profile}){langTag}{resumeSuffix}!"
-        };
+        string mpcDirect = UniversalPlatformResolver.ResolveToolExe("mpc-hc");
+        if (!File.Exists(mpcDirect))
+            return new {ok=false,message="MPC-HC is unavailable. Select another player or locate it in Companion Tools."};
+        string mpcDub = preferredDub != null ? $" /dub \"{preferredDub.FilePath}\"" : "";
+        string mpcStart = (startFromZero || startMs >= 5000) ? $" /start {(startFromZero ? 0 : startMs)}" : "";
+        string mpcSub = effSubLang=="de" && GermanSidecar(videoFile) is {} germanFile ? $" /sub \"{germanFile}\"" : "";
+        _runner.LaunchDetached(mpcDirect, $"\"{videoFile}\" /play /fullscreen{mpcStart}{mpcDub}{mpcSub}");
+        RecordStart();
+        return new {ok=true,player="mpchc",audioLang=effAudioLang,subLang=effSubLang,
+            resumedAt=resumedLabel,message=$"Requested MPC-HC · {Path.GetFileName(videoFile)}{resumeSuffix}. Check track selection in the player."};
     }
 
     public async Task<object> InspectFilmWithFfprobeAsync(string pathOrFolder)
@@ -3138,7 +3058,7 @@ end)
         return ("de", "ger", "German");
     }
 
-    public async Task<object> AutoPatchFilmSubtitlesAsync(string pathOrFolder, string? preferredLang = null, string? imdbId = null, bool allowBrowserFallback = true)
+    public async Task<object> AutoPatchFilmSubtitlesAsync(string pathOrFolder, string? preferredLang = null, string? imdbId = null, bool allowBrowserFallback = true, bool replaceMatched = false)
     {
         string videoFile = ResolveRealVideoFile(pathOrFolder);
         if (!File.Exists(videoFile)) return new { ok = false, message = "Video file not found." };
@@ -3210,35 +3130,18 @@ end)
                 return (cachedReferenceOnsetsMs, cachedReferenceSource);
 
             // Tier A: Embedded text subtitle stream (< 2s)
-            if (embeddedSubStreams > 0)
+            if (allowFullPacketScan && embeddedSubStreams>0 && TimingReference((await ProbeAvAsync(videoFile)).Subs) is {} track)
             {
-                var (embRefSrt, embLang, _) = await UniversalSubtitleMatchAndSyncEngine.TryExtractEmbeddedTextSubtitleSrtAsync(
-                    _runner, videoFile, lang2, durationSec, videoFps, allowAnyFullReference: true);
-                if (!string.IsNullOrWhiteSpace(embRefSrt))
+                var pkts=await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(
+                    _runner,videoFile,track.Index,track.Codec=="hdmv_pgs_subtitle");
+                if(pkts.Count>=36)
                 {
-                    var embCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(embRefSrt);
-                    if (embCues.Count >= 12)
-                    {
-                        cachedReferenceOnsetsMs = embCues.Where(c => c.IsSpokenDialogue).Select(c => c.StartMs).ToList();
-                        cachedReferenceSource = $"embedded_text_sub ({embLang})";
-                        return (cachedReferenceOnsetsMs, cachedReferenceSource);
-                    }
-                }
-
-                // Tier B: Embedded DVD VobSub / BluRay PGS packet PTS scan when explicitly requested
-                if (allowFullPacketScan)
-                {
-                    var pkts = await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(_runner, videoFile);
-                    if (pkts.Count >= 16)
-                    {
-                        cachedReferenceOnsetsMs = pkts;
-                        cachedReferenceSource = $"embedded_packet_pts ({pkts.Count} pkts)";
-                        return (cachedReferenceOnsetsMs, cachedReferenceSource);
-                    }
+                    cachedReferenceOnsetsMs=pkts;
+                    cachedReferenceSource=$"embedded {track.Language} {track.Codec} #{track.Index}";
+                    return (pkts,cachedReferenceSource);
                 }
             }
 
-            // Tier C: Fast 5-window distributed speech-band VAD (~2s even on 10 GB MKV!)
             cachedReferenceOnsetsMs = await UniversalSubtitleMatchAndSyncEngine.DetectDistributedVideoSpeechOnsetsFastAsync(_runner, videoFile, durationSec);
             cachedReferenceSource = "distributed_5win_vad";
             return (cachedReferenceOnsetsMs, cachedReferenceSource);
@@ -3258,13 +3161,13 @@ end)
                 return (false, "", verdict, new LinearSyncSolution(1.0, 0, "rejected", 0, 0, false));
             }
 
-            var sync = new LinearSyncSolution(1.0, 0, isExactMovieHash ? "exact_moviehash" : "not_needed", 0, 1.0, false);
+            var sync = new LinearSyncSolution(1.0, 0, isExactMovieHash ? "exact_moviehash" : "insufficient-reference", 0, 0, false);
             if (!isExactMovieHash && durationSec >= 180 && cues.Count >= 10)
             {
-                var (refOnsets, _) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: embeddedSubStreams > 0);
-                if (refOnsets.Count >= 8)
+                var (refOnsets, referenceKind) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: embeddedSubStreams > 0);
+                if (referenceKind!="distributed_5win_vad" && refOnsets.Count >= 36)
                 {
-                    var measuredFit = CinemaTiming.Measure(cues.Select(x=>x.StartMs), refOnsets);
+                    var measuredFit = CinemaTiming.MeasureWithCoverage(cues.Select(x=>x.StartMs), refOnsets,durationSec);
                     sync = new LinearSyncSolution(measuredFit.Reliable ? measuredFit.Speed : 1,
                         measuredFit.Reliable ? measuredFit.DelayMs : 0, measuredFit.Reason, measuredFit.After,
                         measuredFit.After/(double)Math.Max(1,measuredFit.Samples),measuredFit.Reliable);
@@ -3279,26 +3182,22 @@ end)
                 }
             }
 
+            if(!isExactMovieHash && !TimingSupported(sync) &&
+                (!allowBrowserFallback || sync.ScaleReason is "unverified-cut" or "ambiguous-repeated-cues" or "partial-subtitle"))
+            {
+                _runner.Log("Subtitle timing", $"Skipped {providerTag} · {sync.ScaleReason} · {sync.MatchedAnchors} held-out matches.");
+                return (false,"",verdict,sync);
+            }
             return (true, cleanSrt, verdict, sync);
         }
 
         async Task SaveBackupAndWriteSrtAsync(string outSrtPath, string cleanSrtContent)
         {
-            if (File.Exists(outSrtPath))
-            {
-                string bakPath = outSrtPath + ".ucc_sub_bak";
-                try
-                {
-                    if (!File.Exists(bakPath))
-                        File.Copy(outSrtPath, bakPath, overwrite: false);
-                }
-                catch { }
-            }
-            await File.WriteAllTextAsync(outSrtPath, cleanSrtContent, new UTF8Encoding(true));
+            await StoreSubtitleAsync(outSrtPath,cleanSrtContent,allowReplace:allowBrowserFallback || replaceMatched);
             InvalidateFilmsCache();
         }
 
-        // 1. Embedded Target-Language MKV/MP4 Text Stream Check FIRST (0 network latency, 100% exact timestamps!)
+        // An embedded text track preserves the timestamps in this container.
         if (embeddedSubStreams > 0)
         {
             var (embSrt, _, _) = await UniversalSubtitleMatchAndSyncEngine.TryExtractEmbeddedTextSubtitleSrtAsync(
@@ -3316,8 +3215,10 @@ end)
                     savedPath = outExt,
                     externalSubLangs = updatedSubLangs,
                     source = "Embedded MKV",
-                    synced = true,
-                    message = $"Extracted verified embedded {langLabel} subtitle: {Path.GetFileName(outExt)}!"
+                    synced=false,
+                    timingEvidence="embedded-timestamps",
+                    matchedSource=true,
+                    message = $"Extracted the embedded {langLabel} track. Original timestamps retained · {Path.GetFileName(outExt)}"
                 };
             }
         }
@@ -3658,10 +3559,12 @@ end)
             string outSrt = $"{baseNoExt}.{lang2}.srt";
             await SaveBackupAndWriteSrtAsync(outSrt, directHit.CleanSrt);
             var updatedSubLangs = DetectFilmSubtitleLanguages(videoFile);
+            bool timed=TimingSupported(directHit.Sync);
+            bool exact=directHit.Sync.ScaleReason=="exact_moviehash";
             string syncBadge = directHit.Sync.HasChange
-                ? $" (Auto-synced: {directHit.Sync.ScaleReason}, {directHit.Sync.OffsetMs:+#;-#;0} ms)"
-                : "";
-            _runner.Log("Subtitle Patch", $"Saved verified {langLabel} .srt via {directHit.SourceProvider}{syncBadge} -> {Path.GetFileName(outSrt)}");
+                ? $" · measured adjustment {directHit.Sync.OffsetMs:+#;-#;0} ms × {directHit.Sync.Scale:0.######}"
+                : timed?" · timestamps match the reference":exact?" · file hash match, timing unmeasured":" · timing unverified";
+            _runner.Log("Subtitle Patch",$"Saved {langLabel} via {directHit.SourceProvider}{syncBadge} · {Path.GetFileName(outSrt)}");
             return new
             {
                 ok = true,
@@ -3669,19 +3572,22 @@ end)
                 savedPath = outSrt,
                 externalSubLangs = updatedSubLangs,
                 source = directHit.SourceProvider,
-                synced = true,
+                synced=timed,
+                timingEvidence=directHit.Sync.ScaleReason,
+                matchedSource=timed || exact,
+                matchedAnchors=directHit.Sync.MatchedAnchors,
                 appliedFpsScale = Math.Round(directHit.Sync.Scale, 6),
                 appliedOffsetMs = directHit.Sync.OffsetMs,
-                message = $"Downloaded & verified {langLabel} subtitle via {directHit.SourceProvider}{syncBadge}: {Path.GetFileName(outSrt)}!"
+                message = $"Saved {langLabel} via {directHit.SourceProvider}{syncBadge} · {Path.GetFileName(outSrt)}"
             };
         }
 
-        // 3. Layer 5 Guaranteed Exact-Timed Cross-Language AI Fallback!
-        //    When 0 valid target-language subtitles exist online (e.g. Titus 1999 tt0120866 has 0 German uploads on OpenSubtitles),
-        //    acquire a runtime-verified & VobSub/VAD-synced English/original reference .SRT and translate every cue into lang2
-        //    while preserving 100.0% of the exact reference millisecond timestamps!
-        if (!lang2.Equals("en", StringComparison.OrdinalIgnoreCase) && !PcProfileManager.PortableIsolatedMode)
+        // Translation is a separate opt-in. The translated file inherits only
+        // the evidence available for the source timeline.
+        if (stCfg.TranslateMissingSubtitles && !lang2.Equals("en",StringComparison.OrdinalIgnoreCase) && !PcProfileManager.LocalOnly)
         {
+            bool timedReference=false;
+            bool matchedReference=false;
             string verifiedRefSrt = "";
             string refLang2 = "en";
             string refOrigin = "";
@@ -3696,6 +3602,7 @@ end)
                     verifiedRefSrt = embRef;
                     refLang2 = string.IsNullOrWhiteSpace(embLang) ? "auto" : NormalizeSubLang(embLang).Iso2;
                     refOrigin = "Embedded Reference";
+                    matchedReference=true;
                 }
             }
 
@@ -3709,22 +3616,8 @@ end)
                     refLang2 = "en";
                     refOrigin = $"{enHit.SourceProvider} EN Reference";
 
-                    // If the MKV has embedded VobSub/PGS subtitle packets (like Titus 1999 Stream #6 dvd_subtitle!),
-                    // lock the English reference .SRT directly to those exact packet PTS timestamps before translating!
-                    if (embeddedSubStreams > 0)
-                    {
-                        var pkts = await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(_runner, videoFile);
-                        var refCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(verifiedRefSrt);
-                        if (pkts.Count >= 20 && refCues.Count >= 20)
-                        {
-                            var pktSync = UniversalSubtitleMatchAndSyncEngine.SolveLinearSubtitleSync(pkts, refCues);
-                            if (pktSync.HasChange)
-                            {
-                                verifiedRefSrt = UniversalSubtitleMatchAndSyncEngine.TransformSrtTimestampsLinear(verifiedRefSrt, pktSync.Scale, pktSync.OffsetMs);
-                                refOrigin += $" + Packet-Locked ({pktSync.OffsetMs:+#;-#;0} ms)";
-                            }
-                        }
-                    }
+                    timedReference=TimingSupported(enHit.Sync);
+                    matchedReference=timedReference || enHit.Sync.ScaleReason=="exact_moviehash";
                 }
             }
 
@@ -3737,16 +3630,17 @@ end)
                     langLabel,
                     TryTranslateCueSliceViaCloudTurboAsync);
 
-                if (!string.IsNullOrWhiteSpace(translatedSrt) && changedCues > 5)
+                if (matchedReference && !string.IsNullOrWhiteSpace(translatedSrt) && changedCues > 5)
                 {
                     var transCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(translatedSrt);
                     var transVerdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(transCues, translatedSrt, durationSec, isSilentOrShort);
-                    if (transVerdict.IsValidForSave)
+                    var sourceCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(verifiedRefSrt);
+                    if (transVerdict.IsValidForSave && transCues.Select(c=>(c.StartMs,c.EndMs)).SequenceEqual(sourceCues.Select(c=>(c.StartMs,c.EndMs))))
                     {
                         string outSrt = $"{baseNoExt}.{lang2}.srt";
                         await SaveBackupAndWriteSrtAsync(outSrt, translatedSrt);
                         var updatedSubLangs = DetectFilmSubtitleLanguages(videoFile);
-                        _runner.Log("Subtitle Patch (Layer 5)", $"Built 100%-timed {langLabel} .srt ({transCues.Count} cues) from {refOrigin} via {transProv} -> {Path.GetFileName(outSrt)}");
+                        _runner.Log("Subtitle Patch (Layer 5)", $"Translated {langLabel} .srt ({transCues.Count} cues) from {refOrigin} via {transProv} -> {Path.GetFileName(outSrt)}");
                         return new
                         {
                             ok = true,
@@ -3754,9 +3648,11 @@ end)
                             savedPath = outSrt,
                             externalSubLangs = updatedSubLangs,
                             source = $"{refOrigin} -> {transProv}",
-                            synced = true,
+                            synced=timedReference,
+                            matchedSource=matchedReference,
+                            timingEvidence=timedReference?"measured-translation-source":"source-timestamps",
                             cueCount = transCues.Count,
-                            message = $"Built exact-timed {langLabel} subtitle ({transCues.Count} cues synced to full {durationSec / 60.0:0.0}m video via {refOrigin} + {transProv}): {Path.GetFileName(outSrt)}!"
+                            message = $"Translated {langLabel} from {refOrigin} via {transProv} · {transCues.Count} original cue times retained. Check translation quality."
                         };
                     }
                 }
@@ -3874,7 +3770,7 @@ end)
     }
 
     // --- 1-CLICK LOCAL SUBTITLE (.SRT/.ASS/.VTT/.ZIP) IMPORT & EXTERNAL DUBBING (DUBLAJ) STUDIO ---
-    private static string DecodeSubtitleBytesSmart(byte[] rawBytes, string lang2)
+    internal static string DecodeSubtitleBytesSmart(byte[] rawBytes, string lang2)
     {
         if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
             return Encoding.UTF8.GetString(rawBytes, 3, rawBytes.Length - 3);
@@ -4108,10 +4004,9 @@ end)
                         .ToList();
                     if (dirVideos.Count == 0) continue;
 
-                    string? matchedVid = dirVideos.FirstOrDefault(v => DoesSidecarStemMatchVideo(subFile, Path.GetFileNameWithoutExtension(v)));
-                    if (matchedVid == null && dirVideos.Count == 1)
-                        matchedVid = dirVideos[0];
-                    if (matchedVid == null) continue;
+                    var matches=dirVideos.Where(v=>Wave4SemanticMediaAndHardwareService.ExactSubtitleStem(v,subFile)).Take(2).ToList();
+                    if(matches.Count!=1)continue;
+                    string matchedVid=matches[0];
 
                     string vidStem = Path.GetFileNameWithoutExtension(matchedVid);
                     string subStem = Path.GetFileNameWithoutExtension(subFile);
@@ -4302,8 +4197,10 @@ end)
             string l2 = NormalizeSubLang(string.IsNullOrWhiteSpace(lang)
                 ? ExtractLangBadgeFromTokens(Path.GetFileNameWithoutExtension(sFile), LoadCinemaUserState().PreferredSubLang)
                 : lang).Iso2;
-            if (File.Exists(vFile))
-                targets.Add(("single", vFile, sFile, l2));
+            if(!File.Exists(vFile))return new {ok=false,message="Select the matching video."};
+            if(sFile.Length>0 && Wave4SemanticMediaAndHardwareService.SelectSubtitle(vFile,sFile)==null)
+                return new {ok=false,message="This subtitle could not be matched to the video. Check the filename before editing."};
+            targets.Add(("single", vFile, sFile, l2));
         }
         else
         {
@@ -4337,7 +4234,7 @@ end)
         }
 
         if (targets.Count == 0)
-            return new { ok = true, healedCount = 0, failedCount = 0, results = Array.Empty<object>(), message = "All scanned subtitles are already 100% healthy & matched!" };
+            return new { ok = true, healedCount = 0, failedCount = 0, results = Array.Empty<object>(), message = "No repairs proposed for the matched files. Dialogue timing may still need review." };
 
         int healedCount = 0;
         int failedCount = 0;
@@ -4353,37 +4250,46 @@ end)
 
                 if (File.Exists(sPath))
                 {
-                    string bak = sPath + ".ucc_sub_bak";
-                    try { if (!File.Exists(bak)) File.Copy(sPath, bak, overwrite: false); } catch { }
-
                     string raw = DecodeSubtitleBytesSmart(await File.ReadAllBytesAsync(sPath), l2);
                     var (cleanNorm, _, fmt) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw, fps);
                     var normCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(cleanNorm);
                     var verdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(normCues, cleanNorm, durSec, isSilentOrShort);
 
-                    // Case A: Subtitle was actually healthy runtime-wise, just polluted with ad-spam or saved in MicroDVD/ASS/VTT format!
-                    if (verdict.IsValidForSave && verdict.IssueCode == "healthy" && (raw != cleanNorm || fmt != "srt"))
+                    if(verdict.IsValidForSave && verdict.IssueCode=="healthy")
                     {
-                        await File.WriteAllTextAsync(sPath, cleanNorm, new UTF8Encoding(true));
-                        healedCount++;
-                        results.Add(new { file = Path.GetFileName(sPath), ok = true, action = "cleaned_and_normalized", cueCount = normCues.Count });
+                        bool edited=raw!=cleanNorm || fmt!="srt";
+                        if(edited) await StoreSubtitleAsync(sPath,cleanNorm,true);
+                        if(edited)healedCount++;
+                        results.Add(new {file=Path.GetFileName(sPath),ok=true,action=edited?"cleaned-and-normalized":"already-readable",cueCount=normCues.Count});
                         continue;
                     }
-
-                    // Case B: PAL/NTSC FPS speed drift -> align linearly via Wave4 AutoAlignSubtitleAsync!
-                    if (verdict.IsValidForSave && verdict.IssueCode == "fps_speed_drift" && _wave4 != null)
+                    if(verdict.IssueCode=="fps_speed_drift")
                     {
-                        await File.WriteAllTextAsync(sPath, cleanNorm, new UTF8Encoding(true));
-                        await _wave4.AutoAlignSubtitleAsync(vPath, sPath, manualShiftMs: null, dryRun: false);
+                        var track=TimingReference((await ProbeAvAsync(vPath)).Subs);
+                        List<long> reference=track==null?[]:await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(
+                            _runner,vPath,track.Index,track.Codec=="hdmv_pgs_subtitle");
+                        var fit=CinemaTiming.MeasureWithCoverage(normCues.Select(c=>c.StartMs),reference,durSec);
+                        if(!fit.Reliable)
+                        {
+                            failedCount++;
+                            results.Add(new{file=Path.GetFileName(sPath),ok=false,action="timing-review",message=fit.Reason});
+                            continue;
+                        }
+                        var adjusted=UniversalSubtitleMatchAndSyncEngine.TransformSrtTimestampsLinear(cleanNorm,fit.Speed,fit.DelayMs);
+                        var after=Wave4SemanticMediaAndHardwareService.ParseSrtCues(adjusted);
+                        var checkedFile=UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(after,adjusted,durSec,isSilentOrShort);
+                        if(!checkedFile.IsValidForSave || after.Count!=normCues.Count)
+                            throw new InvalidDataException("Adjustment failed verification. Original subtitles retained.");
+                        await StoreSubtitleAsync(sPath,adjusted,true);
                         healedCount++;
-                        results.Add(new { file = Path.GetFileName(sPath), ok = true, action = "linear_fps_resynced", cueCount = normCues.Count });
+                        results.Add(new{file=Path.GetFileName(sPath),ok=true,action="measured-and-adjusted",fit.DelayMs,fit.Speed,fit.After});
                         continue;
                     }
                 }
 
                 // Case C: Wrong movie/episode (e.g. Titus 48m Rome TV sub on 162m film), forced-only 4-cue sub, or collapsed timestamps!
                 // Replace with 7-Layer verified target-language .SRT (or Layer 5 exact-timed English -> target AI translation)!
-                dynamic patchRes = await AutoPatchFilmSubtitlesAsync(vPath, l2, imdbId: null, allowBrowserFallback: false);
+                dynamic patchRes = await AutoPatchFilmSubtitlesAsync(vPath, l2, imdbId: null, allowBrowserFallback: false,replaceMatched:true);
                 bool patchedOk = patchRes.ok;
                 if (patchedOk)
                 {
@@ -4391,10 +4297,10 @@ end)
                     // If old broken subtitle had a non-standard filename (e.g. Movie.srt instead of Movie.de.srt), update/remove stale duplicate so mpv loads the healed one!
                     if (!string.IsNullOrEmpty(sPath) && File.Exists(sPath) && !string.Equals(Path.GetFullPath(sPath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
                     {
-                        try { File.Copy(savedPath, sPath, overwrite: true); } catch { }
+                        await StoreSubtitleAsync(sPath,await File.ReadAllTextAsync(savedPath),true);
                     }
                     healedCount++;
-                    results.Add(new { file = Path.GetFileName(string.IsNullOrEmpty(sPath) ? savedPath : sPath), ok = true, action = "replaced_with_verified_synced_srt", message = (string)patchRes.message });
+                    results.Add(new { file = Path.GetFileName(savedPath), ok = true, action = (bool)patchRes.synced?"measured-and-saved":"matched-source", message = (string)patchRes.message });
                 }
                 else
                 {
@@ -4707,7 +4613,10 @@ end)
             activeVisualProfile,
             cinemaPlayer = string.IsNullOrWhiteSpace(userSt.CinemaPlayer) ? "mpv" : userSt.CinemaPlayer,
             mpvUpscaler = string.IsNullOrWhiteSpace(userSt.MpvUpscaler) ? "FSRCNNX_x2_16-0-4-1" : userSt.MpvUpscaler,
-            mpvInverseToneMapping = userSt.MpvInverseToneMapping,
+            outputRoles = userSt.OutputRoles ?? new CinemaDevices(),
+            audioOutputs = Outputs(),
+            dualSubExplicit = userSt.DualSubExplicit,
+            translateMissingSubtitles = userSt.TranslateMissingSubtitles,
             mpvInstalled = File.Exists(ProcessRunner.MpvExe) || File.Exists(UniversalPlatformResolver.ResolveToolExe("mpv")),
             preferredAudioLang = string.IsNullOrWhiteSpace(userSt.PreferredAudioLang) ? "de" : userSt.PreferredAudioLang,
             secondaryAudioLang = string.IsNullOrWhiteSpace(userSt.SecondaryAudioLang) ? "en" : userSt.SecondaryAudioLang,
@@ -4750,326 +4659,110 @@ end)
         };
     }
 
-    private async Task FetchAndHotAttachSubtitlesToRunningMpvAsync(
-        string videoFile,
-        string primaryLang,
-        bool fetchPrimary,
-        string dualLang,
-        bool fetchDual)
+    internal static bool TimingSupported(LinearSyncSolution evidence) =>
+        evidence.HasChange && evidence.ScaleReason=="consistent-offset-or-drift" || evidence.ScaleReason=="already-aligned";
+
+    internal static async Task StoreSubtitleAsync(string file, string text, bool allowReplace)
     {
+        if(string.IsNullOrWhiteSpace(text) || !Path.GetExtension(file).Equals(".srt",StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Select a nonempty SRT file.");
+        bool exists=File.Exists(file);
+        if(exists && !allowReplace)throw new IOException("An existing subtitle was preserved.");
+        if(exists && (File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("Choose the original subtitle file, not a link.");
+        string staging=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+        string backup=file+".ucc_sub_bak";
+        if(File.Exists(backup))backup+="."+Guid.NewGuid().ToString("N");
+        try
+        {
+            await File.WriteAllTextAsync(staging,text,new UTF8Encoding(true));
+            if(await File.ReadAllTextAsync(staging)!=text)throw new IOException("Subtitle write could not be verified.");
+            if(exists)File.Replace(staging,file,backup);
+            else File.Move(staging,file);
+        }
+        finally { if(File.Exists(staging))File.Delete(staging); }
+    }
+
+    internal static bool SameAbsoluteFile(string? current,string expected)
+    {
+        try
+        {
+            return !string.IsNullOrWhiteSpace(current) && Path.IsPathFullyQualified(current) && Path.IsPathFullyQualified(expected) &&
+                Path.GetFullPath(current).Equals(Path.GetFullPath(expected),StringComparison.OrdinalIgnoreCase);
+        }
+        catch {return false;}
+    }
+
+    internal static bool SubtitleSessionIsCurrent(Dictionary<int,JsonElement>? state,string file,int pid) =>
+        state!=null && state.TryGetValue(1,out var path) && path.ValueKind==JsonValueKind.String &&
+        SameAbsoluteFile(path.GetString(),file) && state.TryGetValue(2,out var player) &&
+        player.ValueKind==JsonValueKind.Number && player.TryGetInt32(out int actual) && actual==pid && pid>0;
+
+    private async Task FetchAndHotAttachSubtitlesToRunningMpvAsync(string videoFile,string primaryLang,bool fetchPrimary,
+        string dualLang,bool fetchDual,int pid,long generation)
+    {
+        async Task<Dictionary<int,JsonElement>?> Read()
+        {
+            if(generation!=Interlocked.Read(ref _generation))return null;
+            var state=await QueryMpvIpcPropertiesAsync(["path","pid","track-list","current-tracks/sub","current-tracks/sub2",
+                "sub-visibility","secondary-sub-visibility","sid","secondary-sid"],900);
+            return generation==Interlocked.Read(ref _generation) && SubtitleSessionIsCurrent(state,videoFile,pid)?state:null;
+        }
+        async Task<bool> Send(params object[] command)=>
+            (await SendMpvIpcCommandsAsync([command],1000,pid,generation:generation)).Ok;
+        static string Property(JsonElement node,string key)=>node.ValueKind==JsonValueKind.Object &&
+            node.TryGetProperty(key,out var v)?v.ToString():"";
+        async Task Fetch(string lang,bool secondary)
+        {
+            if(lang=="off")return;
+            int slot=secondary?5:4,visibility=secondary?7:6;
+            var start=await Read();
+            if(start==null || start.TryGetValue(visibility,out var visible) && visible.ValueKind==JsonValueKind.False)return;
+            var (shortLang,iso3,_)=NormalizeSubLang(lang);
+            bool Matches(JsonElement tr)
+            {
+                string tag=Property(tr,"lang").Split('-')[0];
+                return tag.Equals(shortLang,StringComparison.OrdinalIgnoreCase) || tag.Equals(iso3,StringComparison.OrdinalIgnoreCase) ||
+                    shortLang=="de" && tag.Equals("ger",StringComparison.OrdinalIgnoreCase);
+            }
+            if(Matches(start.GetValueOrDefault(slot)))return;
+            string initial=Property(start.GetValueOrDefault(slot),"id");
+            string selected=start.GetValueOrDefault(slot+4).ToString();
+            var download=JsonSerializer.SerializeToElement(await AutoPatchFilmSubtitlesAsync(videoFile,lang,null,allowBrowserFallback:false));
+            if(!download.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True ||
+                !download.TryGetProperty("matchedSource",out var match) || match.ValueKind!=JsonValueKind.True)return;
+            string saved=Property(download,"savedPath");
+            if(!File.Exists(saved) || !SameAbsoluteFile(saved,Path.ChangeExtension(videoFile,shortLang+".srt")))return;
+            var state=await Read();
+            bool Unchanged(Dictionary<int,JsonElement>? live) => live!=null &&
+                Property(live.GetValueOrDefault(slot),"id")==initial && live.GetValueOrDefault(slot+4).ToString()==selected &&
+                (!live.TryGetValue(visibility,out var showing) || showing.ValueKind!=JsonValueKind.False);
+            if(!Unchanged(state) || !await Send("sub-add",saved,"auto","UCC "+shortLang.ToUpperInvariant(),shortLang))return;
+            var added=await Read();
+            if(added==null || !added.TryGetValue(3,out var tracks) || tracks.ValueKind!=JsonValueKind.Array)return;
+            var track=tracks.EnumerateArray().LastOrDefault(t=>Property(t,"type")=="sub" &&
+                SameAbsoluteFile(Property(t,"external-filename"),saved) && Matches(t));
+            if(!int.TryParse(Property(track,"id"),out int id) || id<1)return;
+            if(Property(added.GetValueOrDefault(slot),"id")!=id.ToString(CultureInfo.InvariantCulture))
+            {
+                if(!Unchanged(added) || !await Send("set_property",secondary?"secondary-sid":"sid",id))return;
+            }
+            var result=await Read();
+            if(result==null || !result.TryGetValue(slot,out var current) || !Matches(current) ||
+                !SameAbsoluteFile(Property(current,"external-filename"),saved) ||
+                !result.TryGetValue(visibility,out var shown) || shown.ValueKind!=JsonValueKind.True)return;
+            bool timed=download.TryGetProperty("synced",out var measured) && measured.ValueKind==JsonValueKind.True;
+            string message=$"{shortLang.ToUpperInvariant()} subtitle selected · "+(timed?"timing matched the reference":"timing unmeasured");
+            _runner.Log("Subtitles",message);
+            await Send("show-text",message,3000);
+        }
         try
         {
             await Task.Delay(950);
-
-            // Check if mpv already selected an embedded subtitle track matching primaryLang (0ms zero-demux fast exit!)
-            bool primarySatisfiedByEmbedded = false;
-            var props = await QueryMpvIpcPropertiesAsync(new[] { "path", "track-list" }, 650);
-            if (props != null && props.TryGetValue(2, out var tlEl) && tlEl.ValueKind == JsonValueKind.Array)
-            {
-                var (iso2, iso3, _) = NormalizeSubLang(primaryLang);
-                foreach (var tr in tlEl.EnumerateArray())
-                {
-                    string tType = tr.TryGetProperty("type", out var tp) && tp.ValueKind == JsonValueKind.String ? (tp.GetString() ?? "") : "";
-                    bool sel = tr.TryGetProperty("selected", out var sl) && sl.ValueKind == JsonValueKind.True;
-                    string tLang = tr.TryGetProperty("lang", out var lg) && lg.ValueKind == JsonValueKind.String ? (lg.GetString() ?? "") : "";
-                    if (tType.Equals("sub", StringComparison.OrdinalIgnoreCase) && sel
-                        && (tLang.Equals(iso2, StringComparison.OrdinalIgnoreCase) || tLang.Equals(iso3, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        primarySatisfiedByEmbedded = true;
-                        break;
-                    }
-                }
-            }
-
-            if (fetchPrimary && !primarySatisfiedByEmbedded && primaryLang != "off")
-            {
-                _ = await SendMpvIpcCommandsAsync(new[]
-                {
-                    new object[] { "show-text", $"Syncing {primaryLang.ToUpperInvariant()} subtitle in background…", 2600 }
-                }, 450);
-
-                var subObj = await AutoPatchFilmSubtitlesAsync(videoFile, primaryLang, null, allowBrowserFallback: false);
-                var subEl = JsonSerializer.SerializeToElement(subObj);
-                if (subEl.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True
-                    && subEl.TryGetProperty("savedPath", out var spEl) && spEl.ValueKind == JsonValueKind.String)
-                {
-                    string savedSrt = spEl.GetString() ?? "";
-                    if (File.Exists(savedSrt) && await IsMpvStillPlayingFileAsync(videoFile))
-                    {
-                        await SendMpvIpcCommandsAsync(new[]
-                        {
-                            new object[] { "sub-add", savedSrt, "select" },
-                            new object[] { "show-text", $"Synced {primaryLang.ToUpperInvariant()} subtitle ✓", 3200 }
-                        }, 800);
-                    }
-                }
-            }
-
-            if (fetchDual && dualLang != "off")
-            {
-                var dualObj = await AutoPatchFilmSubtitlesAsync(videoFile, dualLang, null, allowBrowserFallback: false);
-                var dualEl = JsonSerializer.SerializeToElement(dualObj);
-                if (dualEl.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True
-                    && dualEl.TryGetProperty("savedPath", out var spEl) && spEl.ValueKind == JsonValueKind.String)
-                {
-                    string savedDualSrt = spEl.GetString() ?? "";
-                    if (File.Exists(savedDualSrt) && await IsMpvStillPlayingFileAsync(videoFile))
-                    {
-                        await SendMpvIpcCommandsAsync(new[]
-                        {
-                            new object[] { "sub-add", savedDualSrt, "auto" }
-                        }, 800);
-                    }
-                }
-            }
+            if(fetchPrimary)await Fetch(primaryLang,false);
+            if(fetchDual)await Fetch(dualLang,true);
         }
-        catch { }
-    }
-
-    private static async Task<bool> IsMpvStillPlayingFileAsync(string expectedVideoFile)
-    {
-        var props = await QueryMpvIpcPropertiesAsync(new[] { "path" }, 500);
-        if (props == null || !props.TryGetValue(1, out var pEl) || pEl.ValueKind != JsonValueKind.String)
-            return false;
-        string cur = (pEl.GetString() ?? "").Trim().Trim('"');
-        return string.Equals(Path.GetFileName(cur), Path.GetFileName(expectedVideoFile), StringComparison.OrdinalIgnoreCase);
-    }
-
-    public static void ApplyMpcSmartCinemaProfileNative(string prof)
-    {
-        if (prof is not ("Reference35mm" or "Restoration4K")) return;
-        bool is35mm = prof == "Reference35mm";
-        try
-        {
-            using (var vr = Registry.CurrentUser.OpenSubKey(@"Software\MPC-BE Filters\MPC Video Renderer", writable: true))
-            {
-                if (vr != null)
-                {
-                    vr.SetValue("VPScaling", is35mm ? 0 : 1, RegistryValueKind.DWord);
-                    vr.SetValue("VPSuperResolution", is35mm ? 0 : 2, RegistryValueKind.DWord);
-                    vr.SetValue("Upscaling", 5, RegistryValueKind.DWord);
-                    vr.SetValue("Dither", 1, RegistryValueKind.DWord);
-                    vr.SetValue("TextureFormat", 16, RegistryValueKind.DWord);
-                }
-            }
-            using (var mpc = Registry.CurrentUser.OpenSubKey(@"Software\MPC-HC\MPC-HC\Settings", writable: true))
-            {
-                if (mpc != null)
-                {
-                    mpc.SetValue("Shaders11PreScale", is35mm ? "" : "Debanding.hlsl|", RegistryValueKind.String);
-                    mpc.SetValue("Shaders11PostScale", is35mm ? "" : "Adaptive sharpen.hlsl|", RegistryValueKind.String);
-                    mpc.SetValue("ToggleShader", is35mm ? 0 : 1, RegistryValueKind.DWord);
-                    mpc.SetValue("ToggleShader11", is35mm ? 0 : 1, RegistryValueKind.DWord);
-                }
-            }
-            File.WriteAllText(Path.Combine(ProcessRunner.GameToolsDir, "cinema-visual-mode.txt"), prof, Encoding.ASCII);
-        }
-        catch { }
-    }
-
-    public async Task<object> SaveCinemaEngineSettingsAsync(JsonElement p, bool persistDisplayPeakNits = true)
-    {
-        if (p.TryGetProperty("visualProfile", out var vp))
-        {
-            string prof = vp.GetString() ?? "";
-            if (prof is "Reference35mm" or "Restoration4K")
-            {
-                // Apply natively in <0.2ms instead of spawning a cold 2-second external powershell.exe Start-SmartCinema.ps1 process!
-                ApplyMpcSmartCinemaProfileNative(prof);
-            }
-        }
-
-        using (var vr = Registry.CurrentUser.CreateSubKey(@"Software\MPC-BE Filters\MPC Video Renderer"))
-        {
-            if (p.TryGetProperty("textureFormat", out var tf)) vr.SetValue("TextureFormat", tf.GetInt32(), RegistryValueKind.DWord);
-            if (p.TryGetProperty("hdrPassthrough", out var hp)) vr.SetValue("HdrPassthrough", hp.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            if (p.TryGetProperty("hdrPreferDoVi", out var dv)) vr.SetValue("HdrPreferDoVi", dv.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            if (p.TryGetProperty("hdrDisplayNits", out var nits))
-            {
-                int clampedNits = Math.Clamp(nits.GetInt32(), 400, 4000);
-                vr.SetValue("HdrDisplayNits", clampedNits, RegistryValueKind.DWord);
-                // Only persist into canonical hdr-nits-config.json (+ pc-profile.json) on explicit user calibration saves,
-                // never from automatic per-film/per-TV playback recipes (prevents TV 800 nits from poisoning Desk OLED 1300 nits!).
-                if (persistDisplayPeakNits)
-                {
-                    try
-                    {
-                        var hdrSvc = new HdrGuardAndModUpdaterService(_runner);
-                        var nCfg = hdrSvc.LoadNitsConfig();
-                        bool onTvNow = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode.Contains("TV", StringComparison.OrdinalIgnoreCase);
-                        if (onTvNow) nCfg.Tv48PeakNits = Math.Clamp(clampedNits, 400, 1500);
-                        else if (NativeDisplaySwitchHelper.GetPrimaryRefreshRateHz() >= 360) nCfg.Desk480PeakNits = Math.Clamp(clampedNits, 400, 2000);
-                        else nCfg.Desk32PeakNits = Math.Clamp(clampedNits, 400, 2000);
-                        hdrSvc.SaveNitsConfig(nCfg);
-                    }
-                    catch { }
-                }
-            }
-            if (p.TryGetProperty("hdrOsdBrightness", out var osdB)) vr.SetValue("HdrOsdBrightness", Math.Clamp(osdB.GetInt32(), 0, 2), RegistryValueKind.DWord);
-            if (p.TryGetProperty("showStatisticsOverlay", out var st)) vr.SetValue("ShowStatistics", st.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-        }
-
-        using (var mpc = Registry.CurrentUser.CreateSubKey(@"Software\MPC-HC\MPC-HC\Settings"))
-        {
-            string spStyle = (mpc.GetValue("SPDefaultStyle") as string)
-                ?? "20;20;20;20;2;0;2.000000;2.000000;3.000000;3.000000;0xc8c8c8;0x00ffff;0x000000;0x000000;0x00;0x00;0x00;0x80;1;Calibri;18.000000;100.000000;100.000000;0.000000;700;0;0;0;0;0.000000;0.000000;0.000000;0.000000;2";
-            var parts = spStyle.Split(';');
-            if (parts.Length >= 34)
-            {
-                if (p.TryGetProperty("colorHex", out var ch))
-                {
-                    string hex = (ch.GetString() ?? "#C8C8C8").TrimStart('#');
-                    if (hex.Length == 6)
-                        parts[10] = $"0x{hex.Substring(4, 2).ToLowerInvariant()}{hex.Substring(2, 2).ToLowerInvariant()}{hex.Substring(0, 2).ToLowerInvariant()}";
-                }
-                if (p.TryGetProperty("fontFamily", out var ff) && !string.IsNullOrWhiteSpace(ff.GetString()))
-                    parts[19] = ff.GetString()!.Replace(";", "");
-                if (p.TryGetProperty("fontSize", out var fs))
-                    parts[20] = string.Create(CultureInfo.InvariantCulture, $"{Math.Clamp(fs.GetInt32(), 10, 42):F6}");
-                if (p.TryGetProperty("bold", out var bd))
-                    parts[24] = bd.GetBoolean() ? "700" : "400";
-                mpc.SetValue("SPDefaultStyle", string.Join(";", parts), RegistryValueKind.String);
-            }
-
-            if (p.TryGetProperty("verticalPosPct", out var vpos)) mpc.SetValue("SPVerPos", Math.Clamp(vpos.GetInt32(), 60, 98), RegistryValueKind.DWord);
-            if (p.TryGetProperty("overrideAllStyles", out var oas))
-            {
-                mpc.SetValue("OverrideDefaultStyle", 1, RegistryValueKind.DWord);
-                mpc.SetValue("OverrideAllStyles", oas.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            }
-            bool hasExplicitAutoDownload = p.TryGetProperty("autoDownload", out var ad)
-                && (ad.ValueKind == JsonValueKind.True || ad.ValueKind == JsonValueKind.False);
-            if (hasExplicitAutoDownload)
-            {
-                mpc.SetValue("AutoDownloadSubtitles", ad.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-                mpc.SetValue("AutoSaveDownloadedSubtitles", ad.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            }
-            if (p.TryGetProperty("launchFullScreen", out var lfs)) mpc.SetValue("LaunchFullScreen", lfs.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            if (p.TryGetProperty("showSeekOsd", out var so)) mpc.SetValue("ShowOSD", so.GetBoolean() ? 1 : 0, RegistryValueKind.DWord);
-            if (p.TryGetProperty("audioSyncDelayMs", out var syncMs))
-            {
-                int ms = Math.Clamp(syncMs.GetInt32(), -5000, 5000);
-                mpc.SetValue("EnableAudioTimeShift", ms != 0 ? 1 : 0, RegistryValueKind.DWord);
-                mpc.SetValue("AudioTimeShift", ms, RegistryValueKind.DWord);
-            }
-
-            // Persist preferred & secondary Audio + Text/Subtitle languages (Default: German 'de' + English 'en') & sync to MPC-HC64!
-            if (p.TryGetProperty("preferredAudioLang", out _) || p.TryGetProperty("secondaryAudioLang", out _) || p.TryGetProperty("preferredSubLang", out _) || p.TryGetProperty("secondarySubLang", out _) || p.TryGetProperty("subtitlesMode", out _) || p.TryGetProperty("dualSubMode", out _) || p.TryGetProperty("autoFetchSubOnPlay", out _))
-            {
-                var st = LoadCinemaUserState();
-                if (p.TryGetProperty("preferredAudioLang", out var paEl))
-                    st.PreferredAudioLang = NormalizeSubLang(paEl.GetString()).Iso2;
-                if (p.TryGetProperty("secondaryAudioLang", out var saEl))
-                    st.SecondaryAudioLang = NormalizeSubLang(saEl.GetString()).Iso2;
-                if (p.TryGetProperty("preferredSubLang", out var prefEl))
-                    st.PreferredSubLang = NormalizeSubLang(prefEl.GetString()).Iso2;
-                if (p.TryGetProperty("secondarySubLang", out var secEl))
-                    st.SecondarySubLang = NormalizeSubLang(secEl.GetString()).Iso2;
-                bool hasSubtitlesMode = p.TryGetProperty("subtitlesMode", out var smEl);
-                if (hasSubtitlesMode)
-                    st.SubtitlesMode = string.Equals(smEl.GetString(), "off", StringComparison.OrdinalIgnoreCase) ? "off" : "auto";
-                if (p.TryGetProperty("dualSubMode", out var dsmEl) && dsmEl.ValueKind == JsonValueKind.String)
-                {
-                    string dsmRaw = (dsmEl.GetString() ?? "").Trim();
-                    st.DualSubMode = string.IsNullOrEmpty(dsmRaw) || string.Equals(dsmRaw, "off", StringComparison.OrdinalIgnoreCase)
-                        ? "off"
-                        : NormalizeSubLang(dsmRaw).Iso2;
-                }
-                if (p.TryGetProperty("autoFetchSubOnPlay", out var afEl))
-                    st.AutoFetchSubOnPlay = afEl.GetBoolean();
-                SaveCinemaUserState(st);
-                FilmsCacheInvalidated?.Invoke();
-                try { _userCustom?.SyncLanguagesFromCinema(st.PreferredAudioLang, st.PreferredSubLang); } catch { }
-
-                mpc.SetValue("AudioLanguageOrder", BuildMpcLangOrder(st.PreferredAudioLang, st.SecondaryAudioLang), RegistryValueKind.String);
-                string subOrder = st.SubtitlesMode == "off" ? "" : BuildMpcLangOrder(st.PreferredSubLang, st.SecondarySubLang);
-                mpc.SetValue("SubtitlesLanguageOrder", subOrder, RegistryValueKind.String);
-                if (!hasExplicitAutoDownload && hasSubtitlesMode)
-                {
-                    mpc.SetValue("AutoDownloadSubtitles", st.SubtitlesMode == "off" ? 0 : 1, RegistryValueKind.DWord);
-                    mpc.SetValue("AutoSaveDownloadedSubtitles", st.SubtitlesMode == "off" ? 0 : 1, RegistryValueKind.DWord);
-                }
-            }
-        }
-
-        if (p.TryGetProperty("audioTarget", out var at))
-        {
-            string target = (at.GetString() ?? "Desk") == "TV" ? "TV" : "Desk";
-            await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-CinemaAudioMode.ps1"),
-                new[] { "-Target", target }, 8000, true, $"Cinema Audio -> {target}");
-        }
-
-        // Persist mpv Neural 4K player / upscaler choices and sync mpv.conf live
-        try
-        {
-            var stMpv = LoadCinemaUserState();
-            bool mpvChanged = false;
-            if (p.TryGetProperty("cinemaPlayer", out var cpEl))
-            {
-                string cp = (cpEl.GetString() ?? "mpv").ToLowerInvariant();
-                if (cp is "mpv" or "mpchc") { stMpv.CinemaPlayer = cp; mpvChanged = true; }
-            }
-            if (p.TryGetProperty("mpvUpscaler", out var muEl))
-            {
-                string mu = muEl.GetString() ?? "FSRCNNX_x2_16-0-4-1";
-                if (mu is "ArtCNN_C4F32" or "FSRCNNX_x2_16-0-4-1" or "EWA_Lanczos") { stMpv.MpvUpscaler = mu; mpvChanged = true; }
-            }
-            if (p.TryGetProperty("mpvInverseToneMapping", out var itmEl))
-            {
-                stMpv.MpvInverseToneMapping = itmEl.GetBoolean();
-                mpvChanged = true;
-            }
-            if (mpvChanged) SaveCinemaUserState(stMpv);
-
-            string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-            if (File.Exists(mpvConf))
-            {
-                string raw = File.ReadAllText(mpvConf);
-                // Guard: ArtCNN_C4F32 MUST use Vulkan (D3D11 FXC hangs compiling its unrolled compute loop at 4K fullscreen!)
-                string gpuApiLine = stMpv.MpvUpscaler == "ArtCNN_C4F32" ? "gpu-api=vulkan" : "gpu-api=d3d11";
-                string shaderLine = stMpv.MpvUpscaler switch
-                {
-                    "ArtCNN_C4F32" => "glsl-shaders=\"~~/shaders/ArtCNN_C4F32.glsl;~~/shaders/KrigBilateral.glsl;~~/shaders/SSimDownscaler.glsl\"",
-                    "EWA_Lanczos" => "glsl-shaders=\"~~/shaders/KrigBilateral.glsl;~~/shaders/SSimDownscaler.glsl\"",
-                    _ => "glsl-shaders=\"~~/shaders/FSRCNNX_x2_16-0-4-1.glsl;~~/shaders/KrigBilateral.glsl;~~/shaders/SSimDownscaler.glsl\""
-                };
-                string next = Regex.Replace(raw, @"(?m)^gpu-api=.*$", gpuApiLine);
-                next = Regex.Replace(next, @"(?m)^glsl-shaders=.*$", shaderLine);
-                bool itmOn = stMpv.MpvInverseToneMapping;
-                next = Regex.Replace(next, @"(?m)^inverse-tone-mapping=.*$", $"inverse-tone-mapping={(itmOn ? "yes" : "no")}");
-                next = Regex.Replace(next, @"(?m)^target-prim=.*$", $"target-prim={(itmOn ? "bt.2020" : "auto")}");
-                next = Regex.Replace(next, @"(?m)^target-trc=.*$", $"target-trc={(itmOn ? "pq" : "auto")}");
-                if (p.TryGetProperty("hdrDisplayNits", out var nitsEl))
-                    next = Regex.Replace(next, @"(?m)^target-peak=\d+", $"target-peak={Math.Clamp(nitsEl.GetInt32(), 400, 4000)}");
-                if (p.TryGetProperty("colorHex", out var chEl))
-                {
-                    string hx = (chEl.GetString() ?? "#C8C8C8").Trim();
-                    if (Regex.IsMatch(hx, @"^#[0-9a-fA-F]{6}$"))
-                        next = Regex.Replace(next, @"(?m)^sub-color=.*$", $"sub-color=\"{hx.ToUpperInvariant()}\"");
-                }
-                if (p.TryGetProperty("preferredAudioLang", out _) || p.TryGetProperty("secondaryAudioLang", out _))
-                {
-                    string alang = BuildLangPriorityList(stMpv.PreferredAudioLang, stMpv.SecondaryAudioLang, includeAliases: true);
-                    if (Regex.IsMatch(next, @"(?m)^alang=.*$"))
-                        next = Regex.Replace(next, @"(?m)^alang=.*$", $"alang={alang}");
-                    else
-                        next = next.TrimEnd() + $"\nalang={alang}\n";
-                }
-                if (p.TryGetProperty("preferredSubLang", out _) || p.TryGetProperty("secondarySubLang", out _) || p.TryGetProperty("subtitlesMode", out _))
-                {
-                    string slang = BuildLangPriorityList(stMpv.PreferredSubLang, stMpv.SecondarySubLang, includeAliases: true);
-                    if (Regex.IsMatch(next, @"(?m)^slang=.*$"))
-                        next = Regex.Replace(next, @"(?m)^slang=.*$", $"slang={slang}");
-                    else
-                        next = next.TrimEnd() + $"\nslang={slang}\n";
-                }
-                if (next != raw) File.WriteAllText(mpvConf, next, new UTF8Encoding(false));
-            }
-        }
-        catch { }
-
-        _runner.Log("Cinema Engine", "Updated Cinema Engine (mpv Neural 4K + MPC-HC64/MPCVR HDR/Subtitle/Audio)");
-        return new { ok = true, message = "Saved Cinema Engine (mpv Neural 4K + MPC-HC64), Subtitle & Audio settings!" };
+        catch(Exception ex){_runner.Log("Subtitles","Background attachment stopped. Check selected tracks.",ex.GetType().Name);}
     }
 
     // --- MEDIA SERVERS & YT-DLP 4K STREAMER / DOWNLOADER ---
@@ -5447,12 +5140,12 @@ end)
         };
     }
 
-    private static async Task<Dictionary<int, JsonElement>?> QueryMpvIpcPropertiesAsync(IReadOnlyList<string> properties, int timeoutMs = 450)
+    private static async Task<Dictionary<int, JsonElement>?> QueryMpvIpcPropertiesAsync(IReadOnlyList<string> properties, int timeoutMs = 450, string pipeName = "ucc-mpv")
     {
         try
         {
             using var cts = new CancellationTokenSource(timeoutMs);
-            await using var pipe = new NamedPipeClientStream(".", "ucc-mpv", PipeDirection.InOut, PipeOptions.Asynchronous);
+            await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await pipe.ConnectAsync(timeoutMs, cts.Token);
 
             var sb = new StringBuilder();
@@ -5500,13 +5193,21 @@ end)
         }
     }
 
-    private static async Task<(bool Ok, string Error)> SendMpvIpcCommandsAsync(IEnumerable<object[]> commands, int timeoutMs = 450)
+    [DllImport("kernel32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint id);
+
+    private static async Task<(bool Ok, string Error)> SendMpvIpcCommandsAsync(IEnumerable<object[]> commands, int timeoutMs = 450,
+        int expectedPid=0,string pipeName="ucc-mpv",long generation=0)
     {
         try
         {
             using var cts = new CancellationTokenSource(timeoutMs);
-            await using var pipe = new NamedPipeClientStream(".", "ucc-mpv", PipeDirection.InOut, PipeOptions.Asynchronous);
+            await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await pipe.ConnectAsync(timeoutMs, cts.Token);
+            if ((expectedPid>0 && (!GetNamedPipeServerProcessId(pipe.SafePipeHandle,out uint actualPid) || actualPid!=expectedPid)) ||
+                generation>0 && generation!=Interlocked.Read(ref _generation))
+                return (false,"The player changed.");
 
             var sb = new StringBuilder();
             int reqId = 1;
@@ -7808,7 +7509,11 @@ end)
         catch { }
 
         // 1. SmartCinema mpv Neural 4K (via \\.\pipe\ucc-mpv JSON IPC, with WM_APPCOMMAND fallback)
-        var mpvProcs = System.Diagnostics.Process.GetProcessesByName("mpv");
+        var mpvProcs = System.Diagnostics.Process.GetProcessesByName("mpv").Where(p=>{
+            if(!IsMusicPlayer(p.Id))return true;
+            p.Dispose();
+            return false;
+        }).ToArray();
         if (mpvProcs.Length > 0)
         {
             try

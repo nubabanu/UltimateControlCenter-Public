@@ -14,11 +14,11 @@
     <Authors>Ultimate Control Center</Authors>
     <Description>Portable Windows PC Gaming, 4K HDR Cinema, Audio, Peripherals and Local AI Cockpit</Description>
     <Copyright>Copyright (c) 2026 Ultimate Control Center</Copyright>
-    <Version>10.51.7</Version>
+    <Version>11.0.0</Version>
     <!-- Standard archives report the same version from Git and source ZIP builds. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <AssemblyVersion>10.51.7.0</AssemblyVersion>
-    <FileVersion>10.51.7.0</FileVersion>
+    <AssemblyVersion>11.0.0.0</AssemblyVersion>
+    <FileVersion>11.0.0.0</FileVersion>
     <Features>runtime-async=on</Features>
     <NoWarn>CS8618;CS8600;CS8601;CS8602;CS8603;CS8604;CS8625;CA1416;MSB3277</NoWarn>
   </PropertyGroup>

@@ -41,7 +41,10 @@ public sealed class GameUpdateHistoryRecord
     public int ProtectedSavesPreserved { get; set; }
     public string ShieldSummaryNote { get; set; } = "";
     public string UpdatedAtIso { get; set; } = "";
+    public string ChangesStamp { get; set; } = "";
     public bool CanRollback { get; set; }
+    public string UndoAttempt { get; set; } = "";
+    internal GameUpdateHistoryRecord Copy() => (GameUpdateHistoryRecord)MemberwiseClone();
 }
 
 public sealed class ShieldedUpscalerEntry
@@ -68,6 +71,12 @@ public sealed class GameUpdatesLedgerStore
     public Dictionary<string, string> StampedVersions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, GameUpdateCustomOverride> CustomOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<GameUpdateHistoryRecord> History { get; set; } = new();
+    public List<UpdateOperation> Pending { get; set; } = new();
+    internal GameUpdatesLedgerStore Copy() => new()
+    {
+        History = [.. History], Pending = [.. Pending], CustomOverrides = CustomOverrides,
+        StampedVersions = StampedVersions, Automation = Automation
+    };
     public GameUpdateAutomationConfig Automation { get; set; } = new();
 }
 
@@ -86,6 +95,9 @@ public sealed class UpstreamUpdateCandidate
     public string DetectedVersion { get; set; } = "";
     public string PublishedDate { get; set; } = "";
     public string FileSize { get; set; } = "";
+    public long SizeBytes { get; set; }
+    public string AssetDigest { get; set; } = "";
+    public bool DeltaDeclared => UniversalGameUpdaterService.IsDeltaPatchCandidate(Kind, ReleaseTitle, IsPatchOnly);
     public bool IsPatchOnly { get; set; }
     public bool SupportsSmartDelta { get; set; }
     public string SmartDeltaMode { get; set; } = ""; // "" | "zip-range" | "torrent-seed"
@@ -109,7 +121,8 @@ public sealed class CachedUpstreamCheckResult
     public string GameId { get; set; } = "";
     public string CheckedAtIso { get; set; } = "";
     public bool UpdateAvailable { get; set; }
-    public string UpdateConfidence { get; set; } = "up-to-date"; // update-ready | patch-announced | up-to-date | unknown
+    public string TargetStamp {get;set;}="";
+    public string UpdateConfidence { get; set; } = "unknown"; // update-ready | patch-announced | up-to-date | unknown
     public string LatestVersion { get; set; } = "";
     public string LatestDate { get; set; } = "";
     public string LatestSource { get; set; } = "";
@@ -125,6 +138,13 @@ public sealed class CachedUpstreamCheckResult
 
 public sealed class InPlaceUpgradeJobStatus
 {
+    internal string? StagedAt { get; set; }
+    internal FileReview? Plan { get; set; }
+    internal string PreviousVersion { get; set; } = "";
+    public string SourcePath { get; set; } = "";
+    internal string SourceStamp { get; set; } = "";
+    public string InstallerHash { get; set; } = "";
+    internal string TargetStamp {get;set;}="";
     public string Id { get; set; } = "upg_" + Guid.NewGuid().ToString("N")[..10];
     public string GameId { get; set; } = "";
     public string GameName { get; set; } = "";
@@ -151,7 +171,7 @@ public sealed class InPlaceUpgradeJobStatus
 /// 3) 6-Stage Atomic Save &amp; HDR Mod Shield In-Place DRM-Free Patcher with Smart Root-Alignment &amp; 1-Click Rollback.
 /// 4) Unified Native Multi-Launcher "Update All Games &amp; Mods" Orchestrator (replaces retired Update-All-Games-Now.ps1).
 /// </summary>
-public sealed class UniversalGameUpdaterService : IDisposable
+public sealed partial class UniversalGameUpdaterService : IDisposable
 {
     private readonly ProcessRunner _runner;
     private readonly TasteDiscoveryAndSpaceService _tasteSpace;
@@ -629,7 +649,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
         _inventoryDiskCachePath = Path.Combine(_ccDir, "updates-inventory-cache.json");
 
         LoadStateFromDisk();
-        _ = Task.Run(() => BackgroundAutoLoopAsync(_autoCts.Token));
+        if (!PcProfileManager.LocalOnly) _ = Task.Run(() => BackgroundAutoLoopAsync(_autoCts.Token));
     }
 
     public void Dispose()
@@ -642,12 +662,11 @@ public sealed class UniversalGameUpdaterService : IDisposable
     {
         lock (_lock)
         {
-            try
+            try { _ledger = ReadUpdatesLedger(_ledgerPath); }
+            catch (Exception ex)
             {
-                if (File.Exists(_ledgerPath))
-                    _ledger = JsonSerializer.Deserialize<GameUpdatesLedgerStore>(File.ReadAllText(_ledgerPath), JsonOpts) ?? new();
+                _ledgerFailure = $"Update history is unreadable. No changes will be made. Restore {_ledgerPath} and restart UCC. {ex.Message}";
             }
-            catch { _ledger = new(); }
 
             try
             {
@@ -669,8 +688,9 @@ public sealed class UniversalGameUpdaterService : IDisposable
 
     private void SaveLedgerLocked()
     {
+        EnsureLedgerAvailable();
         _cachedInventoryAll = null;
-        try { File.WriteAllText(_ledgerPath, JsonSerializer.Serialize(_ledger, JsonOpts), new UTF8Encoding(false)); } catch { }
+        ReviewedFiles.Save(_ledgerPath, _ledger);
     }
 
     private void SaveIdCacheLocked()
@@ -707,31 +727,34 @@ public sealed class UniversalGameUpdaterService : IDisposable
                           || File.Exists(Path.Combine(dir, "Galaxy64.dll.ucc_orig"));
         try
         {
-            var gInfo = Directory.EnumerateFiles(dir, "goggame-*.info", SearchOption.TopDirectoryOnly).FirstOrDefault();
-            if (gInfo != null)
+            var bases = new List<(string Id, string Build, string Version)>();
+            foreach (string file in Directory.EnumerateFiles(dir, "goggame-*.info", SearchOption.TopDirectoryOnly))
             {
-                var gNode = JsonNode.Parse(File.ReadAllText(gInfo));
-                prodId = (gNode?["rootGameId"]?.ToString() ?? gNode?["gameId"]?.ToString() ?? "").Trim();
-                string gv = (gNode?["version"]?.ToString() ?? "").Trim();
-                if (!string.IsNullOrEmpty(gv) && gv != "1") ver = gv;
+                var info = JsonNode.Parse(File.ReadAllText(file));
+                string app = (info?["gameId"]?.ToString() ?? "").Trim();
+                string rootId = (info?["rootGameId"]?.ToString() ?? app).Trim();
+                if (app != rootId || !Regex.IsMatch(app, @"^\d+$") ||
+                    !Path.GetFileName(file).Equals($"goggame-{app}.info", StringComparison.OrdinalIgnoreCase)) continue;
+                string build = (info?["buildId"] ?? info?["buildID"])?.ToString()?.Trim() ?? "";
+                string gameVersion = (info?["versionName"] ?? info?["gameVersion"])?.ToString()?.Trim() ?? "";
+                bases.Add((app, build, gameVersion));
             }
-        }
-        catch { }
-
-        try
-        {
-            string? idFile = !string.IsNullOrEmpty(prodId) && File.Exists(Path.Combine(dir, $"goggame-{prodId}.id"))
-                ? Path.Combine(dir, $"goggame-{prodId}.id")
-                : Directory.EnumerateFiles(dir, "goggame-*.id", SearchOption.TopDirectoryOnly).FirstOrDefault();
-            if (idFile != null)
+            if (bases.Count == 1) (prodId, buildId, ver) = bases[0];
+            if (bases.Count > 1) return ("", "", "", hasOfflineEmu);
+            string idFile = Path.Combine(dir, $"goggame-{prodId}.id");
+            if (prodId.Length == 0 && !Directory.EnumerateFiles(dir, "goggame-*.info").Any())
             {
-                var idNode = JsonNode.Parse(File.ReadAllText(idFile));
-                buildId = (idNode?["buildId"]?.ToString() ?? "").Trim();
-                if (string.IsNullOrEmpty(prodId))
+                var ids = Directory.EnumerateFiles(dir, "goggame-*.id").Take(2).ToArray();
+                if (ids.Length == 1 && Regex.Match(Path.GetFileName(ids[0]), @"(?i)^goggame-(\d+)\.id$") is { Success: true } match)
                 {
-                    var m = Regex.Match(Path.GetFileNameWithoutExtension(idFile), @"goggame-(\d+)");
-                    if (m.Success) prodId = m.Groups[1].Value;
+                    prodId = match.Groups[1].Value;
+                    idFile = ids[0];
                 }
+            }
+            if (prodId != "" && buildId == "" && File.Exists(idFile))
+            {
+                var item = JsonNode.Parse(File.ReadAllText(idFile));
+                buildId = (item?["buildId"] ?? item?["buildID"])?.ToString()?.Trim() ?? "";
             }
         }
         catch { }
@@ -1071,9 +1094,6 @@ public sealed class UniversalGameUpdaterService : IDisposable
     private static (string ExeVersion, DateTime? BuildDateUtc) ReadExeVersionAndTimestamp(string? exePath, string? gameDir)
     {
         string targetExe = exePath ?? "";
-        if ((string.IsNullOrWhiteSpace(targetExe) || !File.Exists(targetExe)) && !string.IsNullOrWhiteSpace(gameDir) && Directory.Exists(gameDir))
-            targetExe = HydraParityService.DetectPrimaryGameExecutable(gameDir).ExePath;
-
         if (string.IsNullOrWhiteSpace(targetExe) || !File.Exists(targetExe))
             return ("", null);
 
@@ -1208,7 +1228,8 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 if (age.TotalHours < 24)
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(_inventoryDiskCachePath));
-                    if (doc.RootElement.TryGetProperty("counts", out var cntEl) && cntEl.TryGetProperty("deltaPatchesReady", out _))
+                    if (doc.RootElement.TryGetProperty("targetSchema", out var schema) && schema.TryGetInt32(out int version) && version == 14
+                        && doc.RootElement.TryGetProperty("counts", out var cntEl) && cntEl.TryGetProperty("deltaPatchesReady", out _))
                     {
                         var cloned = doc.RootElement.Clone();
                         _cachedInventoryAll = cloned;
@@ -1230,26 +1251,28 @@ public sealed class UniversalGameUpdaterService : IDisposable
         }
 
         var allGames = _tasteSpace.GetEnrichedGames(false);
-        var (steamByApp, steamByDir) = _hydraSteam.GetSteamLibraryData(force: forceRefresh);
+        var (steamByApp, _) = _hydraSteam.GetSteamLibraryData(force: forceRefresh);
         var gogByDir = ReadGogGalaxyInstalledBuilds();
         var epicByDir = ReadEpicInstalledManifests();
 
-        Dictionary<string, string> stamped;
         Dictionary<string, GameUpdateCustomOverride> customOvs;
         Dictionary<string, CachedUpstreamCheckResult> cachedChecks;
         HashSet<string> rollbackGameIds;
         lock (_lock)
         {
-            stamped = new Dictionary<string, string>(_ledger.StampedVersions, StringComparer.OrdinalIgnoreCase);
             customOvs = new Dictionary<string, GameUpdateCustomOverride>(_ledger.CustomOverrides, StringComparer.OrdinalIgnoreCase);
             cachedChecks = new Dictionary<string, CachedUpstreamCheckResult>(_scanCache, StringComparer.OrdinalIgnoreCase);
             rollbackGameIds = new HashSet<string>(
-                _ledger.History.Where(h => !string.IsNullOrEmpty(h.ShieldBackupDir) && Directory.Exists(h.ShieldBackupDir)).Select(h => h.GameId),
+                _ledger.History.Where(h => HasRollback(h) && !Reserved(_ledger, h.InstallDir)).Select(h => h.GameId),
                 StringComparer.OrdinalIgnoreCase);
         }
 
         var rows = new List<(bool HasUpdate, int ChannelRank, string Name, object Payload)>();
         int steamCnt = 0, drmFreeCnt = 0, gogCnt = 0, epicCnt = 0, otherCnt = 0, updatesReadyCnt = 0, unscannedNonSteamCnt = 0;
+        var targets = _gamesCoop.GetAllGames(forceReload:forceRefresh)
+            .Where(item => item["isInstalled"]?.GetValue<bool>() == true && item["id"] != null)
+            .GroupBy(item => item["id"]!.ToString(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
         int deltaPatchesReadyCnt = 0, fullRedownloadsReadyCnt = 0, patchesAnnouncedOnlyCnt = 0;
 
         foreach (var g in allGames)
@@ -1261,12 +1284,11 @@ public sealed class UniversalGameUpdaterService : IDisposable
             string rawSource = (g["source"]?.GetValue<string>() ?? "").Trim();
             string dir = (g["dir"]?.GetValue<string>() ?? "").Trim().TrimEnd('\\', '/');
             string exe = g["exe"]?.GetValue<string>() ?? "";
-            if (!string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(exe)
-                && exe.StartsWith(dir, StringComparison.OrdinalIgnoreCase)
-                && exe[dir.Length..].TrimStart('\\', '/').Split('\\', '/').SkipLast(1).Any(seg => seg.StartsWith("_", StringComparison.Ordinal)))
+            // Preserve the launcher's exact target, even under a directory starting with "_".
+            if (targets.TryGetValue(id, out var target) && target["exe"]?.ToString() is { Length: > 0 } selected)
             {
-                string resolvedActiveExe = HydraParityService.DetectPrimaryGameExecutable(dir).ExePath;
-                if (!string.IsNullOrEmpty(resolvedActiveExe)) exe = resolvedActiveExe;
+                exe = selected;
+                if (target["dir"]?.ToString() is { Length: > 0 } folder) dir = folder.TrimEnd('\\', '/');
             }
             string steamAppId = g["steamAppId"]?.GetValue<string>() ?? "";
             string storeGameId = g["storeGameId"]?.GetValue<string>() ?? "";
@@ -1276,8 +1298,13 @@ public sealed class UniversalGameUpdaterService : IDisposable
 
             // Determine true channel (Steam | GOG | Epic | Ubisoft | DRM-Free)
             SteamAppStats? stmStat = null;
-            if (!string.IsNullOrEmpty(steamAppId) && steamByApp.TryGetValue(steamAppId, out var s1)) stmStat = s1;
-            else if (!string.IsNullOrEmpty(dir) && steamByDir.TryGetValue(dir, out var s2)) stmStat = s2;
+            string installedSteamId = g["steamAppId"]?.ToString() ?? "";
+            if (installedSteamId.Length == 0 && rawSource.Equals("Steam", StringComparison.OrdinalIgnoreCase)) installedSteamId = storeGameId;
+            if (steamByApp.TryGetValue(installedSteamId, out var s1) && SteamMatches(s1, installedSteamId, dir))
+            {
+                stmStat = s1;
+                steamAppId = s1.AppId;
+            }
 
             GogDbEntry? gogEntry = null;
             if (!string.IsNullOrEmpty(dir) && gogByDir.TryGetValue(dir, out var ge)) gogEntry = ge;
@@ -1285,15 +1312,17 @@ public sealed class UniversalGameUpdaterService : IDisposable
             string localGogId = !string.IsNullOrWhiteSpace(ov?.PinnedGogProductId)
                 ? ov!.PinnedGogProductId!
                 : (!string.IsNullOrEmpty(gogEntry?.ProductId) ? gogEntry!.ProductId : diskGog.ProductId);
-            string localGogBuildId = !string.IsNullOrEmpty(gogEntry?.BuildId) ? gogEntry!.BuildId : diskGog.BuildId;
-            string localGogVer = !string.IsNullOrEmpty(gogEntry?.VersionName) ? gogEntry!.VersionName : diskGog.Version;
+            bool sameGog = localGogId == (gogEntry?.ProductId ?? diskGog.ProductId);
+            string localGogBuildId = !sameGog ? "" : !string.IsNullOrEmpty(gogEntry?.BuildId) ? gogEntry!.BuildId :
+                diskGog.ProductId == localGogId ? diskGog.BuildId : "";
+            string localGogVer = !sameGog ? "" : !string.IsNullOrEmpty(gogEntry?.VersionName) ? gogEntry!.VersionName : diskGog.ProductId == localGogId ? diskGog.Version : "";
             if (string.IsNullOrEmpty(localGogVer) && !string.IsNullOrEmpty(localGogId) && !string.IsNullOrEmpty(localGogBuildId)
                 && _gogBuildVerCache.TryGetValue($"{localGogId}:{localGogBuildId}", out string? cachedBuildVer)
                 && !string.IsNullOrEmpty(cachedBuildVer))
             {
                 localGogVer = cachedBuildVer;
             }
-            bool gogGalaxyManaged = gogEntry != null && !diskGog.HasOfflineGalaxyEmu;
+            bool gogGalaxyManaged = sameGog && gogEntry != null && !diskGog.HasOfflineGalaxyEmu;
 
             EpicManifestEntry? epicEntry = null;
             if (!string.IsNullOrEmpty(dir) && epicByDir.TryGetValue(dir, out var ee)) epicEntry = ee;
@@ -1332,15 +1361,15 @@ public sealed class UniversalGameUpdaterService : IDisposable
             string versionSource = "";
             string buildDate = "";
 
-            if (!string.IsNullOrWhiteSpace(ov?.CustomInstalledVersion))
+            if (stmStat != null && !string.IsNullOrEmpty(stmStat.BuildId))
+            {
+                localVer = "Build " + stmStat.BuildId;
+                versionSource = "Steam ACF Manifest";
+            }
+            else if (!string.IsNullOrWhiteSpace(ov?.CustomInstalledVersion))
             {
                 localVer = ov.CustomInstalledVersion!;
                 versionSource = "User Pinned";
-            }
-            else if (stamped.TryGetValue(id, out var stampedVer) && !string.IsNullOrWhiteSpace(stampedVer))
-            {
-                localVer = stampedVer;
-                versionSource = "UCC Update Ledger";
             }
             else if (channel == "GOG" && !string.IsNullOrWhiteSpace(localGogVer))
             {
@@ -1401,7 +1430,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
             bool steamQueuedUpdate = false;
             if (stmStat != null)
             {
-                steamQueuedUpdate = (stmStat.StateFlags & 2) != 0 && stmStat.BytesToDownload > 0 && stmStat.BytesDownloaded < stmStat.BytesToDownload;
+                steamQueuedUpdate = stmStat.Queued;
                 if (string.IsNullOrEmpty(localVer) && !string.IsNullOrEmpty(dir))
                 {
                     string acf = Path.Combine(stmStat.LibraryRoot, "steamapps", $"appmanifest_{stmStat.AppId}.acf");
@@ -1438,6 +1467,9 @@ public sealed class UniversalGameUpdaterService : IDisposable
                  || Directory.EnumerateFiles(dir, "steam_api*.dll", new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 4, IgnoreInaccessible = true }).Any());
 
             cachedChecks.TryGetValue(id, out var cachedUpd);
+            string installationStamp=TargetIdentity(dir,exe);
+            if(cachedUpd!=null && (installationStamp=="" || cachedUpd.TargetStamp!=installationStamp))
+                cachedUpd=null;
             if (cachedUpd?.Candidates != null && cachedUpd.Candidates.Count > 0)
             {
                 bool anyFalsePositiveCleared = false;
@@ -1466,7 +1498,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     if (stillNewer.Count == 0 && (string.IsNullOrEmpty(cachedUpd.OfficialPatchTitle) || CompareGameVersions(ExtractVersionFromText(cachedUpd.OfficialPatchTitle), localVer) != 1))
                     {
                         cachedUpd.UpdateAvailable = false;
-                        cachedUpd.UpdateConfidence = "up-to-date";
+                        cachedUpd.UpdateConfidence = "unknown";
                         cachedUpd.LatestVersion = localVer;
                         cachedUpd.SummaryNote = $"Up to date ({localVer}).";
                     }
@@ -1491,7 +1523,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                         versionSource = "GOG Build ID (.id)";
                     }
                     cachedUpd.UpdateAvailable = false;
-                    cachedUpd.UpdateConfidence = "up-to-date";
+                    cachedUpd.UpdateConfidence = "unknown";
                     cachedUpd.SummaryNote = $"Up to date (GOG Build {localGogBuildId} / {localVer}).";
                 }
                 // Downgrade stale gog-official candidates on standalone offline GOG copies not registered in GOG Galaxy
@@ -1515,15 +1547,15 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 string.Equals(localVer.Trim().TrimStart('v', 'V'), cachedUpd.LatestVersion.Trim().TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase))
             {
                 cachedUpd.UpdateAvailable = false;
-                cachedUpd.UpdateConfidence = "up-to-date";
+                cachedUpd.UpdateConfidence = "unknown";
                 cachedUpd.SummaryNote = $"Up to date ({localVer}).";
             }
             if (channel == "Steam" && !steamQueuedUpdate && string.IsNullOrWhiteSpace(ov?.GitHubRepo) && cachedUpd?.UpdateAvailable == true)
             {
                 cachedUpd.UpdateAvailable = false;
-                cachedUpd.UpdateConfidence = "up-to-date";
+                cachedUpd.UpdateConfidence = "unknown";
                 cachedUpd.LatestVersion = localVer;
-                cachedUpd.SummaryNote = $"Up to date ({localVer} via Steam).";
+                cachedUpd.SummaryNote = "No queued Steam download. Latest build has not been compared.";
             }
             if (channel != "Steam" && cachedUpd == null && !(ov?.IgnoreUpdates ?? false))
                 unscannedNonSteamCnt++;
@@ -1558,11 +1590,13 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 rawSource,
                 installDir = dir,
                 exePath = exe,
+                targetStamp = installationStamp,
                 steamAppId = !string.IsNullOrEmpty(steamAppId) ? steamAppId : (cachedUpd?.ResolvedSteamAppId ?? ""),
                 gogProductId = !string.IsNullOrEmpty(localGogId) ? localGogId : (cachedUpd?.ResolvedGogId ?? ""),
                 gogBuildId = localGogBuildId,
                 gogGalaxyManaged,
-                epicAppName = epicEntry?.AppName ?? storeGameId,
+                steamVerified = stmStat != null,
+                epicAppName = epicEntry?.AppName ?? (channel == "Epic" ? EpicDiskId(dir) : ""),
                 localVersion = localVer,
                 versionSource,
                 localBuildDate = buildDate,
@@ -1571,6 +1605,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 gitHubRepo = ov?.GitHubRepo ?? "",
                 ignoreUpdates = ov?.IgnoreUpdates ?? false,
                 steamQueuedUpdate,
+                steamEvidence=stmStat==null?null:new {stmStat.BuildId,stmStat.TargetBuildId,stmStat.UpdateFlag,stmStat.PendingBytes,stmStat.DifferentTarget,stmStat.CheckLauncher},
                 steamPendingMb = stmPendingMb,
                 steamPct = stmPct,
                 hasUpdate,
@@ -1589,6 +1624,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
         var resultPayload = new
         {
             ok = true,
+            targetSchema = 14,
             totalInstalled = steamCnt + drmFreeCnt + gogCnt + epicCnt + otherCnt,
             counts = new
             {
@@ -1829,15 +1865,62 @@ public sealed class UniversalGameUpdaterService : IDisposable
         return (stm, gog);
     }
 
+    internal static bool SteamMatches(SteamAppStats row, string id, string dir) =>
+        !string.IsNullOrWhiteSpace(dir) && row.AppId == id &&
+        string.Equals(Path.TrimEndingDirectorySeparator(row.InstallDir), Path.TrimEndingDirectorySeparator(dir),
+            StringComparison.OrdinalIgnoreCase);
+
+    internal static string EpicDiskId(string root)
+    {
+        try
+        {
+            string store = Path.Combine(root, ".egstore");
+            if (Directory.Exists(store))
+            {
+                var products = Directory.EnumerateFiles(store, "*.mancpn").Select(f =>
+                    JsonNode.Parse(File.ReadAllText(f))?["AppName"]?.ToString() ?? "").Where(x => x.Length > 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+                if (products.Length == 1) return products[0];
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    internal static string TargetIdentity(string? dir,string? exe)
+    {
+        if(string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(exe) || !Path.IsPathFullyQualified(dir)
+           || !Path.IsPathFullyQualified(exe) || !File.Exists(exe) || !Directory.Exists(dir))return "";
+        var info=new FileInfo(exe);
+        string root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+        if(!info.FullName.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase))return "";
+        return AtomicJsonStore.ComputeSha256Hex(System.Text.Encoding.UTF8.GetBytes(
+            root.ToUpperInvariant()+"|"+info.FullName.ToUpperInvariant()+"|"+info.Length+"|"+info.LastWriteTimeUtc.Ticks));
+    }
+    internal static bool MatchesReview(string stamp,string? reviewedStamp) =>
+        !string.IsNullOrWhiteSpace(stamp) && string.Equals(stamp,reviewedStamp,StringComparison.Ordinal);
+    private bool CurrentInstall(string id,string expected)
+    {
+        if(string.IsNullOrWhiteSpace(expected))return false;
+        var match=_gamesCoop.GetAllGames(forceReload:true).Where(t=>t["isInstalled"]?.GetValue<bool>()==true &&
+            string.Equals(id,t["id"]?.ToString(),StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return match.Length==1 && TargetIdentity(match[0]["dir"]?.ToString(),match[0]["exe"]?.ToString())==expected;
+    }
     public async Task<CachedUpstreamCheckResult> CheckSingleGameUpdateAsync(string gameId, bool includeHydraSources = true)
     {
-        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
+        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all",forceRefresh:true));
         var gamesArr = invNode?["games"]?.AsArray();
         var g = gamesArr?.OfType<JsonObject>().FirstOrDefault(x => string.Equals(x["id"]?.ToString(), gameId, StringComparison.OrdinalIgnoreCase));
         if (g == null)
             return new CachedUpstreamCheckResult { GameId = gameId, CheckedAtIso = DateTime.Now.ToString("s"), SummaryNote = "Game not found in installed library." };
 
-        return await CheckGameRowInternalAsync(g, includeHydraSources, null, isBatchScan: false);
+        if(string.IsNullOrEmpty(g["targetStamp"]?.ToString()))
+            return new CachedUpstreamCheckResult{GameId=gameId,SummaryNote="No locally verified target. Check the launcher."};
+        var epic = new Dictionary<string, (string OldVer, string NewVer)>(StringComparer.OrdinalIgnoreCase);
+        if (g["channel"]?.ToString() == "Epic")
+            foreach (var hit in await _hydraParity.CheckLegendaryUpdatesListAsync())
+                epic[hit.AppName] = (hit.OldVersion, hit.NewVersion);
+        return await CheckGameRowInternalAsync(g, includeHydraSources, epic, isBatchScan: false);
     }
 
     public async Task<object> ScanLibraryUpdatesAsync(string scope = "drmfree-and-gog", int maxGames = 80)
@@ -1957,11 +2040,12 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     CheckedAtIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
                     ResolvedSteamAppId = existingStm,
                     UpdateAvailable = steamQueued,
-                    UpdateConfidence = steamQueued ? "update-ready" : "up-to-date",
+                    UpdateConfidence = steamQueued ? "update-ready" : "unknown",
                     LatestSource = "Steam CDN",
-                    LatestVersion = steamQueued ? "Queued in Steam" : localVer,
-                    SummaryNote = steamQueued ? "Steam appmanifest flags a pending download/update." : $"Up to date ({localVer} via Steam)."
+                    LatestVersion = steamQueued ? "Check Steam" : "",
+                    SummaryNote = steamQueued ? "Steam appmanifest flags a pending download/update." : "No queued Steam download. Latest build has not been compared."
                 };
+                stmRes.TargetStamp=g["targetStamp"]?.ToString()??"";
                 lock (_lock) { _scanCache[id] = stmRes; }
                 return stmRes;
             }
@@ -1973,12 +2057,12 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     GameId = id,
                     CheckedAtIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
                     UpdateAvailable = hasLeg,
-                    UpdateConfidence = hasLeg ? "update-ready" : "up-to-date",
+                    UpdateConfidence = hasLeg ? "update-ready" : "unknown",
                     LatestSource = "Epic / Legendary CDN",
-                    LatestVersion = hasLeg ? legendaryUpdates[epicAppName].NewVer : localVer,
+                    LatestVersion = hasLeg ? legendaryUpdates[epicAppName].NewVer : "",
                     SummaryNote = hasLeg
                         ? $"Epic update available ({legendaryUpdates[epicAppName].OldVer} -> {legendaryUpdates[epicAppName].NewVer}) via headless Legendary."
-                        : $"Up to date ({localVer} via Epic)."
+                        : "No matching Legendary result. Verify the current build in Epic."
                 };
                 if (hasLeg)
                 {
@@ -1993,6 +2077,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                         Links = new List<UpstreamLinkOption> { new() { Uri = $"legendary://update/{epicAppName}", Label = "1-Click Headless Legendary Update", IsDirectInApp = true } }
                     });
                 }
+                epRes.TargetStamp=g["targetStamp"]?.ToString()??"";
                 lock (_lock) { _scanCache[id] = epRes; }
                 return epRes;
             }
@@ -2012,6 +2097,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
 
         var candidates = new List<UpstreamUpdateCandidate>();
 
+        bool sameGogBuild=false, differentGogBuild=false;
         // 0. Steam manifest already flagged Update Queued
         if (channel == "Steam" && steamQueued)
         {
@@ -2054,41 +2140,38 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 if (pub.Length >= 10) pub = pub[..10];
                 string cleanTag = tag.TrimStart('v', 'V');
                 int? cmp = CompareGameVersions(cleanTag, localVer);
-                bool newer = cmp == 1 || (cmp == null && !string.IsNullOrEmpty(cleanTag) && !string.Equals(cleanTag, localVer.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase));
-
-                var ghLinks = new List<UpstreamLinkOption>();
-                if (gh?["assets"] is JsonArray assets)
+                bool newer = cmp == 1;
+                int count = 0;
+                foreach (var asset in (gh?["assets"]?.AsArray() ?? []).OfType<JsonObject>())
                 {
-                    foreach (var a in assets.OfType<JsonObject>())
-                    {
-                        string an = a["name"]?.ToString() ?? "";
-                        string dl = a["browser_download_url"]?.ToString() ?? "";
-                        if (!string.IsNullOrEmpty(dl) && !Regex.IsMatch(an, @"(?i)(linux|macos|darwin|arm64|\.AppImage|\.dmg|\.tar\.gz)"))
-                            ghLinks.Add(new UpstreamLinkOption { Uri = dl, Label = $"GitHub Asset: {an}", IsDirectInApp = true });
-                    }
-                }
-                if (ghLinks.Count > 0 || !string.IsNullOrEmpty(tag))
-                {
+                    string file = asset["name"]?.ToString() ?? "";
+                    string link = asset["browser_download_url"]?.ToString() ?? "";
+                    if (!link.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase) ||
+                        Regex.IsMatch(file, @"(?i)linux|macos|darwin|arm64|symbols|debug|\.pdb|\.src\.") ||
+                        !Regex.IsMatch(file, @"(?i)\.(zip|7z|rar|exe)$")) continue;
+                    long.TryParse(asset["size"]?.ToString(), out long size);
                     candidates.Add(new UpstreamUpdateCandidate
                     {
-                        SourceName = $"GitHub ({gitHubRepo})",
-                        Kind = "github-release",
-                        ReleaseTitle = gh?["name"]?.ToString() ?? tag,
-                        DetectedVersion = cleanTag,
-                        PublishedDate = pub,
+                        SourceName = $"GitHub ({gitHubRepo})", Kind = "github-release", ReleaseTitle = file,
+                        DetectedVersion = cleanTag, PublishedDate = pub,
+                        FileSize = size > 0 ? $"{size:N0} bytes" : "", SizeBytes = size,
+                        AssetDigest = asset["digest"]?.ToString() ?? "",
+                        IsPatchOnly = Regex.IsMatch(file, @"(?i)(^|[-_ .])(delta|patch[-_ .]?only|update[-_ .]?only)([-_ .]|$)") &&
+                            !Regex.IsMatch(file, @"(?i)(^|[-_ .])(full|complete|portable|setup)([-_ .]|$)"),
                         IsNewerThanLocal = newer,
-                        NewerReason = newer ? $"GitHub latest {cleanTag} > local {localVer}" : "Matches local version",
-                        Links = ghLinks
+                        NewerReason = newer ? $"GitHub tag {cleanTag} > local {localVer}" : cmp == 0 ? "Matches the release tag." : "No newer comparable version.",
+                        Links = [new() { Uri = link, Label = file, IsDirectInApp = true }]
                     });
-                    if (newer)
-                    {
-                        res.UpdateAvailable = true;
-                        res.UpdateConfidence = "update-ready";
-                        res.LatestVersion = cleanTag;
-                        res.LatestDate = pub;
-                        res.LatestSource = $"GitHub ({gitHubRepo})";
-                        res.SummaryNote = $"New GitHub release v{cleanTag} ({pub}) ready for 1-click in-place update.";
-                    }
+                    count++;
+                }
+                if (newer || (cmp == 0 && !res.UpdateAvailable))
+                {
+                    res.UpdateAvailable = newer;
+                    res.UpdateConfidence = newer ? count > 0 ? "update-ready" : "patch-announced" : "up-to-date";
+                    res.LatestVersion = cleanTag;
+                    res.LatestDate = pub;
+                    res.LatestSource = $"GitHub ({gitHubRepo})";
+                    res.SummaryNote = $"Release {cleanTag} · {count} candidate packages. Review platform and variant.";
                 }
             }
             catch { }
@@ -2120,14 +2203,16 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     {
                         if (!string.Equals(gogBuildId, remBuildId, StringComparison.OrdinalIgnoreCase))
                         {
-                            newerGog = true;
-                            reason = $"Installed GOG build {gogBuildId} -> Latest build {remBuildId} ({remVer})";
+                            differentGogBuild=true;
+                            var installed=mainBuilds?.FirstOrDefault(b=>b["build_id"]?.ToString()==gogBuildId);
+                            newerGog=existingGog==gogId && installed!=null &&
+                                DateTimeOffset.TryParse(installed["date_published"]?.ToString(),out var oldDate) &&
+                                DateTimeOffset.TryParse(latestB["date_published"]?.ToString(),out var newDate) && newDate>oldDate;
+                            reason = newerGog?$"Newer GOG Windows build {remBuildId} ({remVer})":
+                                $"GOG builds differ ({gogBuildId}, {remBuildId}). Check the edition and branch in Galaxy.";
+                            if(!newerGog)res.SummaryNote=reason;
                         }
-                        else if (!string.IsNullOrEmpty(remVer))
-                        {
-                            localVer = remVer;
-                            res.SummaryNote = $"Up to date (GOG Build {gogBuildId} matches latest {remVer}).";
-                        }
+                        else if(existingGog==gogId)sameGogBuild=true;
                     }
                     else if (!string.IsNullOrEmpty(remVer))
                     {
@@ -2408,15 +2493,23 @@ public sealed class UniversalGameUpdaterService : IDisposable
             .Take(25)
             .ToList();
 
-        if (!res.UpdateAvailable && string.IsNullOrEmpty(res.SummaryNote))
+        res.TargetStamp=g["targetStamp"]?.ToString()??"";
+        if (!res.UpdateAvailable)
         {
-            res.SummaryNote = !string.IsNullOrEmpty(res.LatestVersion)
-                ? $"Up to date ({localVer} matches upstream {res.LatestVersion})."
-                : $"Installed ({localVer}) — no newer upstream patch flagged.";
+            bool verified=sameGogBuild || !differentGogBuild && Version.TryParse(localVer.TrimStart('v','V'),out var local)
+                && Version.TryParse(res.LatestVersion.TrimStart('v','V'),out var upstream)
+                && local.Equals(upstream) && !string.IsNullOrWhiteSpace(res.LatestSource);
+            res.UpdateConfidence=verified?"up-to-date":"unknown";
+            if(verified)res.SummaryNote=sameGogBuild?$"GOG Windows build matches ({gogBuildId}).":$"Local and upstream versions match ({localVer}).";
+            else if(string.IsNullOrWhiteSpace(res.SummaryNote) || res.SummaryNote.StartsWith("Up to date",StringComparison.OrdinalIgnoreCase))
+                res.SummaryNote="No comparable current build returned. Verify in the launcher.";
         }
 
         lock (_lock)
         {
+            if (res.UpdateConfidence == "unknown" && _scanCache.TryGetValue(id, out var previous) &&
+                previous.TargetStamp == res.TargetStamp && previous.UpdateConfidence != "unknown")
+                res.SummaryNote += $" Last comparable result {previous.CheckedAtIso}: {previous.LatestSource} {previous.LatestVersion}. Check again.";
             _scanCache[id] = res;
             if (!isBatchScan) SaveScanCacheLocked();
         }
@@ -2487,17 +2580,21 @@ public sealed class UniversalGameUpdaterService : IDisposable
         string gameId,
         string downloadUri,
         string? targetVersion = null,
-        string? sourceLabel = null)
+        string? sourceLabel = null, string? reviewedStamp = null)
     {
-        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
+        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all",forceRefresh:true));
         var g = invNode?["games"]?.AsArray()?.OfType<JsonObject>()
             .FirstOrDefault(x => string.Equals(x["id"]?.ToString(), gameId, StringComparison.OrdinalIgnoreCase));
         if (g == null) return new { ok = false, message = "Installed game not found." };
 
+        string stamp=g["targetStamp"]?.ToString()??"";
+        if(!MatchesReview(stamp,reviewedStamp) || !CurrentInstall(gameId,stamp))return new {ok=false,message="Installation moved or changed. Refresh the library first."};
         string gameName = g["name"]?.ToString() ?? "Game";
         string installDir = g["installDir"]?.ToString() ?? "";
         string prevVer = g["localVersion"]?.ToString() ?? "";
         string newVer = !string.IsNullOrWhiteSpace(targetVersion) ? targetVersion! : "Updated";
+        try { CheckReservation(installDir); }
+        catch (Exception ex) { return new { ok = false, message = ex.Message }; }
 
         if (!IsSafeGameDirectoryForInPlaceUpgrade(installDir, out string dirErr))
             return new { ok = false, message = dirErr };
@@ -2518,54 +2615,32 @@ public sealed class UniversalGameUpdaterService : IDisposable
             if (protoScheme == "legendary" && downloadUri.StartsWith("legendary://update/", StringComparison.OrdinalIgnoreCase))
             {
                 string appName = downloadUri["legendary://update/".Length..];
+                if (appName != g["epicAppName"]?.ToString() || g["channel"]?.ToString() != "Epic" || string.IsNullOrWhiteSpace(appName))
+                    return new { ok = false, message = "This installation has no matching Epic ID." };
                 return _hydraParity.EnqueueLegendaryUpdate(appName, gameName);
             }
 
-            bool hasShieldable = (g["protectedBadges"] as JsonArray)?.Count > 0;
-            if (protoScheme == "goggalaxy")
+            if (protoScheme is "goggalaxy" or "steam")
             {
-                string galaxyExe = UniversalPlatformResolver.ResolveGogGalaxyExe();
-                if (string.IsNullOrEmpty(galaxyExe) || !File.Exists(galaxyExe))
+                bool steam = protoScheme == "steam";
+                if (!steam && (g["gogGalaxyManaged"]?.GetValue<bool>() != true || downloadUri != "goggalaxy://openGameView/" + g["gogProductId"]))
+                    return new { ok = false, message = "Galaxy does not manage this exact installation." };
+                string client = steam ? UniversalPlatformResolver.ResolveSteamExe() : UniversalPlatformResolver.ResolveGogGalaxyExe();
+                if (string.IsNullOrEmpty(client) || !File.Exists(client)) return new { ok = false, message = "Store client unavailable." };
+                if (steam && (g["steamVerified"]?.GetValue<bool>() != true ||
+                    downloadUri != "steam://validate/" + g["steamAppId"] && downloadUri != "steam://install/" + g["steamAppId"] && downloadUri != "steam://open/downloads"))
+                    return new { ok = false, message = "Check this Steam installation in its client first." };
+                string snapshot = "No local backup requested.";
+                if ((g["protectedBadges"] as JsonArray)?.Count > 0)
                 {
-                    return new
-                    {
-                        ok = false,
-                        message = $"GOG Galaxy is not installed on this PC. Click 'Check Upstream Builds & Sources Now' on '{gameName}' to use a 1-Click Hydra DRM-Free archive, or apply a local GOG patch installer below."
-                    };
-                }
-                if (hasShieldable)
-                {
-                    try { await CreateStandaloneModAndConfigShieldAsync(gameId); } catch { }
+                    var armed = JsonSerializer.SerializeToNode(await CreateStandaloneModAndConfigShieldAsync(gameId));
+                    if (armed?["ok"]?.GetValue<bool>() != true)
+                        return new { ok = false, message = "Snapshot failed. " + armed?["message"] };
+                    snapshot = armed["message"]?.ToString() ?? "Local snapshot created.";
                 }
                 _runner.LaunchDetached(downloadUri);
-                bool gogManaged = g["gogGalaxyManaged"]?.GetValue<bool>() ?? false;
-                return new
-                {
-                    ok = true,
-                    launchedExternalUpdater = true,
-                    gogGalaxyManaged = gogManaged,
-                    message = gogManaged
-                        ? $"Opened '{gameName}' in GOG Galaxy to install v{newVer} (Save & HDR Mod Shield armed)."
-                        : $"Opened GOG Galaxy for '{gameName}'. Note: '{installDir}' is a standalone offline DRM-Free GOG copy — if your GOG account doesn't manage this folder, pick a 1-Click Hydra DRM-Free archive in Patcher instead!"
-                };
-            }
-
-            if (protoScheme == "steam")
-            {
-                string steamExe = UniversalPlatformResolver.ResolveSteamExe();
-                if (string.IsNullOrEmpty(steamExe) || !File.Exists(steamExe))
-                    return new { ok = false, message = $"Steam client is not installed on this PC — cannot open '{downloadUri}'." };
-                if (hasShieldable)
-                {
-                    try { await CreateStandaloneModAndConfigShieldAsync(gameId); } catch { }
-                }
-                _runner.LaunchDetached(downloadUri);
-                return new
-                {
-                    ok = true,
-                    launchedExternalUpdater = true,
-                    message = $"Opened Steam updater for '{gameName}' (Save & HDR Mod Shield armed)."
-                };
+                return new { ok = true, launchedExternalUpdater = true,
+                    message = $"Requested {protoScheme} for {gameName}. Installation unverified. {snapshot}" };
             }
         }
 
@@ -2580,11 +2655,12 @@ public sealed class UniversalGameUpdaterService : IDisposable
             };
         }
 
-        string downloadStageRoot = Path.Combine(installDir, ".ucc-update-dl");
+        string downloadStageRoot = ReviewedFiles.Below(installDir, ".ucc-update-dl/" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(downloadStageRoot);
 
         var upgJob = new InPlaceUpgradeJobStatus
         {
+            TargetStamp = stamp,
             GameId = gameId,
             GameName = gameName,
             InstallDir = installDir,
@@ -2599,7 +2675,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
         if (downloadUri.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) || downloadUri.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
         {
             upgJob.Detail = "Smart BitTorrent Piece-Hash Delta Sync (reusing unchanged local files)...";
-            dlResult = await _hydraParity.StartSmartTorrentOrDebridAsync(downloadUri, $"{gameName} ({newVer})", downloadStageRoot, null, autoInstall: true, forceMode: null, localSeedSourceDir: installDir);
+            dlResult = await _hydraParity.StartSmartTorrentOrDebridAsync(downloadUri, $"{gameName} ({newVer})", downloadStageRoot, null, autoInstall: false, forceMode: null, localSeedSourceDir: installDir);
         }
         else
         {
@@ -2607,23 +2683,10 @@ public sealed class UniversalGameUpdaterService : IDisposable
             var smartZip = await _hydraParity.TryStartSmartZipRangeDeltaDownloadAsync(downloadUri, $"{gameName} ({newVer})", installDir, downloadStageRoot);
             if (smartZip.Supported && smartZip.AlreadyIdentical)
             {
-                upgJob.Phase = "Completed";
+                upgJob.Phase = "Unchanged";
                 upgJob.ProgressPct = 100;
                 upgJob.FinishedAt = DateTime.Now.ToString("HH:mm:ss");
                 upgJob.Detail = smartZip.Reason;
-                lock (_lock)
-                {
-                    if (!string.IsNullOrWhiteSpace(newVer) && newVer != "Updated")
-                        _ledger.StampedVersions[gameId] = newVer;
-                    if (_scanCache.TryGetValue(gameId, out var sc))
-                    {
-                        sc.UpdateAvailable = false;
-                        sc.UpdateConfidence = "up-to-date";
-                        sc.SummaryNote = $"Verified identical via ZIP CRC-32 ({newVer}).";
-                    }
-                    SaveLedgerLocked();
-                    SaveScanCacheLocked();
-                }
                 try { if (Directory.Exists(downloadStageRoot) && !Directory.EnumerateFileSystemEntries(downloadStageRoot).Any()) Directory.Delete(downloadStageRoot, false); } catch { }
                 return new
                 {
@@ -2631,7 +2694,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     alreadyIdentical = true,
                     smartZipDelta = true,
                     upgradeJob = upgJob,
-                    message = $"CRC-32 Smart Check: All {smartZip.TotalFiles} files in '{gameName}' already match v{newVer} byte-for-byte — 0 MB downloaded, marked Up-to-Date!"
+                    message = $"ZIP metadata matched for {smartZip.TotalFiles} files. Version unverified. No update recorded."
                 };
             }
 
@@ -2648,7 +2711,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     var res = await ApplyLocalArchiveOrFolderInPlaceInternalAsync(upgJob, prevVer, completedPath, cleanupDownloadedSource: true);
                     var rNode = JsonSerializer.SerializeToNode(res);
                     bool ok = rNode?["ok"]?.GetValue<bool>() ?? false;
-                    hydraJob.Status = ok ? (upgJob.Phase == "ReadyForPatchInstaller" ? "ReadyToInstallSetup" : "Completed") : "Error";
+                    hydraJob.Status = ok ? "Completed" : "Error";
                     if (!ok) hydraJob.Error = rNode?["message"]?.ToString() ?? "In-place patch failed.";
                     hydraJob.CompletedUtc = DateTime.UtcNow;
                 });
@@ -2657,11 +2720,11 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     ok = true,
                     smartZipDelta = true,
                     upgradeJob = upgJob,
-                    message = $"Smart ZIP Delta Patch started for '{gameName}': downloading ONLY {smartZip.ChangedFiles}/{smartZip.TotalFiles} changed files ({dlMb} MB instead of {fullMb} MB — saved {savedPct}%!) with Save + HDR Mod Shield!"
+                    message = $"Smart ZIP Delta Patch started for '{gameName}': downloading ONLY {smartZip.ChangedFiles}/{smartZip.TotalFiles} changed files ({dlMb} MB instead of {fullMb} MB — saved {savedPct}%!) for review in Update Jobs."
                 };
             }
 
-            dlResult = await _hydraParity.ResolveAndStartDirectOrHosterDownloadAsync(downloadUri, $"{gameName} ({newVer})", downloadStageRoot, autoInstall: true);
+            dlResult = await _hydraParity.ResolveAndStartDirectOrHosterDownloadAsync(downloadUri, $"{gameName} ({newVer})", downloadStageRoot, autoInstall: false);
         }
 
         var dlNode = JsonSerializer.SerializeToNode(dlResult);
@@ -2691,7 +2754,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 var res = await ApplyLocalArchiveOrFolderInPlaceInternalAsync(upgJob, prevVer, completedPath, cleanupDownloadedSource: true);
                 var rNode = JsonSerializer.SerializeToNode(res);
                 bool ok = rNode?["ok"]?.GetValue<bool>() ?? false;
-                hydraJob.Status = ok ? (upgJob.Phase == "ReadyForPatchInstaller" ? "ReadyToInstallSetup" : "Completed") : "Error";
+                hydraJob.Status = ok ? "Completed" : "Error";
                 if (!ok) hydraJob.Error = rNode?["message"]?.ToString() ?? "In-place patch failed.";
                 hydraJob.CompletedUtc = DateTime.UtcNow;
             });
@@ -2702,20 +2765,22 @@ public sealed class UniversalGameUpdaterService : IDisposable
             ok = true,
             upgradeJob = upgJob,
             download = dlResult,
-            message = $"Started safe in-place update for '{gameName}' -> v{newVer} (Save + HDR Mod Shield armed)!"
+            message = $"Requested {newVer} for {gameName}. Review downloaded files in Update Jobs."
         };
     }
 
     public async Task<object> ApplyLocalArchiveOrFolderInPlaceAsync(
         string gameId,
         string archiveOrFolderPath,
-        string? targetVersion = null)
+        string? targetVersion = null, string? reviewedStamp = null)
     {
-        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
+        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all",forceRefresh:true));
         var g = invNode?["games"]?.AsArray()?.OfType<JsonObject>()
             .FirstOrDefault(x => string.Equals(x["id"]?.ToString(), gameId, StringComparison.OrdinalIgnoreCase));
         if (g == null) return new { ok = false, message = "Installed game not found." };
 
+        string stamp=g["targetStamp"]?.ToString()??"";
+        if(!MatchesReview(stamp,reviewedStamp) || !CurrentInstall(gameId,stamp))return new {ok=false,message="Installation moved or changed. Refresh the library first."};
         string gameName = g["name"]?.ToString() ?? "Game";
         string installDir = g["installDir"]?.ToString() ?? "";
         string prevVer = g["localVersion"]?.ToString() ?? "";
@@ -2726,6 +2791,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
 
         var upgJob = new InPlaceUpgradeJobStatus
         {
+            TargetStamp = stamp,
             GameId = gameId,
             GameName = gameName,
             InstallDir = installDir,
@@ -2775,12 +2841,14 @@ public sealed class UniversalGameUpdaterService : IDisposable
             string rel = Path.GetRelativePath(installDir, fullSrc);
             if (rel.StartsWith(".ucc-update-", StringComparison.OrdinalIgnoreCase)) return;
             if (!dedup.Add(rel)) return;
-            string dst = Path.Combine(shieldDir, "files", rel);
+            string dst = ReviewedFiles.Below(shieldDir, "files/" + rel);
+            _ = ReviewedFiles.Below(installDir, rel);
             if (!File.Exists(dst))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
                 File.Copy(fullSrc, dst, overwrite: true);
             }
+            if (ReviewedFiles.Hash(fullSrc) != ReviewedFiles.Hash(dst)) throw new IOException($"Backup check failed for {rel}.");
             tracker.Add(rel);
         }
 
@@ -2854,9 +2922,11 @@ public sealed class UniversalGameUpdaterService : IDisposable
         {
             string rel = Path.GetRelativePath(installDir, dllPath);
             if (rel.StartsWith(".ucc-update-", StringComparison.OrdinalIgnoreCase) || seenMod.Contains(rel)) continue;
-            string dstUp = Path.Combine(shieldDir, "upscalers", rel);
+            string dstUp = ReviewedFiles.Below(shieldDir, "upscalers/" + rel);
+            _ = ReviewedFiles.Below(installDir, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(dstUp)!);
-            File.Copy(dllPath, dstUp, overwrite: true);
+            File.Copy(dllPath, dstUp, overwrite: false);
+            if (ReviewedFiles.Hash(dllPath) != ReviewedFiles.Hash(dstUp)) throw new IOException($"Backup check failed for {rel}.");
 
             int[] tuple = ParsePeVersionTuple(dllPath);
             summary.ProtectedUpscalers.Add(new ShieldedUpscalerEntry
@@ -2873,7 +2943,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
             string sp = Path.Combine(installDir, pat);
             if (Directory.Exists(sp))
             {
-                foreach (var sf in Directory.EnumerateFiles(sp, "*", SearchOption.AllDirectories).Take(1000))
+                foreach (var sf in ReviewedFiles.Walk(sp))
                     BackupRelFile(sf, summary.ProtectedSaveRelPaths, seenSave);
             }
         }
@@ -2953,573 +3023,6 @@ public sealed class UniversalGameUpdaterService : IDisposable
         File.WriteAllText(Path.Combine(shieldDir, "shield-manifest.json"), JsonSerializer.Serialize(manifestObj, JsonOpts), new UTF8Encoding(false));
     }
 
-    private static bool FilesByteEqual(string pathA, string pathB)
-    {
-        try
-        {
-            var fa = new FileInfo(pathA);
-            var fb = new FileInfo(pathB);
-            if (!fa.Exists || !fb.Exists || fa.Length != fb.Length) return false;
-            using var sa = File.OpenRead(pathA);
-            using var sb = File.OpenRead(pathB);
-            byte[] ba = new byte[16384];
-            byte[] bb = new byte[16384];
-            while (true)
-            {
-                int ra = sa.Read(ba, 0, ba.Length);
-                int rb = sb.Read(bb, 0, bb.Length);
-                if (ra != rb) return false;
-                if (ra == 0) return true;
-                if (!ba.AsSpan(0, ra).SequenceEqual(bb.AsSpan(0, rb))) return false;
-            }
-        }
-        catch { return false; }
-    }
-
-    private (int ModsRestored, int UpscalersPreserved, int ConfigsPreserved, int SavesRestored, string ShieldNote) RestoreModUpscalerConfigSaveShield(
-        string gameName,
-        string installDir,
-        string shieldDir,
-        bool celesteExeUpdated = false)
-    {
-        int modsRestored = 0;
-        int upscalersPreserved = 0;
-        int upscalersPreventedDowngrade = 0;
-        int upscalersAcceptedNewerPatch = 0;
-        int configsPreserved = 0;
-        int configsMerged = 0;
-        int savesRestored = 0;
-        var notes = new List<string>();
-
-        string manifestPath = Path.Combine(shieldDir, "shield-manifest.json");
-        var modRels = new List<string>();
-        var upscalers = new List<ShieldedUpscalerEntry>();
-        var cfgRels = new List<string>();
-        var savRels = new List<string>();
-        bool hasEverestOrig = File.Exists(Path.Combine(installDir, @"orig\Celeste.exe"));
-
-        if (File.Exists(manifestPath))
-        {
-            try
-            {
-                var mNode = JsonNode.Parse(File.ReadAllText(manifestPath));
-                if (mNode?["hasEverestOrigExe"]?.GetValue<bool>() == true) hasEverestOrig = true;
-                if (mNode?["protectedModRelPaths"] is JsonArray ma)
-                    foreach (var x in ma) if (!string.IsNullOrWhiteSpace(x?.ToString())) modRels.Add(x!.ToString());
-                if (mNode?["protectedUpscalers"] is JsonArray ua)
-                {
-                    foreach (var x in ua)
-                    {
-                        var ent = x.Deserialize<ShieldedUpscalerEntry>(JsonOpts);
-                        if (ent != null && !string.IsNullOrWhiteSpace(ent.RelPath)) upscalers.Add(ent);
-                    }
-                }
-                if (mNode?["protectedConfigRelPaths"] is JsonArray ca)
-                    foreach (var x in ca) if (!string.IsNullOrWhiteSpace(x?.ToString())) cfgRels.Add(x!.ToString());
-                if (mNode?["protectedSaveRelPaths"] is JsonArray sa)
-                    foreach (var x in sa) if (!string.IsNullOrWhiteSpace(x?.ToString())) savRels.Add(x!.ToString());
-            }
-            catch { }
-        }
-
-        // 1. Restore all shielded proxy/HDR/OptiScaler/SpecialK/BepInEx/ASI mod files
-        foreach (var modRel in modRels)
-        {
-            string savedMod = Path.Combine(shieldDir, "files", modRel);
-            string dstMod = Path.Combine(installDir, modRel);
-            if (File.Exists(savedMod))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(dstMod)!);
-                ClearReadOnlyIfPresent(dstMod);
-                File.Copy(savedMod, dstMod, overwrite: true);
-                modsRestored++;
-            }
-        }
-
-        // 2. Smart PE Version-Comparison Guard for DLSS / FSR / XeSS DLLs
-        foreach (var up in upscalers)
-        {
-            string savedUp = Path.Combine(shieldDir, "upscalers", up.RelPath);
-            if (!File.Exists(savedUp)) savedUp = Path.Combine(shieldDir, "files", up.RelPath);
-            if (!File.Exists(savedUp)) continue;
-
-            string dstUp = Path.Combine(installDir, up.RelPath);
-            if (!File.Exists(dstUp))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(dstUp)!);
-                File.Copy(savedUp, dstUp, overwrite: true);
-                upscalersPreserved++;
-                continue;
-            }
-
-            if (FilesByteEqual(savedUp, dstUp))
-            {
-                upscalersPreserved++;
-                continue;
-            }
-
-            int[] preTuple = up.PreTuple.Length > 0 ? up.PreTuple : ParsePeVersionTuple(savedUp);
-            int[] postTuple = ParsePeVersionTuple(dstUp);
-            bool patchIsStrictlyNewer = preTuple.Length > 0 && postTuple.Length > 0 && ComparePeVersionArrays(postTuple, preTuple) > 0;
-
-            if (patchIsStrictlyNewer)
-            {
-                upscalersAcceptedNewerPatch++;
-                notes.Add($"Kept newer patch {Path.GetFileName(dstUp)} (v{FormatPeVersionTuple(postTuple)} > prior v{FormatPeVersionTuple(preTuple, up.PreVersion)})");
-            }
-            else
-            {
-                string patchOverwrittenCopy = Path.Combine(shieldDir, "patch-defaults", up.RelPath);
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(patchOverwrittenCopy)!);
-                    File.Copy(dstUp, patchOverwrittenCopy, overwrite: true);
-                }
-                catch { }
-
-                ClearReadOnlyIfPresent(dstUp);
-                File.Copy(savedUp, dstUp, overwrite: true);
-                upscalersPreserved++;
-                upscalersPreventedDowngrade++;
-                notes.Add($"Blocked downgrade of {Path.GetFileName(dstUp)} (kept v{FormatPeVersionTuple(preTuple, up.PreVersion)} over patch v{FormatPeVersionTuple(postTuple, "unversioned")})");
-            }
-        }
-
-        // 3. Restore & Smart-Merge in-folder tuned game configs (RE Engine config.ini, Source autoexec.cfg, Saved\Config\*.ini, blacklist.txt)
-        foreach (var cfgRel in cfgRels)
-        {
-            string savedCfg = Path.Combine(shieldDir, "files", cfgRel);
-            if (!File.Exists(savedCfg)) continue;
-            string dstCfg = Path.Combine(installDir, cfgRel);
-            if (!File.Exists(dstCfg))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(dstCfg)!);
-                File.Copy(savedCfg, dstCfg, overwrite: true);
-                configsPreserved++;
-                continue;
-            }
-
-            if (FilesByteEqual(savedCfg, dstCfg))
-            {
-                configsPreserved++;
-                continue;
-            }
-
-            try
-            {
-                bool savedWasReadOnly = (File.GetAttributes(savedCfg) & FileAttributes.ReadOnly) != 0;
-                bool dstWasReadOnly = ClearReadOnlyIfPresent(dstCfg);
-                string patchDefaultCopy = Path.Combine(shieldDir, "patch-defaults", cfgRel);
-                Directory.CreateDirectory(Path.GetDirectoryName(patchDefaultCopy)!);
-                ClearReadOnlyIfPresent(patchDefaultCopy);
-                File.Copy(dstCfg, patchDefaultCopy, overwrite: true);
-
-                if (cfgRel.EndsWith(".ini", StringComparison.OrdinalIgnoreCase))
-                {
-                    string patchTxt = File.ReadAllText(dstCfg);
-                    string userTxt = File.ReadAllText(savedCfg);
-                    string merged = MergeUserIniOverPatchTemplate(patchTxt, userTxt);
-                    File.WriteAllText(dstCfg, merged, new UTF8Encoding(false));
-                }
-                else
-                {
-                    File.Copy(savedCfg, dstCfg, overwrite: true);
-                }
-                if (savedWasReadOnly || dstWasReadOnly)
-                {
-                    try { File.SetAttributes(dstCfg, File.GetAttributes(dstCfg) | FileAttributes.ReadOnly); } catch { }
-                }
-                configsPreserved++;
-                configsMerged++;
-                notes.Add($"Preserved tuned {Path.GetFileName(cfgRel)}");
-            }
-            catch
-            {
-                ClearReadOnlyIfPresent(dstCfg);
-                File.Copy(savedCfg, dstCfg, overwrite: true);
-                configsPreserved++;
-            }
-        }
-
-        // 4. Ensure in-folder saves remain present
-        foreach (var savRel in savRels)
-        {
-            string savedSav = Path.Combine(shieldDir, "files", savRel);
-            string dstSav = Path.Combine(installDir, savRel);
-            if (File.Exists(savedSav) && !File.Exists(dstSav))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(dstSav)!);
-                File.Copy(savedSav, dstSav, overwrite: false);
-                savesRestored++;
-            }
-        }
-
-        // 5. Re-sync OLED Peak HDR Nits (both RenoDX/SpecialK display nits & UE GameUserSettings.ini HDRDisplayOutputNits)
-        try
-        {
-            if ((modsRestored > 0 || configsPreserved > 0) && _hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch)
-                _hdrGuard.SyncPeakNitsForDisplay("Desk");
-        }
-        catch { }
-        try
-        {
-            string mainExe = Path.GetFileName(HydraParityService.DetectPrimaryGameExecutable(installDir).ExePath);
-            _optEngine.EnsureGameHdrNitsBeforeLaunch(gameName, installDir, mainExe);
-        }
-        catch { }
-
-        if (hasEverestOrig && (celesteExeUpdated || File.Exists(Path.Combine(installDir, "Celeste.exe"))))
-        {
-            if (celesteExeUpdated)
-                notes.Add("Everest detected (orig\\Celeste.exe): re-apply Everest in Olympus if Celeste.exe was replaced (Mods\\localcoop.zip & blacklist.txt preserved)");
-        }
-
-        string summaryNote = notes.Count > 0 ? string.Join(" • ", notes.Take(5)) : "";
-        return (modsRestored, upscalersPreserved, configsPreserved, savRels.Count, summaryNote);
-    }
-
-    private async Task<object> ApplyLocalArchiveOrFolderInPlaceInternalAsync(
-        InPlaceUpgradeJobStatus upgJob,
-        string previousVersion,
-        string archiveOrFolderPath,
-        bool cleanupDownloadedSource)
-    {
-        string installDir = upgJob.InstallDir;
-        if (!IsSafeGameDirectoryForInPlaceUpgrade(installDir, out string dirErr))
-        {
-            upgJob.Phase = "Error"; upgJob.IsError = true; upgJob.Detail = dirErr;
-            return new { ok = false, message = dirErr };
-        }
-        if (!File.Exists(archiveOrFolderPath) && !Directory.Exists(archiveOrFolderPath))
-        {
-            string msg = $"Update source path not found: {archiveOrFolderPath}";
-            upgJob.Phase = "Error"; upgJob.IsError = true; upgJob.Detail = msg;
-            return new { ok = false, message = msg };
-        }
-        if (IsAnyProcessRunningInsideDirectory(installDir, out string runningExe))
-        {
-            string msg = $"Close '{runningExe}' first before applying update to '{upgJob.GameName}'.";
-            upgJob.Phase = "Error"; upgJob.IsError = true; upgJob.Detail = msg;
-            return new { ok = false, message = msg };
-        }
-
-        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        string shieldDir = Path.Combine(installDir, ".ucc-update-shield", stamp);
-        string stageDir = Path.Combine(installDir, ".ucc-update-stage");
-        var newlyAddedRelPaths = new List<string>();
-        var rollbackBinRelPaths = new List<string>();
-
-        try
-        {
-            // STAGE 1: External Save Vault Snapshot (AppData / Documents / Saved Games)
-            upgJob.Phase = "BackingUpShield";
-            upgJob.ProgressPct = 10;
-            upgJob.Detail = "Snapshotting saves + HDR/OptiScaler/BepInEx/ASI mods + upscaler DLL versions + tuned configs...";
-            try { await _hydraParity.CreateSaveSnapshotAsync(upgJob.GameId, upgJob.GameName, "DRM-Free", installDir, "pre-update"); } catch { }
-
-            // STAGE 2: 5-Layer In-Folder Save, Tuned Config, Upscaler PE-Version, HDR/Co-Op Mod & Rollback Binary Shield
-            upgJob.ShieldDir = shieldDir;
-            var shieldSummary = CaptureModUpscalerConfigSaveShield(
-                upgJob.GameId,
-                upgJob.GameName,
-                installDir,
-                shieldDir,
-                previousVersion,
-                upgJob.TargetVersion,
-                includeRollbackBinaries: true);
-            var protectedModRelPaths = shieldSummary.ProtectedModRelPaths;
-            var protectedSaveRelPaths = shieldSummary.ProtectedSaveRelPaths;
-            rollbackBinRelPaths = shieldSummary.RollbackBinRelPaths;
-
-            // STAGE 3: Extract Update Archive into Same-Volume Staging Directory
-            upgJob.Phase = "Extracting";
-            upgJob.ProgressPct = 35;
-            upgJob.Detail = "Extracting update package into staging folder...";
-            if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true);
-            Directory.CreateDirectory(stageDir);
-
-            string sourceRootToMerge = stageDir;
-            if (File.Exists(archiveOrFolderPath))
-            {
-                string ext = Path.GetExtension(archiveOrFolderPath).ToLowerInvariant();
-                if (ext == ".exe")
-                {
-                    // Standalone GOG/ElAmigos/InnoSetup patch installer .exe!
-                    upgJob.Phase = "ReadyForPatchInstaller";
-                    upgJob.PatchInstallerExe = archiveOrFolderPath;
-                    upgJob.ProgressPct = 80;
-                    upgJob.Detail = $"Save & Mod Shield backup saved! Run patcher '{Path.GetFileName(archiveOrFolderPath)}' targeting '{installDir}', then click Restore Mods if needed.";
-                    return new
-                    {
-                        ok = true,
-                        requiresInteractivePatcher = true,
-                        patchInstallerExe = archiveOrFolderPath,
-                        installDir,
-                        shieldDir,
-                        upgradeJob = upgJob,
-                        message = $"Save & HDR Mod Shield ready! Patch executable '{Path.GetFileName(archiveOrFolderPath)}' is ready to run targeting '{installDir}'."
-                    };
-                }
-
-                bool extracted = false;
-                if (ext == ".zip")
-                {
-                    try
-                    {
-                        ZipFile.ExtractToDirectory(archiveOrFolderPath, stageDir, overwriteFiles: true);
-                        extracted = true;
-                    }
-                    catch { }
-                }
-
-                if (!extracted)
-                {
-                    string sevenZip = HydraParityService.Get7ZipPath();
-                    if (string.IsNullOrEmpty(sevenZip))
-                        throw new InvalidOperationException("7z.exe is required to unpack .7z/.rar archives (install 7-Zip from Companion Setup Hub).");
-
-                    using var p = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = sevenZip,
-                        Arguments = $"x \"{archiveOrFolderPath}\" -o\"{stageDir}\" -y",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    })!;
-                    await p.WaitForExitAsync();
-                    if (p.ExitCode != 0 && !Directory.EnumerateFileSystemEntries(stageDir).Any())
-                        throw new InvalidOperationException($"7z extraction failed with exit code {p.ExitCode} (check if archive requires a password).");
-                }
-            }
-            else if (Directory.Exists(archiveOrFolderPath))
-            {
-                var nestedArch = Directory.EnumerateFiles(archiveOrFolderPath, "*.*", SearchOption.TopDirectoryOnly)
-                    .FirstOrDefault(f => f.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".rar", StringComparison.OrdinalIgnoreCase));
-                bool hasLooseExes = Directory.EnumerateFiles(archiveOrFolderPath, "*.exe", SearchOption.AllDirectories).Any();
-                if (nestedArch != null && !hasLooseExes)
-                {
-                    if (nestedArch.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                        ZipFile.ExtractToDirectory(nestedArch, stageDir, overwriteFiles: true);
-                    else
-                    {
-                        string sevenZip = HydraParityService.Get7ZipPath();
-                        using var p = Process.Start(new ProcessStartInfo
-                        {
-                            FileName = sevenZip,
-                            Arguments = $"x \"{nestedArch}\" -o\"{stageDir}\" -y",
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        })!;
-                        await p.WaitForExitAsync();
-                    }
-                }
-                else
-                {
-                    sourceRootToMerge = archiveOrFolderPath;
-                }
-            }
-
-            // Check if extracted folder is a repack/patch installer (setup.exe + .bin/.doi or patch_*.exe)
-            var (detectedExe, isSetup) = HydraParityService.DetectPrimaryGameExecutable(sourceRootToMerge);
-            string detLeaf = Path.GetFileName(detectedExe);
-            if (isSetup || Regex.IsMatch(detLeaf, @"^(?i)(patch.*|update.*|setup.*)\.exe$"))
-            {
-                // Check if there are actual loose game files alongside or if it's purely an installer
-                var nonInstallerFiles = Directory.EnumerateFiles(sourceRootToMerge, "*", SearchOption.AllDirectories)
-                    .Where(f => !Regex.IsMatch(Path.GetExtension(f), @"^\.(exe|bin|doi|txt|nfo|url|sfv|md5)$", RegexOptions.IgnoreCase))
-                    .ToList();
-                if (isSetup || nonInstallerFiles.Count < 3)
-                {
-                    upgJob.Phase = "ReadyForPatchInstaller";
-                    upgJob.PatchInstallerExe = detectedExe;
-                    upgJob.ProgressPct = 85;
-                    upgJob.Detail = $"Save & Mod Shield armed! Installer '{detLeaf}' extracted — launch targeting '{installDir}'.";
-                    return new
-                    {
-                        ok = true,
-                        requiresInteractivePatcher = true,
-                        patchInstallerExe = detectedExe,
-                        installDir,
-                        shieldDir,
-                        upgradeJob = upgJob,
-                        message = $"Save & HDR Mod Shield armed! Extracted installer '{detLeaf}' — point it to '{installDir}'."
-                    };
-                }
-            }
-
-            // STAGE 4: Smart Root-Alignment & Atomic Overlay Merge into installDir (supports root & subfolder-targeted patches!)
-            upgJob.Phase = "AligningAndMerging";
-            upgJob.ProgressPct = 65;
-            upgJob.Detail = "Aligning directory structure & merging updated files in-place...";
-            var (alignedSourceRoot, targetInstallSubRoot) = AlignStagingToExistingGameDir(sourceRootToMerge, installDir);
-            string effectiveDestRoot = string.IsNullOrEmpty(targetInstallSubRoot)
-                ? installDir
-                : Path.Combine(installDir, targetInstallSubRoot);
-
-            bool celesteExeTouched = false;
-            int filesUpdated = 0;
-            newlyAddedRelPaths.Clear();
-            var protectedSaveSet = new HashSet<string>(protectedSaveRelPaths, StringComparer.OrdinalIgnoreCase);
-            bool stageIsOwnedTemp = alignedSourceRoot.StartsWith(stageDir, StringComparison.OrdinalIgnoreCase);
-            foreach (var srcFile in Directory.EnumerateFiles(alignedSourceRoot, "*", SearchOption.AllDirectories).ToList())
-            {
-                string subRel = Path.GetRelativePath(alignedSourceRoot, srcFile);
-                if (subRel.StartsWith(".ucc-update-", StringComparison.OrdinalIgnoreCase)) continue;
-
-                string dstFile = Path.Combine(effectiveDestRoot, subRel);
-                string rel = Path.GetRelativePath(installDir, dstFile);
-                if (Path.GetFileName(rel).Equals("Celeste.exe", StringComparison.OrdinalIgnoreCase))
-                    celesteExeTouched = true;
-
-                // Never overwrite existing user in-folder saves/steam_settings with blank template files from archive!
-                if (protectedSaveSet.Contains(rel) && File.Exists(dstFile)) continue;
-
-                if (File.Exists(dstFile))
-                {
-                    ClearReadOnlyIfPresent(dstFile);
-                    string shieldFile = Path.Combine(shieldDir, "files", rel);
-                    if (!File.Exists(shieldFile))
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(shieldFile)!);
-                        File.Move(dstFile, shieldFile);
-                        rollbackBinRelPaths.Add(rel);
-                    }
-                }
-                else
-                {
-                    newlyAddedRelPaths.Add(rel);
-                }
-
-                Directory.CreateDirectory(Path.GetDirectoryName(dstFile)!);
-                if (stageIsOwnedTemp)
-                    File.Move(srcFile, dstFile, overwrite: true);
-                else
-                    File.Copy(srcFile, dstFile, overwrite: true);
-                filesUpdated++;
-            }
-
-            WriteShieldManifestJson(
-                shieldDir,
-                upgJob.GameId,
-                upgJob.GameName,
-                previousVersion,
-                upgJob.TargetVersion,
-                shieldSummary,
-                newlyAddedRelPaths);
-
-            // STAGE 5: Restore Protected HDR / Co-Op Mods, Version-Check Upscaler DLLs, Merge Tuned Configs & Re-Sync Peak Nits
-            upgJob.Phase = "RestoringModsAndSaves";
-            upgJob.ProgressPct = 88;
-            upgJob.Detail = "Restoring RenoDX/OptiScaler/SpecialK/BepInEx/ASI mods, checking upscaler DLL versions & preserving tuned configs...";
-            var (modsRestored, upscalersPreserved, configsPreserved, _, shieldNote) =
-                RestoreModUpscalerConfigSaveShield(upgJob.GameName, installDir, shieldDir, celesteExeTouched);
-
-            // Cleanup temporary staging & download folder (keep .ucc-update-shield for 1-Click Rollback!)
-            try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
-            if (cleanupDownloadedSource)
-            {
-                string dlRoot = Path.Combine(installDir, ".ucc-update-dl");
-                try { if (Directory.Exists(dlRoot)) Directory.Delete(dlRoot, recursive: true); } catch { }
-            }
-
-            // STAGE 6: Stamp New Version in Ledger & Refresh Library Cache
-            var hist = new GameUpdateHistoryRecord
-            {
-                GameId = upgJob.GameId,
-                GameName = upgJob.GameName,
-                InstallDir = installDir,
-                PreviousVersion = previousVersion,
-                NewVersion = upgJob.TargetVersion,
-                SourceLabel = upgJob.SourceLabel,
-                ShieldBackupDir = shieldDir,
-                FilesUpdated = filesUpdated,
-                ProtectedModsRestored = modsRestored,
-                ProtectedUpscalersPreserved = upscalersPreserved,
-                ProtectedConfigsPreserved = configsPreserved,
-                ProtectedSavesPreserved = protectedSaveRelPaths.Count,
-                ShieldSummaryNote = shieldNote,
-                UpdatedAtIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-                CanRollback = true
-            };
-
-            lock (_lock)
-            {
-                _ledger.StampedVersions[upgJob.GameId] = upgJob.TargetVersion;
-                _ledger.History.Insert(0, hist);
-                if (_ledger.History.Count > 100) _ledger.History.RemoveRange(100, _ledger.History.Count - 100);
-                if (_scanCache.TryGetValue(upgJob.GameId, out var sc))
-                {
-                    sc.UpdateAvailable = false;
-                    sc.UpdateConfidence = "up-to-date";
-                    sc.SummaryNote = $"Updated in-place to {upgJob.TargetVersion} on {hist.UpdatedAtIso}.";
-                    SaveScanCacheLocked();
-                }
-                SaveLedgerLocked();
-            }
-
-            _playniteParity.InvalidateAllGameCaches();
-            _gamesCoop.InvalidateGamesCache();
-
-            string extraCounts = $"{modsRestored} mod(s), {upscalersPreserved} upscaler DLL(s), {configsPreserved} tuned config(s), {protectedSaveRelPaths.Count} save(s) preserved";
-            upgJob.Phase = "Completed";
-            upgJob.ProgressPct = 100;
-            upgJob.FinishedAt = DateTime.Now.ToString("HH:mm:ss");
-            upgJob.Detail = string.IsNullOrEmpty(shieldNote)
-                ? $"Updated {filesUpdated} file(s) -> {upgJob.TargetVersion} ({extraCounts})."
-                : $"Updated {filesUpdated} file(s) -> {upgJob.TargetVersion} ({extraCounts} • {shieldNote}).";
-            _runner.Log("Game Updater", $"In-place updated '{upgJob.GameName}' ({previousVersion} -> {upgJob.TargetVersion}): {filesUpdated} files merged ({extraCounts}).");
-
-            return new
-            {
-                ok = true,
-                history = hist,
-                upgradeJob = upgJob,
-                message = $"Updated '{upgJob.GameName}' in-place to {upgJob.TargetVersion} ({filesUpdated} files updated • {extraCounts} • 1-click rollback ready)!"
-            };
-        }
-        catch (Exception ex)
-        {
-            // Transactional mid-merge auto-rollback: undo any partial writes & restore every backed-up original file!
-            int rolledBack = 0;
-            try
-            {
-                foreach (var rel in newlyAddedRelPaths)
-                {
-                    try
-                    {
-                        string p = Path.Combine(installDir, rel);
-                        if (File.Exists(p)) { ClearReadOnlyIfPresent(p); File.Delete(p); }
-                    }
-                    catch { }
-                }
-                foreach (var rel in rollbackBinRelPaths)
-                {
-                    try
-                    {
-                        string srcShield = Path.Combine(shieldDir, "files", rel);
-                        string dstOrig = Path.Combine(installDir, rel);
-                        if (File.Exists(srcShield))
-                        {
-                            Directory.CreateDirectory(Path.GetDirectoryName(dstOrig)!);
-                            if (File.Exists(dstOrig)) ClearReadOnlyIfPresent(dstOrig);
-                            File.Move(srcShield, dstOrig, overwrite: true);
-                            rolledBack++;
-                        }
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
-            upgJob.Phase = "Error";
-            upgJob.IsError = true;
-            upgJob.Detail = ex.Message;
-            _runner.Log("Game Updater", $"In-place update failed for '{upgJob.GameName}' (auto-rolled back {rolledBack} file(s)): {ex.Message}", isError: true);
-            return new { ok = false, upgradeJob = upgJob, rolledBack, message = $"In-place update failed — auto-rolled back {rolledBack} file(s) so your game folder remains intact: {ex.Message}" };
-        }
-    }
-
     private static (string AlignedSourceRoot, string TargetInstallSubRoot) AlignStagingToExistingGameDir(string stageRoot, string existingInstallDir)
     {
         string existingMainExePath = HydraParityService.DetectPrimaryGameExecutable(existingInstallDir).ExePath;
@@ -3576,7 +3079,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 if (matchingSubProj != null)
                     return (cur, Path.GetFileName(matchingSubProj));
             }
-            if (topFiles.Length <= 2 && topDirs.Length == 1)
+            if (topFiles.Length == 0 && topDirs.Length == 1)
             {
                 cur = topDirs[0];
                 continue;
@@ -3586,152 +3089,15 @@ public sealed class UniversalGameUpdaterService : IDisposable
         return (cur, "");
     }
 
-    public object RollbackInPlaceUpdate(string historyIdOrGameId)
-    {
-        GameUpdateHistoryRecord? rec;
-        lock (_lock)
-        {
-            rec = _ledger.History.FirstOrDefault(h =>
-                h.Id.Equals(historyIdOrGameId, StringComparison.OrdinalIgnoreCase)
-                || h.GameId.Equals(historyIdOrGameId, StringComparison.OrdinalIgnoreCase));
-        }
-        if (rec == null) return new { ok = false, message = "No rollback snapshot found for this game." };
-        if (string.IsNullOrEmpty(rec.ShieldBackupDir) || !Directory.Exists(rec.ShieldBackupDir))
-            return new { ok = false, message = "Shield backup folder was already cleaned up." };
-        if (IsAnyProcessRunningInsideDirectory(rec.InstallDir, out string runningExe))
-            return new { ok = false, message = $"Close '{runningExe}' before rolling back '{rec.GameName}'." };
-
-        string filesRoot = Path.Combine(rec.ShieldBackupDir, "files");
-        string upscalersRoot = Path.Combine(rec.ShieldBackupDir, "upscalers");
-        if (!Directory.Exists(filesRoot) && !Directory.Exists(upscalersRoot))
-            return new { ok = false, message = "Shield backup files subfolder missing." };
-
-        int restored = 0;
-        if (Directory.Exists(upscalersRoot))
-        {
-            foreach (var uf in Directory.EnumerateFiles(upscalersRoot, "*", SearchOption.AllDirectories))
-            {
-                string rel = Path.GetRelativePath(upscalersRoot, uf);
-                string dst = Path.Combine(rec.InstallDir, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-                ClearReadOnlyIfPresent(dst);
-                File.Copy(uf, dst, overwrite: true);
-                restored++;
-            }
-        }
-        if (Directory.Exists(filesRoot))
-        {
-            foreach (var f in Directory.EnumerateFiles(filesRoot, "*", SearchOption.AllDirectories))
-            {
-                string rel = Path.GetRelativePath(filesRoot, f);
-                string dst = Path.Combine(rec.InstallDir, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-                ClearReadOnlyIfPresent(dst);
-                File.Copy(f, dst, overwrite: true);
-                restored++;
-            }
-        }
-
-        // Remove patch-introduced files recorded in shield-manifest.json so directory returns bit-for-bit to pre-patch state
-        string manifestFile = Path.Combine(rec.ShieldBackupDir, "shield-manifest.json");
-        if (File.Exists(manifestFile))
-        {
-            try
-            {
-                string fullInstallPrefix = Path.GetFullPath(rec.InstallDir).TrimEnd('\\', '/') + "\\";
-                var mNode = JsonNode.Parse(File.ReadAllText(manifestFile));
-                var addedArr = mNode?["newlyAddedRelPaths"]?.AsArray();
-                if (addedArr != null)
-                {
-                    foreach (var item in addedArr)
-                    {
-                        string? rel = item?.ToString();
-                        if (string.IsNullOrWhiteSpace(rel)) continue;
-                        string candidate = Path.GetFullPath(Path.Combine(rec.InstallDir, rel));
-                        if (candidate.StartsWith(fullInstallPrefix, StringComparison.OrdinalIgnoreCase) && File.Exists(candidate))
-                        {
-                            try { File.Delete(candidate); } catch { }
-                        }
-                    }
-                }
-            }
-            catch { }
-        }
-
-        lock (_lock)
-        {
-            if (!string.IsNullOrWhiteSpace(rec.PreviousVersion))
-                _ledger.StampedVersions[rec.GameId] = rec.PreviousVersion;
-            else
-                _ledger.StampedVersions.Remove(rec.GameId);
-            SaveLedgerLocked();
-        }
-        _playniteParity.InvalidateAllGameCaches();
-        _gamesCoop.InvalidateGamesCache();
-        _runner.Log("Game Updater", $"Rolled back '{rec.GameName}' to '{rec.PreviousVersion}' ({restored} binary/mod/save files restored).");
-        return new { ok = true, restoredFiles = restored, previousVersion = rec.PreviousVersion, message = $"Rolled back '{rec.GameName}' to {rec.PreviousVersion} ({restored} files restored from Shield backup)!" };
-    }
-
-    public object LaunchExtractedPatchInstaller(string jobId)
-    {
-        if (!_upgradeJobs.TryGetValue(jobId, out var job) || string.IsNullOrWhiteSpace(job.PatchInstallerExe) || !File.Exists(job.PatchInstallerExe))
-            return new { ok = false, message = "Extracted patch installer executable not found." };
-
-        Process? proc = null;
-        try
-        {
-            proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = job.PatchInstallerExe,
-                WorkingDirectory = Path.GetDirectoryName(job.PatchInstallerExe) ?? job.InstallDir,
-                UseShellExecute = true
-            });
-        }
-        catch
-        {
-            _runner.LaunchDetached(job.PatchInstallerExe, "", Path.GetDirectoryName(job.PatchInstallerExe));
-        }
-
-        string exeLeaf = Path.GetFileName(job.PatchInstallerExe);
-        job.Detail = $"Running patch installer ({exeLeaf})... Mods, upscaler DLLs & tuned configs will auto-restore from Shield as soon as the installer closes!";
-
-        if (proc != null)
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(_autoCts.Token);
-                    cts.CancelAfter(TimeSpan.FromMinutes(45));
-                    await proc.WaitForExitAsync(cts.Token);
-                    // Wait briefly for any spawned child .tmp setup processes inside installDir/stageDir to exit
-                    for (int i = 0; i < 15; i++)
-                    {
-                        await Task.Delay(1500, cts.Token);
-                        if (!IsAnyProcessRunningInsideDirectory(job.InstallDir, out _)) break;
-                    }
-                    if (job.Phase == "ReadyForPatchInstaller")
-                        RestoreShieldedModsAndConfigs(jobId);
-                }
-                catch { }
-                finally
-                {
-                    try { proc.Dispose(); } catch { }
-                }
-            });
-        }
-
-        return new
-        {
-            ok = true,
-            autoRestoreArmed = proc != null,
-            message = proc != null
-                ? $"Launched '{exeLeaf}' — automatic Post-Patch Mod/Upscaler/Config Shield restore is armed for when the installer closes!"
-                : $"Launched '{exeLeaf}'! Click 'Restore Shielded Mods & Complete' once the installer finishes."
-        };
-    }
-
     public async Task<object> CreateStandaloneModAndConfigShieldAsync(string gameId)
+    {
+        if (!await _patchGate.WaitAsync(0)) return new { ok = false, message = "Another file operation is active." };
+        try { return await CreateStandaloneShieldInternalAsync(gameId); }
+        catch (Exception ex) { return new {ok=false,message=ex.Message}; }
+        finally { _patchGate.Release(); }
+    }
+
+    private async Task<object> CreateStandaloneShieldInternalAsync(string gameId)
     {
         var inv = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
         var g = inv?["games"]?.AsArray()
@@ -3744,10 +3110,14 @@ public sealed class UniversalGameUpdaterService : IDisposable
         if (!IsSafeGameDirectoryForInPlaceUpgrade(installDir, out string dirErr))
             return new { ok = false, message = dirErr };
 
-        try { await _hydraParity.CreateSaveSnapshotAsync(gameId, gameName, g["channel"]?.ToString() ?? "Game", installDir, "pre-verify-shield"); } catch { }
-
-        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        string shieldDir = Path.Combine(installDir, ".ucc-update-shield", stamp);
+        string external;
+        try
+        {
+            CheckTarget(installDir);
+            external = await SnapshotExternal(gameId, gameName, installDir);
+        }
+        catch (Exception ex) { return new { ok = false, message = ex.Message }; }
+        string shieldDir = NewShield(installDir);
         var cap = CaptureModUpscalerConfigSaveShield(
             gameId,
             gameName,
@@ -3770,231 +3140,8 @@ public sealed class UniversalGameUpdaterService : IDisposable
             upscalersShielded = cap.ProtectedUpscalers.Count,
             configsShielded = cap.ProtectedConfigRelPaths.Count,
             savesShielded = cap.ProtectedSaveRelPaths.Count,
-            message = summary + " Safe to run Steam/Epic/GOG Verify or external patcher — click 'Restore Shielded Mods & Configs' afterwards!"
+            message = summary + " " + external
         };
-    }
-
-    public object RestoreShieldedModsAndConfigs(string targetId)
-    {
-        if (string.IsNullOrWhiteSpace(targetId))
-            return new { ok = false, message = "Target jobId, historyId, or gameId is required." };
-
-        InPlaceUpgradeJobStatus? matchingJob = null;
-        GameUpdateHistoryRecord? matchingHist = null;
-        string gameId = "";
-        string gameName = "";
-        string installDir = "";
-        string shieldDir = "";
-        string prevVer = "";
-        string targetVer = "";
-        string sourceLabel = "Post-Patch Shield Restore";
-
-        if (_upgradeJobs.TryGetValue(targetId, out var job))
-        {
-            matchingJob = job;
-            gameId = job.GameId;
-            gameName = job.GameName;
-            installDir = job.InstallDir;
-            shieldDir = job.ShieldDir ?? "";
-            targetVer = job.TargetVersion;
-            sourceLabel = job.SourceLabel;
-        }
-        else
-        {
-            lock (_lock)
-            {
-                // Match explicit history record ID (upd_...) directly; if targetId is a gameId, always prefer the newest on-disk shield snapshot!
-                matchingHist = _ledger.History.FirstOrDefault(h =>
-                    h.Id.Equals(targetId, StringComparison.OrdinalIgnoreCase));
-            }
-            if (matchingHist != null)
-            {
-                gameId = matchingHist.GameId;
-                gameName = matchingHist.GameName;
-                installDir = matchingHist.InstallDir;
-                shieldDir = matchingHist.ShieldBackupDir;
-                prevVer = matchingHist.PreviousVersion;
-                targetVer = matchingHist.NewVersion;
-            }
-        }
-
-        if (string.IsNullOrEmpty(installDir))
-        {
-            var inv = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
-            var g = inv?["games"]?.AsArray()
-                .FirstOrDefault(x => string.Equals(x?["id"]?.ToString(), targetId, StringComparison.OrdinalIgnoreCase));
-            if (g != null)
-            {
-                gameId = g["id"]?.ToString() ?? targetId;
-                gameName = g["name"]?.ToString() ?? "Game";
-                installDir = g["installDir"]?.ToString() ?? "";
-                prevVer = g["localVersion"]?.ToString() ?? "";
-                targetVer = prevVer;
-            }
-            else
-            {
-                lock (_lock)
-                {
-                    var byGameHist = _ledger.History.FirstOrDefault(h => h.GameId.Equals(targetId, StringComparison.OrdinalIgnoreCase));
-                    if (byGameHist != null)
-                    {
-                        gameId = byGameHist.GameId;
-                        gameName = byGameHist.GameName;
-                        installDir = byGameHist.InstallDir;
-                        prevVer = byGameHist.NewVersion;
-                        targetVer = prevVer;
-                    }
-                }
-            }
-        }
-
-        if (string.IsNullOrEmpty(installDir) || !Directory.Exists(installDir))
-            return new { ok = false, message = "Target game install directory not found." };
-
-        if (string.IsNullOrEmpty(shieldDir) || !Directory.Exists(shieldDir))
-        {
-            string shieldRoot = Path.Combine(installDir, ".ucc-update-shield");
-            if (Directory.Exists(shieldRoot))
-            {
-                shieldDir = Directory.GetDirectories(shieldRoot)
-                    .OrderByDescending(Path.GetFileName)
-                    .FirstOrDefault() ?? "";
-            }
-        }
-
-        if (string.IsNullOrEmpty(shieldDir) || !Directory.Exists(shieldDir))
-            return new { ok = false, message = $"No Mod & Config Shield snapshot found for '{gameName}' yet. Click 'Snapshot Mod & Config Shield' before running external patchers/Verify." };
-
-        // Ignore staging installer processes if checking only game dir, while guarding running game binaries
-        string stageDir = Path.Combine(installDir, ".ucc-update-stage");
-        if (IsAnyProcessRunningInsideDirectory(installDir, out string runningExe))
-            return new { ok = false, message = $"Close '{runningExe}' first before restoring shielded mods & configs to '{gameName}'." };
-
-        string manifestPath = Path.Combine(shieldDir, "shield-manifest.json");
-        if (File.Exists(manifestPath) && string.IsNullOrEmpty(prevVer))
-        {
-            try
-            {
-                var mn = JsonNode.Parse(File.ReadAllText(manifestPath));
-                prevVer = mn?["previousVersion"]?.ToString() ?? prevVer;
-                if (string.IsNullOrEmpty(targetVer)) targetVer = mn?["targetVersion"]?.ToString() ?? prevVer;
-            }
-            catch { }
-        }
-
-        var (modsRestored, upscalersPreserved, configsPreserved, savesPreserved, shieldNote) =
-            RestoreModUpscalerConfigSaveShield(gameName, installDir, shieldDir);
-
-        try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
-
-        if (matchingJob != null && matchingJob.Phase == "ReadyForPatchInstaller")
-        {
-            var hist = new GameUpdateHistoryRecord
-            {
-                GameId = gameId,
-                GameName = gameName,
-                InstallDir = installDir,
-                PreviousVersion = prevVer,
-                NewVersion = string.IsNullOrWhiteSpace(targetVer) ? "Patched" : targetVer,
-                SourceLabel = sourceLabel,
-                ShieldBackupDir = shieldDir,
-                FilesUpdated = 1,
-                ProtectedModsRestored = modsRestored,
-                ProtectedUpscalersPreserved = upscalersPreserved,
-                ProtectedConfigsPreserved = configsPreserved,
-                ProtectedSavesPreserved = savesPreserved,
-                ShieldSummaryNote = shieldNote,
-                UpdatedAtIso = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-                CanRollback = true
-            };
-            lock (_lock)
-            {
-                if (!string.IsNullOrWhiteSpace(targetVer))
-                    _ledger.StampedVersions[gameId] = targetVer;
-                _ledger.History.Insert(0, hist);
-                if (_ledger.History.Count > 100) _ledger.History.RemoveRange(100, _ledger.History.Count - 100);
-                if (_scanCache.TryGetValue(gameId, out var sc))
-                {
-                    sc.UpdateAvailable = false;
-                    sc.UpdateConfidence = "up-to-date";
-                    sc.SummaryNote = $"Updated to {targetVer} on {hist.UpdatedAtIso}.";
-                    SaveScanCacheLocked();
-                }
-                SaveLedgerLocked();
-            }
-            matchingJob.Phase = "Completed";
-            matchingJob.ProgressPct = 100;
-            matchingJob.FinishedAt = DateTime.Now.ToString("HH:mm:ss");
-            matchingJob.Detail = $"Installer finished & Shield restored: {modsRestored} mod(s), {upscalersPreserved} upscaler DLL(s), {configsPreserved} tuned config(s)!"
-                                 + (string.IsNullOrEmpty(shieldNote) ? "" : $" ({shieldNote})");
-        }
-        else if (matchingHist != null)
-        {
-            lock (_lock)
-            {
-                matchingHist.ProtectedModsRestored = modsRestored;
-                matchingHist.ProtectedUpscalersPreserved = upscalersPreserved;
-                matchingHist.ProtectedConfigsPreserved = configsPreserved;
-                if (!string.IsNullOrEmpty(shieldNote)) matchingHist.ShieldSummaryNote = shieldNote;
-                SaveLedgerLocked();
-            }
-        }
-
-        _cachedInventoryAll = null;
-        _playniteParity.InvalidateAllGameCaches();
-        _gamesCoop.InvalidateGamesCache();
-
-        string msg = $"Restored Shield for '{gameName}': {modsRestored} mod file(s), {upscalersPreserved} upscaler DLL(s), {configsPreserved} tuned config(s)!"
-                     + (string.IsNullOrEmpty(shieldNote) ? "" : $" ({shieldNote})");
-        _runner.Log("Mod Shield", msg);
-        return new
-        {
-            ok = true,
-            gameId,
-            gameName,
-            shieldDir,
-            modsRestored,
-            upscalersPreserved,
-            configsPreserved,
-            savesPreserved,
-            shieldSummaryNote = shieldNote,
-            message = msg
-        };
-    }
-
-    public object DeleteShieldBackup(string historyId)
-    {
-        lock (_lock)
-        {
-            var rec = _ledger.History.FirstOrDefault(h => h.Id.Equals(historyId, StringComparison.OrdinalIgnoreCase));
-            if (rec == null) return new { ok = false, message = "History record not found." };
-            if (!string.IsNullOrEmpty(rec.ShieldBackupDir) && Directory.Exists(rec.ShieldBackupDir) && rec.ShieldBackupDir.Contains(".ucc-update-shield", StringComparison.OrdinalIgnoreCase))
-            {
-                try { Directory.Delete(rec.ShieldBackupDir, recursive: true); } catch { }
-            }
-            rec.CanRollback = false;
-            SaveLedgerLocked();
-            return new { ok = true, message = $"Cleaned rollback shield backup for '{rec.GameName}'." };
-        }
-    }
-
-    public object DeleteAllVerifiedShieldBackups()
-    {
-        int cleaned = 0;
-        lock (_lock)
-        {
-            foreach (var rec in _ledger.History.Where(h => h.CanRollback && !string.IsNullOrEmpty(h.ShieldBackupDir)))
-            {
-                if (Directory.Exists(rec.ShieldBackupDir) && rec.ShieldBackupDir.Contains(".ucc-update-shield", StringComparison.OrdinalIgnoreCase))
-                {
-                    try { Directory.Delete(rec.ShieldBackupDir, recursive: true); } catch { }
-                }
-                rec.CanRollback = false;
-                cleaned++;
-            }
-            SaveLedgerLocked();
-        }
-        return new { ok = true, cleaned, message = cleaned > 0 ? $"Cleaned {cleaned} verified update shield backup(s)!" : "No active update shield backups to clean." };
     }
 
     public object SaveCustomGameUpdateOverride(JsonElement body)
@@ -4023,13 +3170,17 @@ public sealed class UniversalGameUpdaterService : IDisposable
 
     public object GetUpdaterDashboardState()
     {
+        ReconcileReceipts();
         List<GameUpdateHistoryRecord> hist;
+        UpdateOperation[] pending;
         lock (_lock)
         {
+            pending = _ledger.Pending.ToArray();
             hist = _ledger.History.Select(h =>
             {
-                h.CanRollback = !string.IsNullOrEmpty(h.ShieldBackupDir) && Directory.Exists(h.ShieldBackupDir);
-                return h;
+                var view = h.Copy();
+                view.CanRollback = HasRollback(h) && !Reserved(_ledger, h.InstallDir);
+                return view;
             }).ToList();
         }
 
@@ -4038,6 +3189,9 @@ public sealed class UniversalGameUpdaterService : IDisposable
             ok = true,
             activeUpgradeJobs = _upgradeJobs.Values.OrderByDescending(j => j.StartedAt).ToList(),
             history = hist,
+            ledgerError = _ledgerFailure,
+            pending = pending.Select(p => new { p.Id, p.Kind, p.Record.GameName, p.Record.InstallDir, p.Record.ShieldBackupDir,
+                running = _upgradeJobs.TryGetValue(p.JobId, out var job) && job.Phase == "InstallerRunning" }).ToArray(),
             legendary = _hydraParity.GetLegendaryState(),
             automation = GetAutomationState()
         };
@@ -4094,6 +3248,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
             maxAutoPatchSizeGb = cfg.MaxAutoPatchSizeGb,
             lastAutoScanIso = cfg.LastAutoScanIso,
             lastDropAppliedNote = cfg.LastDropAppliedNote,
+            lastBatchNote = _lastBatchNote,
             gameCurrentlyActive = _overlay.IsGameCurrentlyActive()
         };
     }
@@ -4119,7 +3274,10 @@ public sealed class UniversalGameUpdaterService : IDisposable
             if (body.TryGetProperty("idleScanIntervalHours", out var ih) && ih.TryGetInt32(out int hrs))
                 a.IdleScanIntervalHours = Math.Clamp(hrs, 1, 72);
             if (body.TryGetProperty("maxAutoPatchSizeGb", out var ms) && ms.TryGetDouble(out double capGb))
-                a.MaxAutoPatchSizeGb = Math.Max(0, Math.Round(capGb, 1));
+            {
+                if (!double.IsFinite(capGb) || capGb < 0 || capGb > 2000) return new { ok = false, message = "Use a size limit between 0 and 2,000 GB." };
+                a.MaxAutoPatchSizeGb = capGb;
+            }
             SaveLedgerLocked();
         }
         if (ensureFolder)
@@ -4178,7 +3336,8 @@ public sealed class UniversalGameUpdaterService : IDisposable
         if (c == null || c.Links == null || c.Links.Count == 0) return (false, "");
         string k = (c.Kind ?? "").Trim().ToLowerInvariant();
         if (k == "gog-client-unmanaged") return (false, "");
-        if (IsDeltaPatchCandidate(c.Kind, c.ReleaseTitle, c.IsPatchOnly)) return (true, "native-delta");
+        if (c.Kind is "steam-official" or "gog-official" or "legendary-epic" or "gog-client-unmanaged") return (false, "");
+        if (c.DeltaDeclared) return (true, "native-delta");
 
         string title = c.ReleaseTitle ?? "";
         bool titleForcesSolidArchive = Regex.IsMatch(title, @"(?i)\.(rar|7z)\b");
@@ -4369,9 +3528,9 @@ public sealed class UniversalGameUpdaterService : IDisposable
     public static bool IsDeltaPatchCandidate(string? kind, string? releaseTitle, bool flaggedPatchOnly)
     {
         string k = (kind ?? "").Trim().ToLowerInvariant();
-        if (k == "gog-client-unmanaged") return false;
-        if (k is "steam-official" or "legendary-epic" or "gog-official" or "github-release" or "hydra-patch")
-            return true;
+        if (k is "gog-client-unmanaged" or "steam-official" or "legendary-epic" or "gog-official") return false;
+        if (k == "github-release") return flaggedPatchOnly;
+        if (k == "hydra-patch") return true;
         if (flaggedPatchOnly) return true;
         string t = (releaseTitle ?? "").Trim();
         if (string.IsNullOrEmpty(t)) return false;
@@ -4389,10 +3548,9 @@ public sealed class UniversalGameUpdaterService : IDisposable
         CachedUpstreamCheckResult? upstream)
     {
         if (!hasUpdate) return ("none", false, false, "", "");
-        if (steamQueuedUpdate || channel.Equals("Steam", StringComparison.OrdinalIgnoreCase))
-            return ("delta_patch", true, false, "", "");
-        if (channel.Equals("Epic", StringComparison.OrdinalIgnoreCase))
-            return ("delta_patch", true, false, "", "");
+        if (steamQueuedUpdate || channel is "Steam" or "Epic" ||
+            upstream?.Candidates.Any(c => c.Kind == "gog-official" && c.IsNewerThanLocal) == true)
+            return ("launcher", false, false, "", "");
 
         var cands = upstream?.Candidates ?? new List<UpstreamUpdateCandidate>();
         // STRICTLY consider candidates that are actually NEWER than the installed build!
@@ -4415,257 +3573,6 @@ public sealed class UniversalGameUpdaterService : IDisposable
         if (bestFull != null)
             return ("full_redownload", false, true, "", bestFull.FileSize ?? "");
         return ("patch_announced", false, false, "", "");
-    }
-
-    public async Task<object> BatchAutoPatchReadyGamesAsync(double? maxSizeGbOverride = null, bool includeFullBuilds = false, bool patchesOnly = true)
-    {
-        double capGb;
-        lock (_lock)
-        {
-            _ledger.Automation ??= new();
-            capGb = includeFullBuilds ? 0 : (maxSizeGbOverride ?? _ledger.Automation.MaxAutoPatchSizeGb);
-        }
-        bool strictPatchesOnly = patchesOnly && !includeFullBuilds;
-
-        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
-        var rows = invNode?["games"]?.AsArray()?.OfType<JsonObject>().ToList() ?? new();
-
-        int startedCount = 0;
-        int steamWokenCount = 0;
-        int gogWokenCount = 0;
-        var startedGames = new List<string>();
-        var skippedFullBuilds = new List<string>();
-        var skippedLarge = new List<string>();
-        var skippedManual = new List<string>();
-
-        bool wokeSteamOnce = false;
-
-        foreach (var g in rows)
-        {
-            if (g["ignoreUpdates"]?.GetValue<bool>() == true) continue;
-            bool hasUpd = g["hasUpdate"]?.GetValue<bool>() ?? false;
-            if (!hasUpd) continue;
-
-            string gid = g["id"]?.ToString() ?? "";
-            string name = g["name"]?.ToString() ?? "Game";
-            string channel = g["channel"]?.ToString() ?? "DRM-Free";
-            string installDir = g["installDir"]?.ToString() ?? "";
-
-            // Skip if an active in-place job is already running for this game
-            if (_upgradeJobs.Values.Any(j => j.GameId.Equals(gid, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(j.FinishedAt) && !j.IsError))
-                continue;
-
-            if (channel == "Steam")
-            {
-                string stmAppId = g["steamAppId"]?.ToString() ?? "";
-                bool hasShieldableItems = (g["protectedBadges"] as JsonArray)?.Count > 0;
-                if (hasShieldableItems && !string.IsNullOrEmpty(gid))
-                {
-                    try { await CreateStandaloneModAndConfigShieldAsync(gid); } catch { }
-                }
-                if (TriggerSilentSteamAppUpdate(stmAppId))
-                {
-                    steamWokenCount++;
-                    startedGames.Add($"{name} (Steam +{stmAppId})");
-                }
-                else if (!wokeSteamOnce)
-                {
-                    wokeSteamOnce = true;
-                    steamWokenCount++;
-                    _runner.LaunchDetached("steam://open/downloads");
-                }
-                continue;
-            }
-
-            if (!string.IsNullOrEmpty(installDir) && IsAnyProcessRunningInsideDirectory(installDir, out string runExe))
-            {
-                skippedManual.Add($"{name} (currently running: {runExe})");
-                continue;
-            }
-
-            if (channel == "Epic")
-            {
-                string epicApp = g["epicAppName"]?.ToString() ?? "";
-                if (!string.IsNullOrEmpty(epicApp))
-                {
-                    _hydraParity.EnqueueLegendaryUpdate(epicApp, name);
-                    startedCount++;
-                    startedGames.Add($"{name} (Epic Legendary)");
-                    continue;
-                }
-            }
-
-            var cands = g["upstream"]?["candidates"]?.AsArray()?.OfType<JsonObject>().ToList() ?? new();
-            // Strictly consider ONLY candidates verified newer than the locally installed build!
-            var newerCands = cands.Where(c => c["isNewerThanLocal"]?.GetValue<bool>() == true).ToList();
-            if (newerCands.Count == 0)
-            {
-                skippedManual.Add($"{name} (patch announced — no newer build archive uploaded yet)");
-                continue;
-            }
-
-            // Rank candidates: GitHub / Patch-Only / Smaller delta first, with direct in-app or magnet links
-            JsonObject? chosenCand = null;
-            JsonObject? chosenLink = null;
-            double chosenSizeGb = 0;
-            bool sawOversizedCandidate = false;
-            string oversizedLabel = "";
-            bool sawFullBuildOnly = false;
-            string fullBuildLabel = "";
-
-            var orderedCands = newerCands
-                .Select(c =>
-                {
-                    bool isPatch = IsDeltaPatchCandidate(
-                        c["kind"]?.ToString(),
-                        c["releaseTitle"]?.ToString(),
-                        c["isPatchOnly"]?.GetValue<bool>() == true);
-                    double sz = ParseApproxSizeGb(c["fileSize"]?.ToString());
-                    return (Cand: c, IsPatch: isPatch, SizeGb: sz);
-                })
-                .OrderByDescending(x => x.IsPatch)
-                .ThenBy(x => x.SizeGb <= 0 ? 50.0 : x.SizeGb)
-                .ToList();
-
-            foreach (var entry in orderedCands)
-            {
-                var links = entry.Cand["links"]?.AsArray()?.OfType<JsonObject>().ToList() ?? new();
-                if (links.Count == 0) continue;
-
-                // Handle official GOG Galaxy updater candidate cleanly (native delta updater!)
-                if (string.Equals(entry.Cand["kind"]?.ToString(), "gog-official", StringComparison.OrdinalIgnoreCase))
-                {
-                    string gogUri = links[0]["uri"]?.ToString() ?? "";
-                    if (gogUri.StartsWith("goggalaxy://", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _runner.LaunchDetached(gogUri);
-                        gogWokenCount++;
-                        chosenCand = null;
-                        sawOversizedCandidate = false;
-                        sawFullBuildOnly = false;
-                        break;
-                    }
-                }
-
-                // In strict Delta Patches Only mode, NEVER trigger a full-game re-download archive!
-                if (strictPatchesOnly && !entry.IsPatch)
-                {
-                    if (!sawFullBuildOnly)
-                    {
-                        sawFullBuildOnly = true;
-                        string szTxt = entry.Cand["fileSize"]?.ToString() ?? (entry.SizeGb > 0 ? $"{Math.Round(entry.SizeGb, 1)} GB" : "Full Build");
-                        fullBuildLabel = $"{name} ({szTxt} full re-download)";
-                    }
-                    continue;
-                }
-
-                var directOrTorrent = links.FirstOrDefault(l => l["debridCached"]?.GetValue<bool>() == true)
-                    ?? links.FirstOrDefault(l => l["isDirectInApp"]?.GetValue<bool>() == true && l["isMagnet"]?.GetValue<bool>() != true)
-                    ?? links.FirstOrDefault(l => l["isDirectInApp"]?.GetValue<bool>() == true);
-
-                if (directOrTorrent == null) continue;
-
-                if (capGb > 0 && entry.SizeGb > capGb)
-                {
-                    if (!sawOversizedCandidate)
-                    {
-                        sawOversizedCandidate = true;
-                        oversizedLabel = $"{name} ({Math.Round(entry.SizeGb, 1)} GB > {capGb} GB cap)";
-                    }
-                    continue;
-                }
-
-                chosenCand = entry.Cand;
-                chosenLink = directOrTorrent;
-                chosenSizeGb = entry.SizeGb;
-                break;
-            }
-
-            if (chosenCand != null && chosenLink != null)
-            {
-                string uri = chosenLink["uri"]?.ToString() ?? "";
-                string ver = chosenCand["detectedVersion"]?.ToString() ?? g["upstream"]?["latestVersion"]?.ToString() ?? "Updated";
-                string srcName = chosenCand["sourceName"]?.ToString() ?? "Auto-Patch";
-                bool isDelta = IsDeltaPatchCandidate(chosenCand["kind"]?.ToString(), chosenCand["releaseTitle"]?.ToString(), chosenCand["isPatchOnly"]?.GetValue<bool>() == true);
-                var stRes = await StartRemoteInPlaceUpdateAsync(gid, uri, ver, $"{srcName} ({(isDelta ? "Delta Patch" : "Full Build")})");
-                var stNode = JsonSerializer.SerializeToNode(stRes);
-                if (stNode?["ok"]?.GetValue<bool>() == true)
-                {
-                    startedCount++;
-                    startedGames.Add($"{name} -> {ver}");
-                }
-                else
-                {
-                    skippedManual.Add($"{name} (requires browser hoster click)");
-                }
-            }
-            else if (sawFullBuildOnly)
-            {
-                skippedFullBuilds.Add(fullBuildLabel);
-            }
-            else if (sawOversizedCandidate)
-            {
-                skippedLarge.Add(oversizedLabel);
-            }
-            else if (gogWokenCount == 0)
-            {
-                skippedManual.Add($"{name} (patch announced — no direct in-app archive yet)");
-            }
-        }
-
-        var msgParts = new List<string>();
-        if (startedCount > 0) msgParts.Add($"Started {startedCount} {(strictPatchesOnly ? "delta patch(es)" : "in-place upgrade(s)")}: {string.Join(", ", startedGames.Take(5))}");
-        if (steamWokenCount > 0) msgParts.Add($"Woke Steam for {steamWokenCount} delta update(s)");
-        if (gogWokenCount > 0) msgParts.Add($"Opened GOG Galaxy for {gogWokenCount} GOG delta update(s)");
-        if (skippedFullBuilds.Count > 0) msgParts.Add($"Skipped {skippedFullBuilds.Count} full re-download(s) (not delta patches: {string.Join(", ", skippedFullBuilds.Take(3))})");
-        if (skippedLarge.Count > 0) msgParts.Add($"Skipped {skippedLarge.Count} large build(s) > {capGb} GB cap ({string.Join(", ", skippedLarge.Take(3))})");
-        if (msgParts.Count == 0)
-            msgParts.Add(skippedManual.Count > 0
-                ? $"No direct delta patches ready to auto-start ({skippedManual.Count} item(s) have no delta patch archive yet)."
-                : "No pending delta patches to run!");
-
-        string finalMsg = string.Join(" • ", msgParts);
-        _runner.Log("Auto-Patch Batch", finalMsg);
-        LiveEventBus.Emit(
-            category: startedCount > 0 || steamWokenCount > 0 || gogWokenCount > 0 ? "download_started" : "action_applied",
-            title: strictPatchesOnly ? "Batch Delta Patches Check Complete" : "Batch Game Upgrades Started",
-            summary: finalMsg,
-            severity: startedCount > 0 || steamWokenCount > 0 || gogWokenCount > 0 ? "success" : "info",
-            details: msgParts,
-            refreshTargets: new[] { "downloads", "updates", "games" },
-            jumpTarget: new LiveEventJumpTarget { Tab = "tab-downloads", Label = "Downloads Queue" },
-            source: "Game Updater");
-        return new
-        {
-            ok = true,
-            patchesOnly = strictPatchesOnly,
-            startedCount,
-            steamWokenCount,
-            gogWokenCount,
-            skippedFullBuildsCount = skippedFullBuilds.Count,
-            skippedLargeCount = skippedLarge.Count,
-            skippedManualCount = skippedManual.Count,
-            startedGames,
-            skippedFullBuilds,
-            skippedLarge,
-            skippedManual,
-            message = finalMsg
-        };
-    }
-
-    private bool TriggerSilentSteamAppUpdate(string? steamAppId)
-    {
-        if (string.IsNullOrWhiteSpace(steamAppId) || !Regex.IsMatch(steamAppId.Trim(), @"^\d+$"))
-            return false;
-        string cleanId = steamAppId.Trim();
-        string steamExe = UniversalPlatformResolver.ResolveSteamExe(PcProfileManager.Current.SteamRoot);
-        if (!string.IsNullOrEmpty(steamExe) && File.Exists(steamExe))
-        {
-            _runner.LaunchDetached(steamExe, $"+app_install {cleanId}", Path.GetDirectoryName(steamExe));
-            return true;
-        }
-        _runner.LaunchDetached($"steam://install/{cleanId}");
-        return true;
     }
 
     public async Task<object> PollDropFolderOnceAsync(bool forceEvenIfToggleOff = false)
@@ -4707,6 +3614,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
                     Id: g["id"]?.ToString() ?? "",
                     Name: g["name"]?.ToString() ?? "",
                     Key: NormalizeTitleKey(g["name"]?.ToString()),
+                    Stamp: g["targetStamp"]?.ToString(),
                     DirKey: NormalizeTitleKey(Path.GetFileName(g["installDir"]?.ToString() ?? ""))
                 ))
                 .Where(x => !string.IsNullOrEmpty(x.Id) && x.Key.Length >= 3)
@@ -4716,7 +3624,7 @@ public sealed class UniversalGameUpdaterService : IDisposable
             int appliedCount = 0;
             var appliedNotes = new List<string>();
             var unmatchedFiles = new List<string>();
-            string appliedDir = Path.Combine(dropDir, "Applied");
+
 
             foreach (var arch in archives)
             {
@@ -4750,18 +3658,15 @@ public sealed class UniversalGameUpdaterService : IDisposable
                 }
 
                 string detVer = ExtractVersionFromText(stem);
-                var patchRes = await ApplyLocalArchiveOrFolderInPlaceAsync(match.Id, arch, string.IsNullOrEmpty(detVer) ? "Auto-Patched" : detVer);
+                string stamp = DropStamp(arch);
+                if (_upgradeJobs.Values.Any(j => AlreadyReviewed(j, arch, stamp, forceEvenIfToggleOff))) continue;
+                var patchRes = await ApplyLocalArchiveOrFolderInPlaceAsync(match.Id, arch, detVer, match.Stamp);
                 var pNode = JsonSerializer.SerializeToNode(patchRes);
                 bool ok = pNode?["ok"]?.GetValue<bool>() == true;
-                bool needsInteractive = pNode?["requiresInteractivePatcher"]?.GetValue<bool>() == true;
-
-                if (ok && !needsInteractive)
+                if (ok && pNode?["upgradeJob"] != null)
                 {
-                    Directory.CreateDirectory(appliedDir);
-                    string archivedDest = Path.Combine(appliedDir, $"{DateTime.Now:yyyyMMdd-HHmmss}_{Path.GetFileName(arch)}");
-                    File.Move(arch, archivedDest, overwrite: true);
                     appliedCount++;
-                    string note = $"{match.Name} -> {(string.IsNullOrEmpty(detVer) ? "Patched" : detVer)} ({DateTime.Now:HH:mm})";
+                    string note = $"Review {match.Name} · {Path.GetFileName(arch)}";
                     appliedNotes.Add(note);
                     lock (_lock)
                     {
@@ -4769,12 +3674,12 @@ public sealed class UniversalGameUpdaterService : IDisposable
                         _ledger.Automation.LastDropAppliedNote = note;
                         SaveLedgerLocked();
                     }
-                    _runner.Log("Auto-Patch Watcher", $"Automatically patched '{match.Name}' from drop folder ({Path.GetFileName(arch)})!");
                 }
+                else if (!ok) unmatchedFiles.Add($"{Path.GetFileName(arch)}: {pNode?["message"]}");
             }
 
             string summary = appliedCount > 0
-                ? $"Auto-patched {appliedCount} game(s) from drop folder: {string.Join(", ", appliedNotes)}!"
+                ? $"Prepared {appliedCount} packages for review in Update Jobs. Original archives retained."
                 : (unmatchedFiles.Count > 0
                     ? $"Found {unmatchedFiles.Count} archive(s) in drop folder without an unambiguous game title match ({string.Join(", ", unmatchedFiles.Take(3))}) — rename with game title or apply via Tab 2."
                     : "Checked drop folder — no new completed patch archives.");
@@ -4853,102 +3758,75 @@ public sealed class UniversalGameUpdaterService : IDisposable
     {
         var actions = new List<string>();
 
-        // 1. Steam Pending Updates (trigger real silent background updates via steam.exe +app_install <appId>)
-        int steamPending = 0;
+        int steamPending = 0, epicQueued = 0, hdrModsAvailable = 0, drmAndGogUpdates = 0;
+        var unavailable = new List<string>();
         try
         {
-            var stmNode = JsonSerializer.SerializeToNode(_hydraSteam.GetSteamStatusAndDownloads());
-            var qArr = stmNode?["queuedUpdates"]?.AsArray();
-            int qCnt = qArr?.Count ?? 0;
-            int aCnt = stmNode?["activeDownloads"]?.AsArray()?.Count ?? 0;
-            steamPending = qCnt + aCnt;
-            if (steamPending > 0 && wakeStoreClients)
-            {
-                int triggeredSilent = 0;
-                if (qArr != null)
-                {
-                    foreach (var qItem in qArr.OfType<JsonObject>())
-                    {
-                        string qAppId = qItem["appId"]?.ToString() ?? "";
-                        if (TriggerSilentSteamAppUpdate(qAppId))
-                            triggeredSilent++;
-                    }
-                }
-                if (triggeredSilent == 0)
-                    _runner.LaunchDetached("steam://open/downloads");
-                actions.Add($"Steam: triggered {Math.Max(triggeredSilent, steamPending)} silent background update(s)");
-            }
+            var steam = JsonSerializer.SerializeToNode(_hydraSteam.GetSteamStatusAndDownloads());
+            int pending = steam?["queuedUpdates"]?.AsArray()?.Count ?? 0;
+            int active = steam?["activeDownloads"]?.AsArray()?.Count ?? 0;
+            steamPending = pending + active;
+            if (string.IsNullOrEmpty(UniversalPlatformResolver.ResolveSteamExe(PcProfileManager.Current.SteamRoot)))
+                unavailable.Add("Steam");
             else
             {
-                actions.Add("Steam: 0 queued manifest updates");
+                string action = "";
+                if (pending > 0 && wakeStoreClients)
+                {
+                    _runner.LaunchDetached("steam://open/downloads");
+                    action = " · requested Downloads page";
+                }
+                actions.Add($"Steam · {pending} pending · {active} active{action}");
             }
         }
-        catch { }
+        catch { unavailable.Add("Steam"); }
 
-        // 2, 3 & 4 in Parallel: Headless Epic Legendary + RenoDX HDR Shaders + GOG & DRM-Free Upstream Build Scan
-        int epicQueued = 0;
-        int hdrModsAvailable = 0;
-        int drmAndGogUpdates = 0;
-
-        var epicTask = Task.Run(async () =>
+        try
         {
-            try
+            var epic = await _hydraParity.CheckLegendaryUpdatesListAsync();
+            if (epic.Count == 0) actions.Add("Epic · no matching results. Check the launcher.");
+            else
             {
-                var legUpds = await _hydraParity.CheckLegendaryUpdatesListAsync();
-                foreach (var lu in legUpds)
-                {
-                    _hydraParity.EnqueueLegendaryUpdate(lu.AppName, lu.Title);
-                    Interlocked.Increment(ref epicQueued);
-                }
+                if (wakeStoreClients)
+                    foreach (var row in epic)
+                    {
+                        var reply = JsonSerializer.SerializeToNode(_hydraParity.EnqueueLegendaryUpdate(row.AppName, row.Title));
+                        if (reply?["ok"]?.GetValue<bool>() == true) epicQueued++;
+                    }
+                actions.Add($"Epic · {epic.Count} offers · {epicQueued} queue requests accepted");
             }
-            catch { }
-        });
+        }
+        catch { unavailable.Add("Epic"); }
 
-        var hdrTask = Task.Run(async () =>
+        try
         {
-            try
+            var result = JsonSerializer.SerializeToNode(await _hdrGuard.CheckModUpdatesAsync());
+            if (result?["hdrAddons"] is JsonArray addons && result["ok"]?.GetValue<bool>() != false)
             {
-                var modCheck = JsonSerializer.SerializeToNode(await _hdrGuard.CheckModUpdatesAsync());
-                var addons = modCheck?["hdrAddons"]?.AsArray();
-                if (addons != null)
-                {
-                    // Count unique upstream RenoDX shader URLs that have newer builds available
-                    hdrModsAvailable = addons.OfType<JsonObject>()
-                        .Where(ad => ad["hasUpdate"]?.GetValue<bool>() == true)
-                        .Select(ad => ad["sourceUrl"]?.ToString() ?? "")
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Count();
-                }
+                hdrModsAvailable = addons.OfType<JsonObject>().Where(x => x["hasUpdate"]?.GetValue<bool>() == true)
+                    .Select(x => x["sourceUrl"]?.ToString()).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+                actions.Add($"HDR shaders · {hdrModsAvailable} offers reported");
             }
-            catch { }
-        });
+            else unavailable.Add("HDR shaders");
+        }
+        catch { unavailable.Add("HDR shaders"); }
 
-        var drmScanTask = Task.Run(async () =>
+        try
         {
-            try
-            {
-                var scanRes = JsonSerializer.SerializeToNode(await ScanLibraryUpdatesAsync("drmfree-and-gog", 120));
-                drmAndGogUpdates = scanRes?["updatesFoundCount"]?.GetValue<int>() ?? 0;
-            }
-            catch { }
-        });
-
-        await Task.WhenAll(epicTask, hdrTask, drmScanTask);
-
-        actions.Add(epicQueued > 0
-            ? $"Epic (Legendary): auto-queued {epicQueued} headless update(s)"
-            : "Epic (Legendary): 0 pending updates");
-        actions.Add(hdrModsAvailable > 0
-            ? $"HDR Shaders: {hdrModsAvailable} RenoDX upstream shader update(s) ready"
-            : "HDR Shaders: all RenoDX addons up to date");
-        actions.Add($"DRM-Free & GOG: {drmAndGogUpdates} newer upstream build(s) detected");
-
+            var scan = JsonSerializer.SerializeToNode(await ScanLibraryUpdatesAsync("drmfree-and-gog", 120));
+            drmAndGogUpdates = scan?["updatesFoundCount"]?.GetValue<int>() ?? 0;
+            actions.Add($"GOG and standalone · {drmAndGogUpdates} offers across {scan?["scannedCount"]} checks");
+        }
+        catch { unavailable.Add("GOG and standalone"); }
+        if (unavailable.Count > 0) actions.Add("Unavailable · " + string.Join(", ", unavailable));
+        actions.Add("Installation remains unverified.");
         string summary = string.Join(" • ", actions);
         _runner.Log("Update All", summary);
         try { UnifiedUpdateCompleted?.Invoke(summary); } catch { }
         return new
         {
-            ok = true,
+            ok = unavailable.Count < 4,
+            unavailable,
             steamPending,
             epicQueued,
             hdrModsAvailable,

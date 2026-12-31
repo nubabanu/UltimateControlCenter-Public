@@ -85,6 +85,20 @@ public sealed class OccasionsAndEncyclopediaService
                 var loaded = JsonSerializer.Deserialize<List<OccasionPreset>>(File.ReadAllText(_occasionsPath), UccJson.CaseInsensitive);
                 if (loaded != null)
                 {
+                    // Refresh only unchanged factory text. Preserve custom labels and enabled selections.
+                    foreach(var preset in loaded)
+                    {
+                        if(preset.Title=="Solo High-Refresh HDR Max Squeeze")preset.Title="Solo high refresh";
+                        if(preset.Badge=="Tuned OC + Peak HDR")preset.Badge="GPU + OLED controls";
+                        if(preset.Description=="Unleashes peak HDR highlights on your primary display, engages your tuned GPU performance profile (AMD ADL2), routes solo headset audio, and activates Game Mode.")preset.Description="Requests the desk display, a tuned GPU profile and solo headset audio. Changes the monitor’s dimming and LED options where supported.";
+                        if(preset.Title=="Competitive High-Hz Zero-Latency Esports")preset.Title="Competitive gaming";
+                        if(preset.Description=="Switches compatible dual-mode OLEDs to max-refresh 1080p esports mode, applies FPS EQ (with Equalizer APO), engages tuned GPU clocks, and blocks the Windows key.")preset.Description="Requests 1080p at high refresh on a compatible monitor, the tuned GPU profile and a headset EQ preset. Check frame times in Experience.";
+                        foreach(var step in preset.Steps)
+                        {
+                            if(step.Id=="gamemode_on" && step.Label=="Engage Game Mode & Block Accidental Windows Key")step.Label="Review Windows Game Mode in Settings";
+                            if(step.Id=="oled_1300nit" && step.Label=="OLED Peak HDR Mode (Compatible DDC/CI Monitors)")step.Label="Disable uniform brightness, outer dimming and LED";
+                        }
+                    }
                     _occasions = loaded;
                     return _occasions;
                 }
@@ -142,11 +156,11 @@ public sealed class OccasionsAndEncyclopediaService
             Badge = "TV + 2 Headsets",
             Accent = "pink",
             TargetTab = "tab-coop",
-            Description = "Switches to your living-room TV in 4K HDR Game Mode (when configured), mirrors audio to both headsets (~20ms sync), syncs wireless controllers, and dims compatible keyboard RGB.",
+            Description = "Switches to your living-room TV in 4K HDR Game Mode (when configured), mirrors audio to both headsets, syncs wireless controllers, and dims compatible keyboard RGB.",
             Steps = new()
             {
                 new() { Id = "sync_pads", Label = "Sync Wireless Controllers & Cloak Sim Wheel", Enabled = true },
-                new() { Id = "switch_tv", Label = "Wake TV Display & Switch to 4K HDR", Enabled = true },
+                new() { Id = "switch_tv", Label = "Request TV display", Enabled = true },
                 new() { Id = "tv_hgig", Label = "Set Compatible LG TV to HDR Game Optimizer + HGiG", Enabled = true },
                 new() { Id = "audio_dual_same", Label = "Synchronize Both Headphones (Primary + Secondary)", Enabled = true },
                 new() { Id = "ember_rgb", Label = "Dim Compatible Keyboards to Warm 2700K Ember", Enabled = true }
@@ -223,35 +237,35 @@ public sealed class OccasionsAndEncyclopediaService
         {
             Id = "solo_4k240_hdr_max",
             Icon = "",
-            Title = "Solo High-Refresh HDR Max Squeeze",
-            Badge = "Tuned OC + Peak HDR",
+            Title = "Solo high refresh",
+            Badge = "GPU + OLED controls",
             Accent = "copper",
             TargetTab = "tab-games",
-            Description = "Unleashes peak HDR highlights on your primary display, engages your tuned GPU performance profile (AMD ADL2), routes solo headset audio, and activates Game Mode.",
+            Description = "Requests the desk display, a tuned GPU profile and solo headset audio. Changes the monitor’s dimming and LED options where supported.",
             Steps = new()
             {
                 new() { Id = "switch_desk_4k", Label = "Primary Desk Display High-Refresh Mode", Enabled = true },
                 new() { Id = "gpu_347w", Label = "Engage Tuned GPU Performance Profile", Enabled = true },
-                new() { Id = "oled_1300nit", Label = "OLED Peak HDR Mode (Compatible DDC/CI Monitors)", Enabled = true },
+                new() { Id = "oled_1300nit", Label = "Disable uniform brightness, outer dimming and LED", Enabled = true },
                 new() { Id = "audio_solo_71", Label = "Solo Primary Headset + 7.1 Surround (if configured)", Enabled = true },
-                new() { Id = "gamemode_on", Label = "Engage Game Mode & Block Accidental Windows Key", Enabled = true }
+                new() { Id = "gamemode_on", Label = "Review Windows Game Mode in Settings", Enabled = false }
             }
         },
         new OccasionPreset
         {
             Id = "esports_480hz",
             Icon = "",
-            Title = "Competitive High-Hz Zero-Latency Esports",
+            Title = "Competitive gaming",
             Badge = "Max Hz + Footsteps EQ",
             Accent = "emerald",
             TargetTab = "tab-games",
-            Description = "Switches compatible dual-mode OLEDs to max-refresh 1080p esports mode, applies FPS EQ (with Equalizer APO), engages tuned GPU clocks, and blocks the Windows key.",
+            Description = "Requests 1080p at high refresh on a compatible monitor, the tuned GPU profile and a headset EQ preset. Check frame times in Experience.",
             Steps = new()
             {
                 new() { Id = "monitor_480", Label = "Switch Compatible Display to Max-Hz Esports Mode", Enabled = true },
                 new() { Id = "gpu_347w", Label = "Engage Tuned GPU Performance Profile", Enabled = true },
                 new() { Id = "eq_footsteps", Label = "Apply FPS Footsteps EQ + Solo Primary Headset", Enabled = true },
-                new() { Id = "gamemode_on", Label = "Engage Game Mode & Block Accidental Windows Key", Enabled = true }
+                new() { Id = "gamemode_on", Label = "Review Windows Game Mode in Settings", Enabled = false }
             }
         },
         new OccasionPreset
@@ -295,13 +309,70 @@ public sealed class OccasionsAndEncyclopediaService
         return await ExecuteOccasionPresetInternalAsync(occ);
     }
 
+    private readonly SemaphoreSlim _sceneGate=new(1,1);
+    internal static bool StepAccepted(object? result)
+    {
+        if(result is bool flag)return flag;
+        if(result is ExecResult execution)return execution.Ok;
+        if(result==null)return false;
+        var prop=result.GetType().GetProperty("ok")??result.GetType().GetProperty("Ok");
+        return prop?.GetValue(result) is true;
+    }
+
+    private static void Ensure(object? result)
+    {
+        if(StepAccepted(result))return;
+        var detail=result?.GetType().GetProperty("message")?.GetValue(result) as string;
+        throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)?"Device did not confirm the action.":detail);
+    }
+
+    internal static string? Preflight(IEnumerable<OccasionStepConfig> steps,string display,bool locked)
+    {
+        foreach(var step in steps.Where(x=>x.Enabled))
+        {
+            string type=(step.StepType??"").Trim().ToLowerInvariant();
+            string value=(step.ParamValue??"").Trim();
+            if(type.Length>0)
+            {
+                if(type is not ("display_mode" or "hdr_nits" or "audio_matrix" or "audio_device" or "eq_preset" or "gpu_profile" or "launch_target" or "close_process" or "run_script") || value.Length==0)
+                    return $"Review the type and value of {step.Label}. No steps ran.";
+                if(type=="gpu_profile" && !new[]{"Quiet","Tuned","Stock"}.Contains(value,StringComparer.OrdinalIgnoreCase))return "Choose an existing GPU profile.";
+                if(type=="gpu_profile" && locked && !value.Equals("Tuned",StringComparison.OrdinalIgnoreCase))return "The GPU profile is locked.";
+                if(type=="display_mode")display=value;
+                continue;
+            }
+            if(step.Id=="gpu_quiet" && locked)return "The GPU profile is locked. No steps ran.";
+            if(step.Id=="monitor_480" && (display=="TV" || display=="External"))
+                return "Switch to a compatible desk display before requesting 480 Hz. No steps ran.";
+            if(step.Id=="switch_desk_4k")display="Desk";
+            if(step.Id=="switch_tv")display="TV";
+            if(step.Id is not ("audio_8ch" or "audio_dual_same" or "audio_solo_71" or "audio_tv_speakers" or "bezel_dark" or
+                "dual_oled_nucleus" or "ember_rgb" or "eq_footsteps" or "gamemode_on" or "gpu_347w" or "gpu_quiet" or
+                "monitor_480" or "oled_1300nit" or "oled_steady" or "qobuz_couple" or "switch_desk_4k" or "switch_tv" or
+                "sync_pads" or "tv_filmmaker" or "tv_hgig") && !step.Id.StartsWith("audio_scene:",StringComparison.OrdinalIgnoreCase))
+                return $"Unknown step {step.Label}. No steps ran.";
+        }
+        return null;
+    }
+
     private async Task<object> ExecuteOccasionPresetInternalAsync(OccasionPreset occ)
     {
 
-        _autoAudio.CapturePreSwitchSnapshot($"Occasion: {occ.Title}");
-        var executed = new List<string>();
-        foreach (var step in occ.Steps.Where(s => s.Enabled))
+        if(!await _sceneGate.WaitAsync(0))return new {ok=false,message="Another scene is still running."};
+        try
         {
+        var enabled=occ.Steps.Where(s=>s.Enabled).ToList();
+        if (enabled.Count==0)return new {ok=false,message="Choose at least one step in the scene editor."};
+        string? blocked=Preflight(enabled,NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode,
+            NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic);
+        if(blocked!=null)return new {ok=false,message=blocked};
+        var executed = new List<string>();
+        var requests = new List<string>();
+        _autoAudio.CapturePreSwitchSnapshot($"Occasion: {occ.Title}");
+        foreach (var step in enabled)
+        {
+            try
+            {
             // Handle user-created parameterized steps first!
             if (!string.IsNullOrWhiteSpace(step.StepType))
             {
@@ -313,20 +384,20 @@ public sealed class OccasionsAndEncyclopediaService
                         string dm = string.IsNullOrEmpty(pv) ? "Toggle" : pv;
                         bool autoOff = PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch;
                         if (dm.Equals("Internal", StringComparison.OrdinalIgnoreCase))
-                            await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("Desk", autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner));
+                            Ensure(await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("Desk", autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner)));
                         else if (dm.Equals("External", StringComparison.OrdinalIgnoreCase))
-                            await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("TV", autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner));
+                            Ensure(await NativeDisplaySwitchHelper.ToggleOrSwitchAsync("TV", autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner)));
                         else
-                            await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(dm, autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner));
+                            Ensure(await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(dm, autoOff, _runner, _audio, new HdrGuardAndModUpdaterService(_runner)));
                         break;
                     }
                     case "hdr_nits":
                     {
                         var hdrSvc = new HdrGuardAndModUpdaterService(_runner);
                         if (int.TryParse(pv, out int explicitNits) && explicitNits >= 400)
-                            hdrSvc.SyncPeakNitsForDisplay("Desk", explicitNits);
+                            Ensure(hdrSvc.SyncPeakNitsForDisplay("Desk", explicitNits));
                         else
-                            hdrSvc.SyncPeakNitsForDisplay(string.IsNullOrEmpty(pv) ? "Desk" : pv);
+                            Ensure(hdrSvc.SyncPeakNitsForDisplay(string.IsNullOrEmpty(pv) ? "Desk" : pv));
                         break;
                     }
                     case "audio_matrix":
@@ -341,7 +412,7 @@ public sealed class OccasionsAndEncyclopediaService
                                 "splitdesktv" => "NucleusDeskAndTv",
                                 _ => pv
                             };
-                            await _audio.SetAudioMatrixModeAsync(mapped);
+                            Ensure(await _audio.SetAudioMatrixModeAsync(mapped,false));
                         }
                         break;
                     }
@@ -350,9 +421,9 @@ public sealed class OccasionsAndEncyclopediaService
                         if (!string.IsNullOrEmpty(pv))
                         {
                             if (pv.StartsWith("{0.0.", StringComparison.OrdinalIgnoreCase))
-                                _audio.SetDefaultAudioDeviceByRole(pv, "all");
+                                Ensure(_audio.SetDefaultAudioDeviceByRole(pv, "all"));
                             else
-                                _audio.SetDefaultByPattern(NAudio.CoreAudioApi.DataFlow.Render, pv);
+                                Ensure(_audio.SetDefaultByPattern(NAudio.CoreAudioApi.DataFlow.Render, pv).Ok);
                         }
                         break;
                     }
@@ -368,29 +439,36 @@ public sealed class OccasionsAndEncyclopediaService
                                 "night" => "cinematic",
                                 _ => pv
                             };
-                            await _audio.ApplyHeadphoneEqPresetOrCustomAsync(eq, null, null, null, null, false);
+                            Ensure(await _audio.ApplyHeadphoneEqPresetOrCustomAsync(eq, null, null, null, null, false));
                         }
                         break;
                     }
                     case "gpu_profile":
-                        if (!string.IsNullOrEmpty(pv)) await _hwTv.SetGpuProfileAsync(pv);
+                        if (!string.IsNullOrEmpty(pv)) Ensure(await _hwTv.SetGpuProfileAsync(pv,captureUndo:false));
                         break;
                     case "launch_target":
-                        if (!string.IsNullOrEmpty(pv))
-                            try { Process.Start(new ProcessStartInfo { FileName = pv, UseShellExecute = true }); } catch { }
-                        break;
+                    {
+                        using var request=Process.Start(new ProcessStartInfo {FileName=pv,UseShellExecute=true});
+                        requests.Add(step.Label);
+                        continue;
+                    }
                     case "close_process":
-                        if (!string.IsNullOrEmpty(pv))
+                    {
+                        string name=pv.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?pv[..^4]:pv;
+                        var matches=Process.GetProcessesByName(name);
+                        try
                         {
-                            string pn = pv.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? pv[..^4] : pv;
-                            if (!pn.Equals("Discord", StringComparison.OrdinalIgnoreCase) && !pn.Equals("UltimateControlCenter", StringComparison.OrdinalIgnoreCase))
-                                ActiveProcessSnapshotService.CloseOrKillByName(pn, closeMainWindowFirst: true);
+                            if(matches.Length!=1 || matches[0].Id==Environment.ProcessId || !matches[0].CloseMainWindow())
+                                throw new InvalidOperationException("Choose a single app with a visible window. Nothing was force-closed.");
                         }
-                        break;
+                        finally{foreach(var match in matches)match.Dispose();}
+                        requests.Add(step.Label);
+                        continue;
+                    }
                     case "run_script":
-                        if (!string.IsNullOrEmpty(pv))
-                            await _runner.RunPsCommandAsync(pv, 20000, false, "Occasion Custom Script");
+                        Ensure(await _runner.RunPsCommandAsync(pv,20000,false,"Occasion Custom Script"));
                         break;
+                    default:throw new InvalidOperationException("Unsupported custom step.");
                 }
                 executed.Add(string.IsNullOrWhiteSpace(step.Label) ? $"{step.StepType}: {pv}" : step.Label);
                 continue;
@@ -398,83 +476,93 @@ public sealed class OccasionsAndEncyclopediaService
 
             if (step.Id.StartsWith("audio_scene:", StringComparison.OrdinalIgnoreCase))
             {
-                await _autoAudio.ApplyAudioSceneAsync(step.Id["audio_scene:".Length..]);
+                Ensure(await _autoAudio.ApplyAudioSceneAsync(step.Id["audio_scene:".Length..],false));
                 executed.Add(step.Label);
                 continue;
             }
             switch (step.Id)
             {
                 case "sync_pads":
-                    await _gamesCoop.TriggerCoopDateNightPresetAsync("SyncPadsNow");
+                    Ensure(await _gamesCoop.TriggerCoopDateNightPresetAsync("SyncPadsNow"));
                     break;
                 case "switch_tv":
-                    await _hwTv.SwitchDisplayModeAsync("TV");
+                    Ensure(await _hwTv.SwitchDisplayModeAsync("TV"));
                     break;
                 case "tv_hgig":
-                    await _hwTv.SendLgTvCommandAsync("pictureMode", "hdrGame");
-                    await _hwTv.SendLgTvCommandAsync("hdrDynamicTonemapping", "HGIG");
+                    Ensure(await _hwTv.SendLgTvCommandAsync("pictureMode", "hdrGame"));
+                    Ensure(await _hwTv.SendLgTvCommandAsync("hdrDynamicTonemapping", "HGIG"));
                     break;
                 case "tv_filmmaker":
-                    await _hwTv.SendLgTvCommandAsync("pictureMode", "hdrFilmMaker");
+                    Ensure(await _hwTv.SendLgTvCommandAsync("pictureMode", "hdrFilmMaker"));
                     break;
                 case "audio_dual_same":
-                    await _audio.SetAudioMatrixModeAsync("DualHeadphonesSame");
+                    Ensure(await _audio.SetAudioMatrixModeAsync("DualHeadphonesSame",false));
                     break;
                 case "audio_tv_speakers":
-                    await _audio.SetAudioMatrixModeAsync("TvPlusSpeakers");
+                    Ensure(await _audio.SetAudioMatrixModeAsync("TvPlusSpeakers",false));
                     break;
                 case "audio_8ch":
-                    await _audio.SetRealtekChannelFormatAsync(8, 24);
+                    Ensure(await _audio.SetRealtekChannelFormatAsync(8, 24));
                     break;
                 case "audio_solo_71":
-                    await _audio.SetAudioMatrixModeAsync("SoloHeadphone1");
-                    await _audio.SetRealtekChannelFormatAsync(8, 24);
+                    Ensure(await _audio.SetAudioMatrixModeAsync("SoloHeadphone1",false));
+                    Ensure(await _audio.SetRealtekChannelFormatAsync(8, 24));
                     break;
                 case "eq_footsteps":
-                    await _audio.SetAudioMatrixModeAsync("SoloHeadphone1");
-                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync("natural", null, null, null, null, false);
+                    Ensure(await _audio.SetAudioMatrixModeAsync("SoloHeadphone1",false));
+                    Ensure(await _audio.ApplyHeadphoneEqPresetOrCustomAsync("natural", null, null, null, null, false));
                     break;
                 case "dual_oled_nucleus":
-                    await _gamesCoop.TriggerCoopDateNightPresetAsync("DualOledNucleusSplit");
+                    Ensure(await _gamesCoop.TriggerCoopDateNightPresetAsync("DualOledNucleusSplit"));
                     break;
                 case "qobuz_couple":
-                    await _music.ExecuteQobuzOrMusicActionAsync("coupleMusicLounge", default);
+                    Ensure(await _music.ExecuteQobuzOrMusicActionAsync("coupleMusicLounge", default));
                     break;
                 case "gpu_347w":
-                    await _hwTv.SetGpuProfileAsync("Tuned", fromAutomation: true);
+                    Ensure(await _hwTv.SetGpuProfileAsync("Tuned", fromAutomation: true,captureUndo:false));
                     break;
                 case "gpu_quiet":
                     if (!NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic)
-                        await _hwTv.SetGpuProfileAsync("Quiet", fromAutomation: true);
+                        Ensure(await _hwTv.SetGpuProfileAsync("Quiet", fromAutomation: true,captureUndo:false));
                     break;
                 case "switch_desk_4k":
-                    await _hwTv.SwitchDisplayModeAsync("Desk");
-                    await _hwTv.ToggleSystemFeatureAsync("monitorDualMode", JsonDocument.Parse("{\"mode\":\"4K\"}").RootElement);
+                    Ensure(await _hwTv.SwitchDisplayModeAsync("Desk"));
+                    Ensure(await _hwTv.ToggleSystemFeatureAsync("monitorDualMode", JsonSerializer.SerializeToElement(new {mode="4K",skipUndoCapture=true})));
                     break;
                 case "monitor_480":
-                    await _hwTv.ToggleSystemFeatureAsync("monitorDualMode", JsonDocument.Parse("{\"mode\":\"480\"}").RootElement);
+                    Ensure(await _hwTv.ToggleSystemFeatureAsync("monitorDualMode", JsonSerializer.SerializeToElement(new {mode="480",skipUndoCapture=true})));
                     break;
                 case "oled_1300nit":
-                    await _runner.SetOledDdcAsync("OledUniformBrightness", 0);
-                    await _runner.SetOledDdcAsync("OledOuterDimming", 0);
-                    await _runner.SetOledDdcAsync("PowerIndicator", 0);
+                    Ensure(await _runner.SetOledDdcAsync("OledUniformBrightness", 0));
+                    Ensure(await _runner.SetOledDdcAsync("OledOuterDimming", 0));
+                    Ensure(await _runner.SetOledDdcAsync("PowerIndicator", 0));
                     break;
                 case "oled_steady":
-                    await _runner.SetOledDdcAsync("OledUniformBrightness", 1);
-                    await _runner.SetOledDdcAsync("PowerIndicator", 0);
+                    Ensure(await _runner.SetOledDdcAsync("OledUniformBrightness", 1));
+                    Ensure(await _runner.SetOledDdcAsync("PowerIndicator", 0));
                     break;
                 case "bezel_dark":
-                    await _runner.SetOledDdcAsync("PowerIndicator", 0);
-                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-DynamicLighting.ps1"), new[] { "-Mode", "Custom", "-HexColor", "#E07828", "-Brightness", "10" }, 8000, false);
+                    Ensure(await _runner.SetOledDdcAsync("PowerIndicator", 0));
+                    Ensure(await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-DynamicLighting.ps1"), new[] { "-Mode", "Custom", "-HexColor", "#E07828", "-Brightness", "10" }, 8000, false));
                     break;
                 case "ember_rgb":
-                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-DynamicLighting.ps1"), new[] { "-Mode", "Custom", "-HexColor", "#E07828", "-Brightness", "15" }, 8000, false);
+                    Ensure(await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Set-DynamicLighting.ps1"), new[] { "-Mode", "Custom", "-HexColor", "#E07828", "-Brightness", "15" }, 8000, false));
                     break;
                 case "gamemode_on":
-                    await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "GameMode-On.ps1"), null, 20000, true);
-                    break;
+                    requests.Add("Review Windows Game Mode in Settings → Gaming");
+                    continue;
+                default: throw new InvalidOperationException("Unsupported scene step.");
             }
             executed.Add(step.Label);
+            }
+            catch(Exception ex)
+            {
+                string detail=$"Stopped at {step.Label}. {ex.Message}";
+                _runner.Log("Occasion",detail,null,true);
+                return new {ok=false,executedSteps=executed,requests,failed=step.Id,
+                    skipped=enabled.Skip(enabled.IndexOf(step)+1).Select(x=>x.Label).ToArray(),
+                    message=$"{detail} {executed.Count} steps accepted. Review partial changes before retrying."};
+            }
         }
 
         _runner.Log("Occasion", $"Activated '{occ.Title}' ({executed.Count} steps)");
@@ -484,8 +572,11 @@ public sealed class OccasionsAndEncyclopediaService
             ok = true,
             targetTab = occ.TargetTab,
             executedSteps = executed,
-            message = $"Occasion Active: {occ.Title} ({executed.Count} hardware & audio steps applied)!"
+            requests,
+            message=$"{occ.Title} · {executed.Count} accepted. "+string.Join(" · ",requests)
         };
+        }
+        finally{_sceneGate.Release();}
     }
 
     // --- ZERO-BLACK-BOX SETTINGS ENCYCLOPEDIA (WHAT IT DOES / ADVANTAGES / DISADVANTAGES / OPTIMAL RECOMMENDATION) ---

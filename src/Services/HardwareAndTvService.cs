@@ -133,6 +133,7 @@ public sealed class HardwareAndTvService
         catch { _cachedCpuName = "Processor"; }
     }
 
+    internal string RecipeGpuName()=>DetectPrimaryGpuName();
     private string DetectPrimaryGpuName() { EnsureHardwareInfoCached(); return _cachedGpuName!; }
     private string DetectCpuName() { EnsureHardwareInfoCached(); return _cachedCpuName!; }
 
@@ -145,6 +146,51 @@ public sealed class HardwareAndTvService
         return Math.Max(30, hz);
     }
 
+    internal static int PrimaryHz() => DisplayHz(null);
+    internal static int DisplayHz(string? device)
+    {
+        DEVMODEW mode=new(){dmSize=(ushort)Marshal.SizeOf<DEVMODEW>()};
+        return EnumDisplaySettingsW(device,-1,ref mode) && mode.dmDisplayFrequency is >1 and <=1000
+            ?(int)mode.dmDisplayFrequency:0;
+    }
+    private static readonly Lock AdapterGate=new();
+    private static long _driverChecked;
+    private static AdapterState[] _adapters=[];
+    internal sealed record AdapterState(string Name,string Driver,int Code);
+    internal static string DisplayHealth(int hz, IReadOnlyList<AdapterState> drivers)
+    {
+        if (drivers.Any(x => x.Code > 0 && x.Code != 22)) return "driver fault";
+        if (hz is < 2 or > 1000) return "unknown refresh";
+        var enabled = drivers.Where(x => x.Code != 22).ToArray();
+        if (enabled.Length == 0 || enabled.Any(x => x.Code < 0 || string.IsNullOrWhiteSpace(x.Driver) || string.IsNullOrWhiteSpace(x.Name)))
+            return "driver status unavailable";
+        if (enabled.Any(x => x.Name.Contains("Basic Display",StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Contains("Basisgrafikkarte",StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Contains("BasicDisplay",StringComparison.OrdinalIgnoreCase))) return "fallback driver";
+        return "ready";
+    }
+    internal static AdapterState[] DisplayDrivers(bool refresh = false)
+    {
+        lock(AdapterGate)
+        {
+            if(!refresh && _driverChecked!=0 && Environment.TickCount64-_driverChecked<10000)return _adapters;
+            var adapters=new List<AdapterState>();
+            try
+            {
+                using var query=new ManagementObjectSearcher("SELECT Name,DriverVersion,ConfigManagerErrorCode FROM Win32_VideoController");
+                query.Options.Timeout=TimeSpan.FromSeconds(3);
+                using var result=query.Get();
+                foreach(ManagementObject adapter in result)
+                {
+                    using(adapter)adapters.Add(new(adapter["Name"]?.ToString()??"",adapter["DriverVersion"]?.ToString()??"",
+                        adapter["ConfigManagerErrorCode"]==null?-1:Convert.ToInt32(adapter["ConfigManagerErrorCode"])));
+                }
+            }
+            catch { adapters.Clear(); }
+            _driverChecked=Environment.TickCount64;
+            return _adapters=adapters.ToArray();
+        }
+    }
     public HardwareTierProfile GetHardwareTierProfile()
     {
         EnsureHardwareInfoCached();
@@ -299,7 +345,7 @@ public sealed class HardwareAndTvService
     public object GetFastHomeHardwareSummary()
     {
         var dm = new DEVMODEW { dmSize = (ushort)Marshal.SizeOf<DEVMODEW>() };
-        int width = 3840, height = 2160, hz = 240;
+        int width = 0, height = 0, hz = 0;
         if (EnumDisplaySettingsW(null, -1, ref dm))
         {
             width = (int)dm.dmPelsWidth;
@@ -308,7 +354,6 @@ public sealed class HardwareAndTvService
         }
         var liveDispInfo = NativeDisplaySwitchHelper.GetActiveDisplayInfo();
         string activeTarget = !string.IsNullOrWhiteSpace(liveDispInfo.ActiveNames) ? liveDispInfo.Mode : "Primary Display";
-        var tierPresetInfo = HdrGuardAndModUpdaterService.ResolveDisplayTierPresetInfo();
 
         var mem = new MEMORYSTATUSEX();
         GlobalMemoryStatusEx(mem);
@@ -336,11 +381,11 @@ public sealed class HardwareAndTvService
                 height,
                 hz,
                 activeTarget,
-                hdrOn = tierPresetInfo.IsHdrCapable
+                hdrOn = NativeDisplaySwitchHelper.ReadPanel(Screen.PrimaryScreen?.DeviceName??"").Hdr
             },
             ram = new { usedGb = ramUsedGb, totalGb = ramTotalGb },
             drives,
-            gpu = new { name = DetectPrimaryGpuName(), profile = GetCurrentGpuProfile() },
+            gpu = new { name = DetectPrimaryGpuName(), profile = "Unconfirmed" },
             flags = new { mpoDisabled = PerformanceDriversService.GetCurrentMpoStatus().Disabled }
         };
     }
@@ -349,7 +394,7 @@ public sealed class HardwareAndTvService
     {
         // 1. Primary Display Live Resolution & Hz via Win32
         var dm = new DEVMODEW { dmSize = (ushort)Marshal.SizeOf<DEVMODEW>() };
-        int width = 3840, height = 2160, hz = 240;
+        int width = 0, height = 0, hz = 0;
         if (EnumDisplaySettingsW(null, -1, ref dm))
         {
             width = (int)dm.dmPelsWidth;
@@ -361,15 +406,8 @@ public sealed class HardwareAndTvService
             && DetectPrimaryGpuName().Contains("6950 XT", StringComparison.OrdinalIgnoreCase)
             && PcProfileManager.Current.HasDedicatedOwnerHeadsetEq;
         var liveDispInfo = NativeDisplaySwitchHelper.GetActiveDisplayInfo();
-        string activeModeFile = Path.Combine(ProcessRunner.GameToolsDir, "active-display-mode.txt");
-        string activeTarget = !string.IsNullOrWhiteSpace(liveDispInfo.ActiveNames)
-            ? liveDispInfo.Mode
-            : (File.Exists(activeModeFile) ? File.ReadAllText(activeModeFile).Trim() : "Desk");
-        if (screenCount > 1) activeTarget = isOwner ? "Dual-OLED Extended" : "Multi-Display Extended";
-        else if (!isOwner && activeTarget.Equals("Desk", StringComparison.OrdinalIgnoreCase))
-            activeTarget = string.IsNullOrWhiteSpace(PcProfileManager.Current.DeskDisplayLabel) ? "Primary Display" : PcProfileManager.Current.DeskDisplayLabel;
-        else if (!isOwner && activeTarget.Equals("TV", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(PcProfileManager.Current.TvDisplayLabel))
-            activeTarget = PcProfileManager.Current.TvDisplayLabel;
+        var primary=NativeDisplaySwitchHelper.ReadPanel(Screen.PrimaryScreen?.DeviceName??"");
+        string activeTarget=string.IsNullOrWhiteSpace(primary.Name)?"Primary display":primary.Name;
         var tierPresetInfo = HdrGuardAndModUpdaterService.ResolveDisplayTierPresetInfo();
 
         // 2. RAM Status
@@ -396,6 +434,7 @@ public sealed class HardwareAndTvService
         if (forceGpuRefresh || _cachedGpuJson == null || (DateTime.UtcNow - _lastGpuFetch).TotalSeconds > 12)
         {
             var gpuRes = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Get-GpuTuning.ps1"), new[] { "-Json" }, 8000, false);
+            _cachedGpuJson=null;
             if (gpuRes.Ok && !string.IsNullOrWhiteSpace(gpuRes.StdOut))
             {
                 try { _cachedGpuJson = JsonNode.Parse(gpuRes.StdOut.Trim()); _lastGpuFetch = DateTime.UtcNow; } catch { }
@@ -403,7 +442,7 @@ public sealed class HardwareAndTvService
         }
         bool gpuStockFlag = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag"));
         bool gpuQuietFlag = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag"));
-        string gpuProfile = gpuStockFlag ? "Stock" : (gpuQuietFlag ? "Quiet" : "Tuned");
+        string gpuProfile = gpuStockFlag==gpuQuietFlag ? "Unconfirmed" : gpuQuietFlag ? "Quiet" : "Stock";
         var gpuDriverGuard = GetGpuDriverGuardStatus();
 
         // 5. System & Gaming Parity Flags (OS-build-aware MPO, VBS, GameMode, Lighting, WOLED Grayscale, CRT ShaderBeam, Esports 480Hz)
@@ -460,6 +499,7 @@ public sealed class HardwareAndTvService
                 height,
                 hz,
                 screenCount,
+                hdrOn=primary.Hdr,
                 activeTarget,
                 activeMonitors = liveDispInfo.ActiveNames,
                 displayTierPreset = tierPresetInfo.TierPreset,
@@ -980,6 +1020,7 @@ public sealed class HardwareAndTvService
     {
         bool powerOff = powerOffTvOverride ?? PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch;
         var res = await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(mode, powerOff, _runner, _audioMic, _hdrGuard);
+        if(!OccasionsAndEncyclopediaService.StepAccepted(res))return res;
         try
         {
             var disp = NativeDisplaySwitchHelper.GetActiveDisplayInfo();
@@ -1115,12 +1156,8 @@ public sealed class HardwareAndTvService
                 return new { ok = res.Ok, message = res.Combined };
             }
             case "gameMode":
-            {
-                bool enable = payload?.TryGetProperty("enable", out var e) == true && e.GetBoolean();
-                string script = Path.Combine(ProcessRunner.GameToolsDir, enable ? "GameMode-On.ps1" : "GameMode-Off.ps1");
-                var res = await _runner.RunPsScriptAsync(script, null, 45000, true, $"Game Mode -> {(enable ? "ON" : "OFF")}");
-                return new { ok = res.Ok, message = res.Combined };
-            }
+                _runner.LaunchDetached("ms-settings:gaming-gamemode");
+                return new {ok=true,message="Requested Windows Game Mode settings. Choose the Windows setting there. UCC left running apps and system updates alone."};
             case "winKeyBlock":
             {
                 bool enable = payload?.TryGetProperty("enable", out var e) == true && e.GetBoolean();

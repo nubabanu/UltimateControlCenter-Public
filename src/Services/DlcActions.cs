@@ -8,7 +8,8 @@ namespace UltimateControlCenter.Services;
 // A launcher request, a manifest observation, and an account assertion are three distinct facts.
 public sealed partial class DlcAndIntegrityService
 {
-    internal sealed record Delivery(string Id, string Name, string Store, string State, string Detail, string Target, DateTimeOffset At, string Parent = "");
+    internal sealed record Delivery(string Id, string Name, string Store, string State, string Detail, string Target, DateTimeOffset At, string Parent = "", string GameDir = "");
+    internal sealed record SteamRequest(string Id, string Parent, string GameDir);
     internal sealed record ChangeFile(string From, string To, long Bytes, string Sha256);
     internal sealed record Change(string Id, string Root, string Title, ChangeFile[] Files, string State, DateTimeOffset At, string Detail);
     private readonly Lock _journalLock = new();
@@ -83,19 +84,19 @@ public sealed partial class DlcAndIntegrityService
         Regex.IsMatch(u.AbsolutePath, @"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?game/[a-zA-Z0-9_-]+/?$");
 
     public object ClaimOrInstallOfficialFreeDlc(string dlcAppId, string store = "Steam", string? storeUrl = null,
-        bool userReportedOwned = false, string parent = "")
+        bool userReportedOwned = false, string parent = "", string gameDir = "")
     {
-        var item = DispatchDlc(dlcAppId, store, storeUrl, userReportedOwned, parent);
+        var item = DispatchDlc(dlcAppId, store, storeUrl, userReportedOwned, parent, gameDir);
         return new { ok = item.State == "Requested", message = item.Detail, item };
     }
-    internal Delivery DispatchDlc(string id, string store = "Steam", string? link = null, bool reported = false, string parent = "")
+    internal Delivery DispatchDlc(string id, string store = "Steam", string? link = null, bool reported = false, string parent = "", string gameDir = "")
     {
         string key = "request-" + Guid.NewGuid().ToString("N");
         string target = "", label = "";
         store = store.Trim();
         bool gog = store.Equals("GOG", StringComparison.OrdinalIgnoreCase);
         var item = new Delivery(id.Length <= 24 && Regex.IsMatch(id, @"^[\w-]+$") ? id : "", "", gog ? "GOG" : "Steam",
-            "Rejected", "", "", DateTimeOffset.UtcNow, ValidId(parent) ? parent : "");
+            "Rejected", "", "", DateTimeOffset.UtcNow, ValidId(parent) ? parent : "", ValidId(parent) && Path.IsPathFullyQualified(gameDir) ? gameDir : "");
         Delivery Finish(string state, string detail)
         {
             var result = item with { State = state, Detail = detail, Target = target, Name = label };
@@ -138,24 +139,29 @@ public sealed partial class DlcAndIntegrityService
         }
     }
 
-    public object ClaimAllFreeSteamDlcs(List<string> dlcAppIds)
+    public object ClaimAllFreeSteamDlcs(List<string> dlcAppIds) =>
+        RequestFreeListings(dlcAppIds.Select(id => new SteamRequest(id, "", "")));
+
+    internal object RequestFreeListings(IEnumerable<SteamRequest> entries)
     {
-        var ids = dlcAppIds.Distinct().ToArray();
+        var ids = entries.Distinct().ToArray();
         if (ids.Length is < 1 or > 20) return new { ok = false, message = "Select 1–20 DLCs per request. Nothing sent." };
-        var results = ids.Select(id => DispatchDlc(id)).ToArray();
+        var results = ids.Select(r => DispatchDlc(r.Id, parent:r.Parent, gameDir:r.GameDir)).ToArray();
         int sent = results.Count(d => d.State == "Requested");
         return new { ok = sent == ids.Length, results, message = $"{sent}/{ids.Length} requested. Installation unverified. Review each result in DLC activity." };
     }
 
-    public object CheckDelivery(string parent, string id)
+    public object CheckDelivery(string parent, string id, string gameDir = "")
     {
         if (!ValidId(parent) || !ValidId(id)) return new { ok = false, message = "Choose a Steam game and add-on." };
-        var (acf, installed, shared) = ReadSteamAppManifestDepots(parent);
+        if (string.IsNullOrWhiteSpace(gameDir) || !Path.IsPathFullyQualified(gameDir))
+            return new {ok=false,message="No installation was attached. Choose the game in the catalog before rechecking."};
+        var (acf, installed, shared) = ReadSteamAppManifestDepots(parent, gameDir);
         bool match = installed.ContainsKey(id) || shared.Contains(id);
-        var item = new Delivery(id, "Manifest check", "Steam", match ? "Depot match" : "Unverified",
+        var item = new Delivery(id, "Manifest check", "Steam", match ? "Depot match · unverified" : "Unverified",
             (acf.Length == 0 ? "Base-game manifest unavailable." : match ? "Matching depot number found." : "No matching depot number.") +
             " Check Steam Properties → DLC for the actual status. A depot ID alone proves neither ownership nor installation.",
-            Path.GetFileName(acf), DateTimeOffset.UtcNow, parent);
+            Path.GetFileName(acf), DateTimeOffset.UtcNow, parent, gameDir);
         lock (_journalLock) SaveRecord("request-" + Guid.NewGuid().ToString("N"), item);
         return new { ok = true, message = item.Detail, item };
     }
