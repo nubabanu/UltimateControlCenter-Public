@@ -4,6 +4,24 @@
 
 UCC brings game libraries, media playback, display switching and audio controls into one Windows desktop app. Set up a desk or couch profile, choose the right display and audio output, and open a game or film. The interface supports English, German and Turkish.
 
+## Experience in v11.0.0
+
+Open **Experience** in the top bar. Choose Games, Movies, TV Series or Music. Search by title or file, choose a scope and inspect the effective profile. A saved output profile takes precedence over a display profile, followed by title and library defaults. The output scope uses the active display mode and the Windows default audio endpoint.
+
+- New games use foreground detection, hardware and title rules. A frame target is a suggestion until an eligible pacing profile or a reviewed game edit applies it. Use **Picture & sound** for engine previews, backups and restoration.
+- Movies and episodes use source colour information and display state in mpv. Unconfigured displays can leave HDR peak selection to the player. Original dynamics is the default. **Voice** lifts the speech band and **Night** compresses peaks. Use **Play here** for local music routing, channel layout and delay. The jukebox supports dynamics and optional system tuning.
+- **Performance tests** can wait for a matching process, then collect a timed A or B sample. Keep the panel open. Check the criterion, date, hardware match and saved settings. Playback tests measure advancing video, dropped frames and sampled sync error. A music test checks the Windows audio session. Neither measures perceived sound or picture quality.
+- **Devices** shows endpoint formats and input settings. **Companion Tools** reports installed and running tools. Game inspections list relevant local files and CreamAPI configuration metadata without reading out values or changing entitlements. Use official store tools for licensed content.
+- **Evidence** exposes technical readings. **Share a goal** exports the selected library and goal without file paths, hardware identifiers or tuned values. Import previews a fresh calculation. Save applies the preview, Undo restores the previous profile and Inherit clears the selected override.
+
+## What UCC can verify
+
+- **Picture and sound** shows the active output and the selected processing. Change devices or display modes and repeat the measurement. A decoded sample confirms that part of the file can be read. Inspect the panel and listen on the selected endpoint to judge the result.
+- **Music** keeps the recording identity when you rearrange an album or playlist. A matching playable MP3 can stand in for an unreadable original if the fallback is enabled. The source stays in place.
+- **Game updates** compares local installation records with available evidence. A store handoff opens the client for review. Check its Downloads page and refresh UCC to confirm a new build. Review interrupted operations in the Update Center before starting another change to the same folder.
+- **Startup** opens a window by default on a fresh installation. Automations shows the Windows registration and offers tray startup or Off. UCC preserves disabled startup entries. Local playback and browsing do not require incoming network access. Enable sharing explicitly in Friends, the phone remote or TV settings when needed.
+- **Home scenes** list the enabled actions before they run. A rejected action stops the remaining steps. Undo covers the display, audio and GPU selections that UCC could record. External programs, custom scripts and peripheral changes may require separate reversal.
+
 ## Get started
 
 1. Download the **Clean-Friend-Portable.zip** asset and **SHA256SUMS.txt** from the same release. The automatically generated source archives contain the code.
@@ -11,7 +29,7 @@ UCC brings game libraries, media playback, display switching and audio controls 
 3. Extract the entire ZIP into a new writable folder and run `UltimateControlCenter.exe`. The app includes the .NET runtime and uses Microsoft Edge WebView2 for its interface. If Windows reports a security warning, stop and verify the download.
 4. Choose your library folders and devices. Review changes before applying system tuning or enabling network services.
 
-Windows sign-in startup is optional and opens Standard Edition in the system tray. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
+New installations open a window at Windows sign-in. Under Automations, switch to tray startup or turn it off. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
 
 ## Games, recovery and updates in v10.51.7
 - **v10.51.7** adds transparent input colour estimates for untagged films, per-title foreground scheduling, Unity resolution previews with rollback and clearer mod file evidence in Picture & sound.

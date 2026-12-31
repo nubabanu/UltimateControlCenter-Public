@@ -1,5 +1,7 @@
 <script setup>
-import { ref, computed, watch } from 'vue';
+import { askConfirm } from '../composables/useConfirm';
+import { confirmPlayback, needsWindowsMix } from '../composables/confirmPlayback';
+import { ref, computed, watch, onUnmounted } from 'vue';
 import {
   store, api, notify, filmPosterUrl, setItemProgress, refreshItemMetacritic,
   openAutoTuneModal, quickAutoTuneAndLaunch, openExternalUrl, loadFilms, openWatchOrPlayTogether,
@@ -58,6 +60,7 @@ const dubSearchLoading = ref(false);
 const dubSearchResults = ref(null);
 const filmAudioPref = ref('');
 const filmSubPref = ref('');
+const launchSubChanged = ref(false);
 const filmDualSubPref = ref('off');
 const langSaving = ref(false);
 const whisperBusy = ref(false);
@@ -114,7 +117,9 @@ async function loadCast(f, refresh = false) {
   castLoading.value = false;
 }
 
+let listingRequest = 0;
 async function loadSubAndDubState(f) {
+  const request = ++listingRequest;
   if (!f?.filePath) {
     liveSubLangs.value = f?.externalSubLangs || [];
     liveDubFiles.value = [];
@@ -122,15 +127,17 @@ async function loadSubAndDubState(f) {
   }
   try {
     const r = await api(`/api/cinema/dubs?path=${encodeURIComponent(f.filePath)}`);
+    if (request !== listingRequest || film.value?.filePath !== f.filePath) return;
     if (r?.ok) {
       liveSubLangs.value = r.externalSubLangs || [];
       liveDubFiles.value = r.dubFiles || [];
       syncFilmSubDubToStore(f.id, r.externalSubLangs || [], r.externalDubLangs || []);
     }
     const sf = await api(`/api/wave4/cinema/sub-files?path=${encodeURIComponent(f.filePath)}`);
+    if (request !== listingRequest || film.value?.filePath !== f.filePath) return;
     alignSubFiles.value = sf?.files || [];
-    if (alignSubFiles.value.length && !selectedAlignSub.value) {
-      selectedAlignSub.value = alignSubFiles.value[0].filePath;
+    if (!alignSubFiles.value.some(f => f.filePath === selectedAlignSub.value)) {
+      selectedAlignSub.value = alignSubFiles.value[0]?.filePath || '';
     }
   } catch {}
 }
@@ -177,6 +184,7 @@ watch(() => `${store.filmDossierId || ''}::${film.value?.id || ''}`, () => {
   subStatusBanner.value = null;
   dubSearchResults.value = null;
   selectedAlignSub.value = '';
+  alignSubFiles.value = [];
   filmDualSubPref.value = f?.preferredDualSubLang || 'off';
   if (f) {
     revStatus.value = f.watchStatus || (f.isWatched ? 'finished' : 'unstarted');
@@ -187,6 +195,7 @@ watch(() => `${store.filmDossierId || ''}::${film.value?.id || ''}`, () => {
     revNotes.value = f.notes || '';
     filmAudioPref.value = f.preferredAudioLang || '';
     filmSubPref.value = f.preferredSubLang || '';
+    launchSubChanged.value = false;
     liveSubLangs.value = f.externalSubLangs || [];
     subLang.value = (f.preferredSubLang && f.preferredSubLang !== 'off') ? f.preferredSubLang : (store.cinemaSettings?.preferredSubLang || 'de');
     dubLang.value = f.preferredAudioLang || store.cinemaSettings?.preferredAudioLang || 'tr';
@@ -200,7 +209,7 @@ function autoPlayFilmFromModal() {
   if (!f) return;
   const dualSub = filmDualSubPref.value || f.preferredDualSubLang || 'off';
   store.filmDossierId = null;
-  quickAutoTuneAndLaunch('film', { ...f, secondarySubLang: dualSub, preferredDualSubLang: dualSub });
+  quickAutoTuneAndLaunch('film', { ...f, launchAudioLang: filmAudioPref.value, launchSubLang: launchSubChanged.value ? filmSubPref.value : undefined, secondarySubLang: dualSub });
 }
 
 async function saveFilmLangPrefs() {
@@ -237,22 +246,23 @@ async function saveFilmLangPrefs() {
 
 async function playFilm(profile, player, startFromZero = false) {
   if (!film.value) return;
-  const r = await api('/api/cinema/play', {
+  if (!(await confirmPlayback(player))) return;
+  const r = await api('/api/cinema/play', { confirmWindowsMix: needsWindowsMix(player),
     path: film.value.filePath,
     profile,
     player,
     resumeAt: startFromZero ? '' : (revResumeAt.value || ''),
     startFromZero,
     audioLang: filmAudioPref.value || '',
-    subLang: filmSubPref.value || '',
+    subLang: launchSubChanged.value ? filmSubPref.value : '',
     secondarySubLang: filmDualSubPref.value || 'off'
   });
   notify(r.message, !r.ok);
-  store.filmDossierId = null;
+  if (r.ok) store.filmDossierId = null;
 }
 
 async function generateWhisperOfflineSrt() {
-  if (!film.value?.filePath || whisperBusy.value) return;
+  if (!film.value?.filePath || whisperBusy.value || alignBusy.value || subBusy.value) return;
   whisperBusy.value = true;
   subStatusBanner.value = { ok: true, warn: true, text: `Running Cloud GPU Turbo / Local Whisper STT (${subLang.value.toUpperCase()}) on film audio...` };
   try {
@@ -277,41 +287,76 @@ async function generateWhisperOfflineSrt() {
   }
 }
 
+let alignmentVersion = 0;
+watch([selectedAlignSub, () => film.value?.filePath, () => store.filmDossierId], () => {
+  ++alignmentVersion;
+  manualShiftMs.value = 0;
+  subStatusBanner.value = null;
+  alignBusy.value = false;
+}, { flush: 'sync' });
+watch([() => film.value?.filePath, () => store.filmDossierId], () => { ++listingRequest; }, {flush:'sync'});
+onUnmounted(() => { ++alignmentVersion; ++listingRequest; });
+function alignmentError(err) {
+  const text = err?.message || 'The subtitle operation could not be verified. Check the current file.';
+  subStatusBanner.value = { ok: false, warn: true, text };
+  notify(text, true);
+}
 async function runSubAutoAlign(dryRun = true, explicitShift = null) {
-  if (!film.value?.filePath || alignBusy.value) return;
+  if (!film.value?.filePath || !selectedAlignSub.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
+  const version = ++alignmentVersion;
+  const payload = { path: film.value.filePath, subPath: selectedAlignSub.value };
+  const current = () => version === alignmentVersion && payload.path === film.value?.filePath && payload.subPath === selectedAlignSub.value;
   alignBusy.value = true;
   try {
-    const payload = {
-      path: film.value.filePath,
-      subPath: selectedAlignSub.value || '',
-      dryRun: !!dryRun
-    };
-    if (typeof explicitShift === 'number') payload.manualShiftMs = explicitShift;
-    const r = await api('/api/wave4/cinema/auto-align-sub', payload);
-    if (typeof r?.recommendedShiftMs === 'number') manualShiftMs.value = r.recommendedShiftMs;
+    if (typeof explicitShift === 'number') {
+      if (!Number.isInteger(explicitShift)) return notify('Enter a whole number of milliseconds.', true);
+      payload.manualShiftMs = explicitShift;
+    }
+    let r = await api('/api/wave4/cinema/auto-align-sub', { ...payload, dryRun: true });
+    if (!current()) return;
+    if (r?.ok && r.hasChange && (!r.reviewId || r.subPath !== payload.subPath)) {
+      return alignmentError(new Error('The timing preview did not match the selected file. Check it again.'));
+    }
+    if (!dryRun && r?.ok && r.hasChange && r.reviewId) {
+      if (!await askConfirm({ title: 'Save the reviewed subtitle timing?',
+        message: r.message + ' This changes the SRT file. UCC keeps the original for restore.',
+        confirmText: 'Save timing', cancelText: 'Keep current timing' }) || !current()) return;
+      r = await api('/api/wave4/cinema/auto-align-sub', { ...payload, dryRun: false, reviewId: r.reviewId });
+      if (!current()) return;
+    }
+    if (!dryRun && r?.ok) manualShiftMs.value = 0;
+    else if (typeof r?.recommendedShiftMs === 'number') manualShiftMs.value = r.recommendedShiftMs;
     subStatusBanner.value = { ok: !!r?.ok, warn: false, text: r?.message || 'Subtitle alignment complete.' };
     notify(r?.message || 'Subtitle alignment finished.', !r?.ok);
     await loadSubAndDubState(film.value);
-  } finally {
-    alignBusy.value = false;
-  }
+  } catch (error) {
+    if (current()) alignmentError(error);
+  } finally { if (current()) alignBusy.value = false; }
 }
 
 async function rollbackAlignedSub() {
-  if (!selectedAlignSub.value || alignBusy.value) return;
+  if (!alignSubFiles.value.some(f => f.filePath === selectedAlignSub.value && f.hasAlignBackup)) return;
+  if (!selectedAlignSub.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
+  const version = ++alignmentVersion;
+  const subPath = selectedAlignSub.value;
+  const current = () => version === alignmentVersion && subPath === selectedAlignSub.value;
   alignBusy.value = true;
   try {
-    const r = await api('/api/wave4/cinema/rollback-sub-align', { subPath: selectedAlignSub.value });
+    if (!await askConfirm({ title: 'Restore the original subtitle?', message: subPath,
+      confirmText: 'Restore original' }) || !current()) return;
+    const r = await api('/api/wave4/cinema/rollback-sub-align', { subPath });
+    if (!current()) return;
+    if (r?.ok) manualShiftMs.value = 0;
     subStatusBanner.value = { ok: !!r?.ok, warn: false, text: r?.message || 'Restored original subtitle.' };
     notify(r?.message || 'Restored original subtitle.', !r?.ok);
     await loadSubAndDubState(film.value);
-  } finally {
-    alignBusy.value = false;
-  }
+  } catch (error) {
+    if (current()) alignmentError(error);
+  } finally { if (current()) alignBusy.value = false; }
 }
 
 async function healSelectedSrt() {
-  if (!film.value?.filePath || alignBusy.value) return;
+  if (!film.value?.filePath || alignBusy.value || subBusy.value || whisperBusy.value) return;
   alignBusy.value = true;
   try {
     notify(`Verifying & auto-healing ${subLang.value.toUpperCase()} subtitle for '${film.value.title}'...`);
@@ -332,7 +377,7 @@ async function healSelectedSrt() {
 }
 
 async function translateSelectedSrt(targetLang) {
-  if (!selectedAlignSub.value || alignBusy.value) return;
+  if (!selectedAlignSub.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   alignBusy.value = true;
   try {
     notify(`Translating ${selectedAlignSub.value.split(/[\\/]/).pop()} -> ${targetLang.toUpperCase()} via Cloud Turbo...`);
@@ -352,7 +397,7 @@ async function translateSelectedSrt(targetLang) {
 }
 
 async function patchSub() {
-  if (!film.value) return;
+  if (!film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   subBusy.value = true;
   subStatusBanner.value = null;
   try {
@@ -391,7 +436,7 @@ async function patchSub() {
 async function onSubFilePicked(ev) {
   const file = ev?.target?.files?.[0];
   if (ev?.target) ev.target.value = '';
-  if (!file || !film.value) return;
+  if (!file || !film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   subBusy.value = true;
   subStatusBanner.value = null;
   try {
@@ -852,8 +897,8 @@ function onFilmAdvisoriesUpdated(patch) {
       <!-- Auto-Optimal Cinema Banner -->
       <div class="card accent-cyan" style="margin-bottom:12px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <div>
-          <div style="font-weight:700;font-size:13px;color: var(--text-main);">Source-Matched Cinema Auto-Optimizer</div>
-          <div style="font-size:11.5px;color:var(--text-muted);">FP16 HDR, peak nits &amp; auto-fetches missing {{ (subLang || 'de').toUpperCase() }} subtitles before playback.</div>
+          <div style="font-weight:700;font-size:13px;color: var(--text-main);">Playback settings</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">Play uses your Experience profile. A subtitle choice made here takes priority for this launch.</div>
         </div>
         <div class="btn-row">
           <button v-if="revResumeAt && revStatus !== 'finished'" class="btn btn-emerald" @click="playFilm('Auto', 'SmartCinema', false)">
@@ -862,7 +907,7 @@ function onFilmAdvisoriesUpdated(patch) {
           <button v-if="revResumeAt" class="btn btn-amber" @click="playFilm('Auto', 'SmartCinema', true)" title="Ignore saved position and restart from 00:00:00">
             Start Over
           </button>
-          <button v-if="!(revResumeAt && revStatus !== 'finished')" class="btn btn-gold" @click="autoPlayFilmFromModal">Auto-Optimal Play</button>
+          <button v-if="!(revResumeAt && revStatus !== 'finished')" class="btn btn-gold" @click="autoPlayFilmFromModal">Play</button>
           <button v-if="film.filePath" class="btn btn-teal" title="Stream wirelessly to any Smart TV over Wi-Fi (Zero HDMI cable needed — DLNA Direct-Play or Smart TV Browser)" @click="castMediaToSmartTv(film.filePath, film.title, 'video')">
             <BreezeIcon name="tv" :size="13" /> Cast to TV (Wi-Fi)
           </button>
@@ -879,7 +924,7 @@ function onFilmAdvisoriesUpdated(patch) {
           </label>
           <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
             <strong>Text / Sub:</strong>
-            <select class="select" v-model="filmSubPref" style="padding:3px 7px;font-size:11.5px;">
+            <select class="select" v-model="filmSubPref" @change="launchSubChanged = true" style="padding:3px 7px;font-size:11.5px;">
               <option value="">Global Default ({{ store.cinemaSettings?.subtitlesMode === 'off' ? 'OFF' : (store.cinemaSettings?.preferredSubLang || 'de').toUpperCase() }})</option>
               <option value="off">Off (No Subtitles)</option>
               <option v-for="l in SUB_LANGS" :key="'s-' + l.code" :value="l.code">{{ l.label }}</option>
@@ -921,14 +966,14 @@ function onFilmAdvisoriesUpdated(patch) {
           <select class="select" v-model="subLang" style="padding:4px 7px;font-size:12px;">
             <option v-for="l in SUB_LANGS" :key="'st-'+l.code" :value="l.code">{{ l.label }}</option>
           </select>
-          <button class="btn btn-sm btn-cyan" :disabled="subBusy" @click="patchSub">
+          <button class="btn btn-sm btn-cyan" :disabled="subBusy || alignBusy || whisperBusy" @click="patchSub">
             {{ subBusy ? 'Searching...' : 'Auto-Fetch .SRT Online' }}
           </button>
           <input ref="subFileInput" type="file" accept=".srt,.ass,.ssa,.vtt,.sub,.zip" style="display:none;" @change="onSubFilePicked" />
-          <button class="btn btn-sm btn-emerald" :disabled="subBusy" title="Attach any downloaded .SRT, .ASS, .VTT, or .ZIP subtitle package — automatically converts Turkish/German encoding to clean UTF-8!" @click="subFileInput?.click()">
+          <button class="btn btn-sm btn-emerald" :disabled="subBusy || alignBusy || whisperBusy" title="Attach any downloaded .SRT, .ASS, .VTT, or .ZIP subtitle package — automatically converts Turkish/German encoding to clean UTF-8!" @click="subFileInput?.click()">
             + Import .SRT / .ZIP File
           </button>
-          <button class="btn btn-sm btn-purple" :disabled="whisperBusy" title="Generate .SRT subtitles directly from film audio via Cloud GPU Turbo or Local Whisper STT" @click="generateWhisperOfflineSrt">
+          <button class="btn btn-sm btn-purple" :disabled="whisperBusy || alignBusy || subBusy" title="Generate .SRT subtitles directly from film audio via Cloud GPU Turbo or Local Whisper STT" @click="generateWhisperOfflineSrt">
             {{ whisperBusy ? 'Whisper Transcribing...' : '✦ Generate Turbo / Whisper .SRT' }}
           </button>
         </div>
@@ -936,26 +981,26 @@ function onFilmAdvisoriesUpdated(patch) {
         <!-- Row 1B: Out-of-Sync Subtitle Voice-Activity Auto-Aligner & ±ms Shifter -->
         <div v-if="alignSubFiles.length" class="btn-row" style="margin-bottom:8px;flex-wrap:wrap;gap:6px;padding:6px 8px;border-radius:8px;background:var(--surface-row);border:1px solid var(--border-subtle);">
           <span style="font-size:11.5px;font-weight:700;color:var(--text-cyan);">Sync .SRT:</span>
-          <select v-model="selectedAlignSub" class="select" style="padding:3px 7px;font-size:11.5px;max-width:210px;">
+          <select v-model="selectedAlignSub" :disabled="alignBusy || subBusy || whisperBusy" class="select" style="padding:3px 7px;font-size:11.5px;max-width:210px;">
             <option v-for="sf in alignSubFiles" :key="sf.filePath" :value="sf.filePath">{{ sf.fileName }}</option>
           </select>
-          <button class="btn btn-sm btn-cyan" :disabled="alignBusy" title="Preview linear FPS stretch (25<->23.976 fps) &amp; speech-onset drift against embedded packets / 5-window VAD" @click="runSubAutoAlign(true, null)">
+          <button class="btn btn-sm btn-cyan" :disabled="alignBusy || subBusy || whisperBusy" title="Compare timing against a full embedded subtitle track without editing the SRT" @click="runSubAutoAlign(true, null)">
             {{ alignBusy ? 'Scanning...' : 'Detect Drift & FPS' }}
           </button>
-          <button class="btn btn-sm btn-emerald" :disabled="alignBusy" title="1-click auto-sync both PAL/BluRay framerate stretch (25<->23.976 fps) and millisecond voice offset" @click="runSubAutoAlign(false, null)">
-            Auto-Sync Now
+          <button class="btn btn-sm btn-emerald" :disabled="alignBusy || subBusy || whisperBusy" title="Review the offset and speed, then choose whether to save" @click="runSubAutoAlign(false, null)">
+            Review &amp; Save
           </button>
-          <button class="btn btn-sm btn-gold" :disabled="alignBusy" title="Verify runtime match &amp; replace broken/wrong-cut/forced .SRT automatically (.ucc_sub_bak saved)" @click="healSelectedSrt">
+          <button class="btn btn-sm btn-gold" :disabled="alignBusy || subBusy || whisperBusy" title="Verify runtime match &amp; replace broken/wrong-cut/forced .SRT automatically (.ucc_sub_bak saved)" @click="healSelectedSrt">
             Verify &amp; Heal
           </button>
           <input v-model.number="manualShiftMs" type="number" step="100" class="input" style="width:76px;padding:3px 6px;font-size:11.5px;" title="Shift in milliseconds (+ delays subs, - shows subs earlier)" />
           <span style="font-size:11px;color:var(--text-muted);">ms</span>
-          <button class="btn btn-sm btn-emerald" :disabled="alignBusy || !manualShiftMs" @click="runSubAutoAlign(false, Number(manualShiftMs))">Apply Shift</button>
-          <button class="btn btn-sm btn-teal" :disabled="alignBusy" @click="runSubAutoAlign(false, -500)">-500ms</button>
-          <button class="btn btn-sm btn-teal" :disabled="alignBusy" @click="runSubAutoAlign(false, 500)">+500ms</button>
-          <button v-if="alignSubFiles.find(x => x.filePath === selectedAlignSub)?.hasAlignBackup" class="btn btn-sm btn-amber" :disabled="alignBusy" @click="rollbackAlignedSub">Undo Shift</button>
-          <button class="btn btn-sm btn-purple" :disabled="alignBusy" title="Translate selected .SRT subtitle into Turkish (.tr.srt) via Cloud Turbo" @click="translateSelectedSrt('tr')">→ TR .SRT</button>
-          <button class="btn btn-sm btn-indigo" :disabled="alignBusy" title="Translate selected .SRT subtitle into German (.de.srt) via Cloud Turbo" @click="translateSelectedSrt('de')">→ DE .SRT</button>
+          <button class="btn btn-sm btn-emerald" :disabled="alignBusy || subBusy || whisperBusy || !manualShiftMs" @click="runSubAutoAlign(false, Number(manualShiftMs))">Review Shift</button>
+          <button class="btn btn-sm btn-teal" :disabled="alignBusy || subBusy || whisperBusy" @click="runSubAutoAlign(false, -500)">-500ms</button>
+          <button class="btn btn-sm btn-teal" :disabled="alignBusy || subBusy || whisperBusy" @click="runSubAutoAlign(false, 500)">+500ms</button>
+          <button v-if="alignSubFiles.find(x => x.filePath === selectedAlignSub)?.hasAlignBackup" class="btn btn-sm btn-amber" :disabled="alignBusy || subBusy || whisperBusy" @click="rollbackAlignedSub">Restore Original</button>
+          <button class="btn btn-sm btn-purple" :disabled="alignBusy || subBusy || whisperBusy" title="Translate selected .SRT subtitle into Turkish (.tr.srt) via Cloud Turbo" @click="translateSelectedSrt('tr')">→ TR .SRT</button>
+          <button class="btn btn-sm btn-indigo" :disabled="alignBusy || subBusy || whisperBusy" title="Translate selected .SRT subtitle into German (.de.srt) via Cloud Turbo" @click="translateSelectedSrt('de')">→ DE .SRT</button>
         </div>
 
         <!-- Row 2: External Dubbing Audio Attach + Lossless MKV Mux + Dubbed Release Search -->
@@ -1069,12 +1114,12 @@ function onFilmAdvisoriesUpdated(patch) {
       <div class="btn-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
         <div class="btn-row" style="flex-wrap:wrap;">
           <button class="btn btn-cyan" @click="playFilm('Auto', 'TvSpeakersCinema')">TV + Speakers</button>
-          <button class="btn btn-emerald" @click="playFilm('Auto', 'TvPlusSpeakersCinema')">TV + Room Speakers</button>
-          <button class="btn btn-purple" @click="playFilm('Auto', 'CoupleCouchTv')">TV + 2 Headsets</button>
+          <button class="btn btn-emerald" @click="playFilm('Auto', 'TvPlusSpeakersCinema')">TV + Room speakers · Mirror</button>
+          <button class="btn btn-purple" @click="playFilm('Auto', 'CoupleCouchTv')">TV + 2 headsets · Mirror</button>
           <select class="select" v-model="subLang" style="padding:5px 7px;font-size:12px;">
             <option v-for="l in SUB_LANGS" :key="l.code" :value="l.code">{{ l.label }}</option>
           </select>
-          <button class="btn btn-sm btn-cyan" :disabled="subBusy" @click="patchSub">
+          <button class="btn btn-sm btn-cyan" :disabled="subBusy || alignBusy || whisperBusy" @click="patchSub">
             {{ subBusy ? 'Fetching...' : 'Fetch .SRT' }}
           </button>
           <button class="btn btn-sm btn-teal" @click="inspectStreams">FFprobe</button>

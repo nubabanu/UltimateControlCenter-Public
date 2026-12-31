@@ -49,7 +49,7 @@ public sealed class AvSourcePolicyTests
     public void SessionRespectsHooksAndExclusions(string mode,int hz,int cap)
     {
         var profile=new AvProfile{PaceSession=true,UnityDisplay="desktop"};
-        var screen=new AvScreen(mode,hz,800,true);
+        var screen=new AvScreen(mode,hz,800,true,hz==480?1920:3840,hz==480?1080:2160);
         var plan=GameSessionOptimizer.Build(profile,screen,true,true,true,true,false);
         Assert.Equal(cap,GameSessionOptimizer.SuggestedCap(screen.Hz));
         Assert.Equal(cap,plan.TargetFps);

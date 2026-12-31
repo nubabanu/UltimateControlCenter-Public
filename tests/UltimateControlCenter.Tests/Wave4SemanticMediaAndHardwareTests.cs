@@ -120,7 +120,10 @@ Dikkatli ol, içeride biri var.
             string fakeVid = Path.Combine(tempDir, "TestFilm.mkv");
             await File.WriteAllTextAsync(fakeVid, "stub");
 
-            var applyRes = JsonSerializer.SerializeToElement(await svc.AutoAlignSubtitleAsync(fakeVid, srtPath, manualShiftMs: 1500, dryRun: false));
+            var plan = JsonSerializer.SerializeToElement(await svc.AutoAlignSubtitleAsync(fakeVid, srtPath, manualShiftMs: 1500));
+            Assert.True(plan.GetProperty("ok").GetBoolean());
+            Assert.Equal(originalSrt, await File.ReadAllTextAsync(srtPath));
+            var applyRes = JsonSerializer.SerializeToElement(await svc.AutoAlignSubtitleAsync(fakeVid, srtPath, manualShiftMs: 1500, dryRun: false,reviewId:plan.GetProperty("reviewId").GetString()));
             Assert.True(applyRes.GetProperty("ok").GetBoolean());
             string shiftedText = await File.ReadAllTextAsync(srtPath);
             Assert.Contains("00:00:11,500 --> 00:00:14,000", shiftedText);

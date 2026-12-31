@@ -29,6 +29,16 @@ const busy = ref(false);
 // Tab 0: Per-Game Multi-Store & Local Engine DLC Inspector
 const selectedExplorerGameId = ref('');
 const explorerResult = ref(null);
+let explorerGeneration = 0;
+let freeGeneration = 0;
+watch(selectedExplorerGameId, () => {
+  explorerGeneration++;
+  explorerResult.value = null;
+  busy.value = false;
+}, { flush: 'sync' });
+watch(activeTab, (next, prev) => {
+  if (next === 'game-explorer' && prev !== next && selectedExplorerGameId.value && !explorerResult.value && !busy.value) runPerGameDlcExplorer();
+});
 
 // Tab 1: Library-Wide Free DLC finder
 const maxScanGames = ref(60);
@@ -98,18 +108,31 @@ watch([() => store.dlcModalGameId, () => store.dlcModalTab], ([gid]) => {
 });
 
 // --- Tab 1: Free DLCs ---
-async function scanFreeDlcs() {
+async function scanFreeDlcs(offset = 0) {
+  const prior = offset ? freeScanResult.value : null;
+  const request = ++freeGeneration;
+  freeScanResult.value = null;
   busy.value = true;
   try {
-    const r = await api('/api/dlc-integrity/scan-free-dlcs', { maxGames: maxScanGames.value });
-    freeScanResult.value = r;
+    const r = await api('/api/dlc-integrity/scan-free-dlcs', { maxGames: prior?.maxGames || maxScanGames.value, offset });
+    if (request !== freeGeneration) return;
+    if (r?.ok && prior) {
+      const byId = new Map([...prior.items, ...r.items].map(it => [JSON.stringify([it.store,it.gameDir || it.parentGameId,it.dlcAppId]),it]));
+      r.items = [...byId.values()];
+      r.totalFreeDlcsFound = r.items.length;
+      r.unclaimedFreeDlcsCount = r.items.filter(it => !it.alreadyInstalled).length;
+    }
+    freeScanResult.value = r?.ok ? r : prior || r;
     notify(r?.message || 'Free DLC scan finished.', !r?.ok);
+  } catch {
+    if (request === freeGeneration) freeScanResult.value = prior || { ok: false, message: 'Store unavailable. Check your connection and retry.' };
   } finally {
-    busy.value = false;
+    if (request === freeGeneration) busy.value = false;
   }
 }
 
-async function runPerGameDlcExplorer(force = false) {
+async function runPerGameDlcExplorer(force = false, offset = 0) {
+  const request = ++explorerGeneration;
   const g = installedGames.value.find(x => x.id === selectedExplorerGameId.value);
   explorerResult.value = null;
   if (!g) return;
@@ -119,11 +142,14 @@ async function runPerGameDlcExplorer(force = false) {
       title: g.name || '',
       steamAppId: String(g.steamAppId || ''),
       gameDir: g.dir || '',
-      refresh: force ? '1' : '0'
+      refresh: force ? '1' : '0', offset: String(offset)
     });
-    explorerResult.value = await api(`/api/dlc-integrity/game-dlcs?${q.toString()}`);
+    const result = await api(`/api/dlc-integrity/game-dlcs?${q.toString()}`);
+    if (request === explorerGeneration && g.id === selectedExplorerGameId.value) explorerResult.value = result;
+  } catch {
+    if (request === explorerGeneration) explorerResult.value = { ok: false, message: 'Catalog unavailable. Retry or open the launcher.' };
   } finally {
-    busy.value = false;
+    if (request === explorerGeneration) busy.value = false;
   }
 }
 
@@ -152,7 +178,7 @@ async function claimFreeSteamDlc(item) {
 async function claimAllFreeSteamDlcs() {
   const steamIds = (freeScanResult.value?.items || [])
     .filter(it => !it.alreadyInstalled && (it.store || 'Steam') === 'Steam' && it.dlcAppId)
-    .map(it => String(it.dlcAppId));
+    .map(it => ({ dlcAppId: it.dlcAppId, parentSteamAppId: it.parentSteamAppId, gameDir: it.gameDir }));
   if (!steamIds.length) { notify('No matching free Steam DLCs in current scan.', true); return; }
   busy.value = true;
   try {
@@ -323,6 +349,8 @@ async function repairParadox(folderName = '') {
             </div>
           </div>
 
+          <div v-if="explorerResult && !explorerResult.ok" role="alert" class="card accent-amber">{{ explorerResult.message }}</div>
+          <button v-if="explorerResult?.steam?.nextOffset != null" class="btn btn-sm btn-cyan" :disabled="busy" @click="runPerGameDlcExplorer(true, explorerResult.steam.nextOffset)">Check the next 120 listings · from {{ explorerResult.steam.nextOffset + 1 }}</button>
           <DlcDashboard :game="installedGames.find(g => g.id === selectedExplorerGameId)" :data="explorerResult" @refresh="runPerGameDlcExplorer(false)" />
           <div v-if="explorerResult?.ok" class="card">
             <div class="card-title" style="flex-wrap:wrap;gap:6px;">
@@ -385,7 +413,7 @@ async function repairParadox(folderName = '') {
                   <option :value="120">Top 120 Installed Games</option>
                   <option :value="500">Up to 500 Steam / 100 GOG games</option>
                 </select>
-                <button class="btn btn-sm btn-emerald" :disabled="busy" @click="scanFreeDlcs">
+                <button class="btn btn-sm btn-emerald" :disabled="busy" @click="scanFreeDlcs()">
                   {{ busy ? 'Scanning Official Store DLCs...' : 'Scan Installed Games for Free DLCs' }}
                 </button>
               </div>
@@ -395,9 +423,14 @@ async function repairParadox(folderName = '') {
             </div>
           </div>
 
-          <div v-if="freeScanResult" class="card">
+          <div v-if="freeScanResult && !freeScanResult.ok" class="card accent-amber" role="alert">
+            {{ freeScanResult.message || 'Store unavailable. No conclusion about missing add-ons.' }}
+          </div>
+          <div v-else-if="freeScanResult" class="card">
+            <button v-if="freeScanResult.nextOffset != null" class="btn btn-sm btn-cyan" :disabled="busy" @click="scanFreeDlcs(freeScanResult.nextOffset)">Continue · next 40 listings per Steam game</button>
+            <p v-if="freeScanResult.attempted !== undefined">{{ freeScanResult.message }} · Steam metadata limited to 40 entries per game in a library scan. GOG results are title matches.</p>
             <div class="card-title">
-              <span>Found {{ freeScanResult.totalFreeDlcsFound }} Official Free DLCs ({{ freeScanResult.unclaimedFreeDlcsCount }} without local matches)</span>
+              <span>Free listings · {{ freeScanResult.totalFreeDlcsFound }} ({{ freeScanResult.unclaimedFreeDlcsCount }} without local matches)</span>
               <button
                 v-if="dlcOptions.destination !== 'Store only' && (freeScanResult.items || []).some(it => !it.alreadyInstalled && (it.store || 'Steam') === 'Steam')"
                 class="btn btn-sm btn-emerald"
@@ -408,7 +441,7 @@ async function repairParadox(folderName = '') {
               </button>
             </div>
             <div v-if="freeScanResult.items?.length" style="max-height:52vh;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-top:8px;">
-              <div v-for="it in freeScanResult.items" :key="it.dlcAppId" class="setting-row" style="background:var(--surface-row);padding:7px 10px;border-radius:var(--radius-sm);">
+              <div v-for="it in freeScanResult.items" :key="JSON.stringify([it.gameDir || it.parentGameId, it.dlcAppId])" class="setting-row" style="background:var(--surface-row);padding:7px 10px;border-radius:var(--radius-sm);">
                 <div style="min-width:0;flex:1;">
                   <span class="badge" :class="it.store === 'GOG' ? 'badge-purple' : 'badge-cyan'" style="margin-right:5px;">{{ it.store || 'Steam' }}</span>
                   <span class="badge badge-indigo" style="margin-right:6px;">{{ it.parentGameName }}</span>
@@ -416,14 +449,14 @@ async function repairParadox(folderName = '') {
                   <span v-if="it.releaseDate" style="font-size:11px;color:var(--text-muted);margin-left:8px;">{{ it.releaseDate }}</span>
                 </div>
                 <div class="btn-row">
-                  <span v-if="it.alreadyInstalled" class="badge badge-emerald">Local match</span>
+                  <span v-if="it.alreadyInstalled" class="badge badge-amber">{{ it.store === 'Steam' ? 'Depot match · unverified' : 'Local manifest' }}</span>
                   <button v-else-if="it.store === 'GOG' || dlcOptions.destination !== 'Store only'" class="btn btn-sm btn-emerald" @click="claimFreeSteamDlc(it)">{{ it.store === 'GOG' ? 'Open GOG' : 'Request in Steam' }}</button>
                   <button class="btn btn-sm btn-indigo" @click="openExternalUrl(it.storeUrl)">Store</button>
                   <button v-if="it.store !== 'GOG'" class="btn btn-sm btn-indigo" @click="openExternalUrl(`https://steamdb.info/app/${it.dlcAppId}/`)">SteamDB</button>
                 </div>
               </div>
             </div>
-            <div v-else style="font-size:12px;color:var(--text-muted);margin-top:8px;">No uninstalled free DLCs found in the scanned batch.</div>
+            <div v-else style="font-size:12px;color:var(--text-muted);margin-top:8px;">No free listings were returned for these checks. Check incomplete titles in your launcher.</div>
           </div>
         </div>
 

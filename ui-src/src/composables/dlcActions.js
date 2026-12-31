@@ -54,10 +54,10 @@ export function note(key, field, value, label) {
   remember(label + ' · ' + field + ' → ' + value + ' (your report)');
 }
 const pending = new Set();
-export async function inspectReceipt(parent, id) {
+export async function inspectReceipt(parent, id, gameDir = '') {
   if (!parent || !id) return;
   try {
-    const r = await api('/api/dlc-integrity/verify', { parent: String(parent), id: String(id) });
+    const r = await api('/api/dlc-integrity/verify', { parent: String(parent), id: String(id), gameDir });
     notify(r?.message || 'No evidence available.', !r?.ok, { title: 'Manifest evidence' });
   } finally { updated.value++; }
 }
@@ -66,6 +66,7 @@ export async function requestDlc(item) {
   const store = item.store || 'Steam';
   if (store === 'Steam' && settings.destination === 'Store only') { notify('Store only is enabled.', true); return; }
   const parent = String(item.parentSteamAppId || '');
+  const gameDir = String(item.gameDir || '');
   const label = item.name || item.dlcName || id;
   const target = store === 'Steam' ? 'steam://install/' + id : item.storeUrl;
   if (!target || pending.has(target)) return;
@@ -76,17 +77,21 @@ export async function requestDlc(item) {
       message: [label, target, 'Your launcher checks the license and controls the download. UCC cannot undo a launcher install or approve a purchase.'].join('\n')
     })) return;
     const r = await api('/api/dlc-integrity/claim-free-dlc', {
-      dlcAppId: id, store, parent, reportedOwned: !!item.reportedOwned, storeUrl: item.storeUrl || ''
+      dlcAppId: id, store, parent, gameDir, reportedOwned: !!item.reportedOwned, storeUrl: item.storeUrl || ''
     });
     notify(r?.message || 'No response. Check activity before retrying.', !r?.ok, { title: 'Launcher request' });
-    if (r?.ok && settings.autoCheck && parent && store === 'Steam') {
+    if (r?.ok && settings.autoCheck && parent && gameDir && store === 'Steam') {
       const ms = Math.max(10, Math.min(600, Number(settings.delay) || 45)) * 1000;
-      setTimeout(() => inspectReceipt(parent, id).catch(() => notify('Recheck failed.', true)), ms);
+      setTimeout(() => inspectReceipt(parent, id, gameDir).catch(() => notify('Recheck failed.', true)), ms);
     }
   } finally { pending.delete(target); updated.value++; }
 }
 export async function requestBatch(input) {
-  const ids = [...new Set(input.map(String))];
+  const ids = [...new Map(input.map(item => {
+    const row = { id: String(item.dlcAppId || ''), parent: String(item.parentSteamAppId || ''), gameDir: String(item.gameDir || '') };
+    return [JSON.stringify(row), row];
+  })).values()];
+  if (ids.some(r => !r.id || !r.parent || !r.gameDir)) { notify('Select installed Steam games before reviewing requests.', true); return; }
   const limit = Math.max(1, Math.min(20, Math.trunc(Number(settings.batch) || 5)));
   if (settings.destination === 'Store only') { notify('Store only is enabled.', true); return; }
   if (!ids.length || pending.has('batch')) return;
@@ -97,10 +102,17 @@ export async function requestBatch(input) {
       const group = ids.slice(i, i + limit);
       if (!await askConfirm({
         title: 'Steam requests ' + (i + 1) + '–' + (i + group.length) + ' of ' + ids.length,
-        message: group.map(id => 'steam://install/' + id).join('\n') + '\nSteam decides eligibility. Cancel to stop sending further requests.',
+        message: group.map(r => 'steam://install/' + r.id + ' · ' + r.gameDir).join('\n') + '\nSteam decides eligibility. Cancel to stop sending further requests.',
         confirmText: 'Send this batch'
       })) break;
-      const r = await api('/api/dlc-integrity/claim-free-dlc-batch', { dlcAppIds: group });
+      const r = await api('/api/dlc-integrity/claim-free-dlc-batch', { requests: group });
+      if (settings.autoCheck) {
+        const ms = Math.max(10, Math.min(600, Number(settings.delay) || 45)) * 1000;
+        for (const row of r?.results || []) {
+          if (row.state === 'Requested' && row.gameDir)
+            setTimeout(() => inspectReceipt(row.parent, row.id, row.gameDir).catch(() => notify('Recheck failed.', true)), ms);
+        }
+      }
       notify(r?.message || 'No response. Check activity before retrying.', !r?.ok, { title: 'Launcher request' });
       updated.value++;
       if (!r?.ok) break;

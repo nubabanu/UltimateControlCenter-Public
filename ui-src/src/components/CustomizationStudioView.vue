@@ -74,8 +74,8 @@ const RULE_ACTIONS = [
 ];
 
 const SERVICE_DEFS = [
-  { key: 'windowsLoginAutoStart', title: 'Start at Windows sign-in', hint: 'Standard Edition starts in the system tray.' },
-  { key: 'p2pPartyServerEnabled', title: 'Encrypted P2P Watch/Play Together Room Server (:47890)', hint: 'Listens on LAN/Tailscale TCP :47890 for Friends & Party sync. Keep OFF until hosting so Windows Firewall never pops up unexpectedly.' },
+  { key: 'windowsLoginAutoStart', title: 'Start at Windows sign-in', hint: 'Choose a window or the system tray.' },
+  { key: 'p2pPartyServerEnabled', title: 'Friends & Party network sharing', hint: 'Opens the selected LAN port for this session. Choose startup in Friends & Party. Windows Firewall may ask for permission.' },
   { key: 'autoLaunchHwInfo', title: 'Auto-Launch HWiNFO64 Shared Memory on Telemetry Request', hint: 'Automatically starts HWiNFO64 if installed when full motherboard/rail sensors are needed.' },
   { key: 'oledBurnInShield', title: 'OLED 0-Nit Burn-In Idle Shield', hint: 'Dims static desktop pixels after idle timeout. Automatically OFF on LCD/IPS panels.' },
   { key: 'perGameAutoPilotEqHz', title: 'Per-Game Auto-Pilot (EQ, Display Hz & HDR Profiles)', hint: 'Applies per-game audio/refresh rules when a configured game process launches.' },
@@ -85,8 +85,8 @@ const SERVICE_DEFS = [
   { key: 'customAutomationRulesEngine', title: 'Custom IF → THEN Automation Rules Engine', hint: 'Evaluates your custom automation rules below every 3 seconds.' },
   { key: 'startupMetadataAutoEnrich', title: 'Startup Background Metadata & Artwork Enricher', hint: 'Fills missing posters/ratings gently on startup (capped batch size).' },
   { key: 'bootPinUccToIgpu', title: 'Pin UCC UI Process to Power-Saving GPU Adapter', hint: 'Keeps WebView2 UI off dedicated gaming VRAM on multi-GPU systems.' },
-  { key: 'bootAudioSanitizer', title: 'Non-Destructive Boot Audio Health Check', hint: 'Verifies Windows endpoint availability without altering healthy Equalizer APO chains.' },
-  { key: 'bootAutoHdrConflictGuard', title: 'Auto-HDR vs. Native HDRMod Conflict Guard', hint: 'Prevents double tone-mapping when RenoDX / Luma native HDR mods are installed.' },
+  { key: 'bootAudioSanitizer', title: 'Repair audio settings at sign-in', hint: 'May change Windows audio and Equalizer APO settings at startup.' },
+  { key: 'bootAutoHdrConflictGuard', title: 'Auto-HDR vs. Native HDRMod Conflict Guard', hint: 'Changes Windows Auto HDR preferences for games with native HDR mods at sign-in.' },
   { key: 'bootAutoPrewarmCaches', title: 'Auto-Prewarm View & Hardware Caches on Startup', hint: 'Pre-loads Devices, Audio, Updates & Multiplayer caches in background so tab switches open in <15ms. Toggle OFF on ultra-low-RAM laptops.' },
   { key: 'bootRealtekMultiStream', title: 'Owner Rig Realtek Dual-Output Jack Separation', hint: 'Separates front headphone & rear speaker streams on Realtek alc codecs (opt-in on friend PCs).' }
 ];
@@ -123,10 +123,10 @@ const endpointsForm = reactive({
 });
 
 const servicesForm = reactive({
-  bootPinUccToIgpu: true,
+  bootPinUccToIgpu: false,
   bootRealtekMultiStream: false,
-  bootAudioSanitizer: true,
-  bootAutoHdrConflictGuard: true,
+  bootAudioSanitizer: false,
+  bootAutoHdrConflictGuard: false,
   bootAutoPrewarmCaches: true,
   startupMetadataAutoEnrich: true,
   windowsLoginAutoStart: false,
@@ -167,7 +167,7 @@ const friendExeForm = reactive({
   friendName: '',
   preferredUiLang: '',
   includeFriendPack: true,
-  mintScopedToken: true
+  mintScopedToken: false
 });
 const friendExeBusy = ref(false);
 const friendExeResult = ref(null);
@@ -338,14 +338,14 @@ async function runAllTweaks(mode) {
 }
 
 async function applyServicesPreset(preset) {
-  if (preset === 'safe_all') {
-    for (const sv of SERVICE_DEFS) servicesForm[sv.key] = sv.key !== 'p2pPartyServerEnabled' && sv.key !== 'bootRealtekMultiStream';
-  } else if (preset === 'minimal') {
-    for (const sv of SERVICE_DEFS) servicesForm[sv.key] = sv.key === 'bootPinUccToIgpu' || sv.key === 'bootAudioSanitizer' || sv.key === 'bootAutoHdrConflictGuard';
-  } else if (preset === 'off_optional') {
-    for (const sv of SERVICE_DEFS) servicesForm[sv.key] = false;
-  }
-  await saveServicesMatrix();
+  const background = ['passiveGameSessionTracker','achievementTrophyWatcher','startupMetadataAutoEnrich',
+    'controllerCouchListener','bootAutoPrewarmCaches'];
+  const desired = key => preset === 'safe_all' || (preset === 'minimal' && key === 'passiveGameSessionTracker');
+  const changed = SERVICE_DEFS.filter(sv => background.includes(sv.key) && servicesForm[sv.key] !== desired(sv.key));
+  if (!changed.length) { notify('These background settings are already active.'); return; }
+  const lines=changed.map(sv => (desired(sv.key)?'On · ':'Off · ')+sv.title).join('\n');
+  if (!(await askConfirm(lines,'Apply background settings?'))) return;
+  await saveServicesMatrix(Object.fromEntries(changed.map(sv=>[sv.key,desired(sv.key)])));
 }
 
 async function toggleAllRules(enabled) {
@@ -488,10 +488,10 @@ async function saveServiceField(key, value) {
   await applyDashResponse(r, 'Updated Background Service setting live!');
 }
 
-async function saveServicesMatrix() {
+async function saveServicesMatrix(changes) {
   busy.value = true;
   try {
-    const r = await api('/api/customization/services-matrix', { ...servicesForm });
+    const r = await api('/api/customization/services-matrix', changes);
     await applyDashResponse(r, 'Saved Background Services & Boot Matrix!');
   } finally {
     busy.value = false;
@@ -1162,14 +1162,13 @@ const oledStatusText = computed(() => {
         <div class="card-title">
           <span>Master 14-Service Background &amp; Boot Control Matrix</span>
           <div class="btn-row" style="flex-wrap:wrap;">
-            <button class="btn btn-sm btn-emerald" @click="applyServicesPreset('safe_all')">All Safe ON</button>
-            <button class="btn btn-sm btn-cyan" @click="applyServicesPreset('minimal')">Minimal Low-RAM</button>
-            <button class="btn btn-sm btn-amber" @click="applyServicesPreset('off_optional')">Disable Optional</button>
-            <button class="btn btn-sm btn-teal" @click="saveServicesMatrix">Apply &amp; Save Matrix</button>
+            <button class="btn btn-sm btn-emerald" @click="applyServicesPreset('safe_all')">Enable background tools</button>
+            <button class="btn btn-sm btn-cyan" @click="applyServicesPreset('minimal')">Low memory</button>
+            <button class="btn btn-sm btn-amber" @click="applyServicesPreset('off_optional')">Pause background tools</button>
           </div>
         </div>
         <div class="card-sub">
-          Complete transparency over every background watcher and startup action. Changes apply live without restarting the app.
+          Each switch saves immediately. Background presets show the changes first and preserve sign-in, network sharing, hardware preferences and custom rules.
         </div>
 
         <div class="grid-2" style="margin-bottom:10px;">

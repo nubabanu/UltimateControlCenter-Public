@@ -121,6 +121,7 @@ function queueSimilarVibe() {
       item: {
         id: lt.id,
         itemId: lt.id,
+        filePath:lt.filePath || lt.path || '',
         title: lt.title,
         artist: lt.artist || lt.album || 'Local Track',
         album: lt.album || 'Local Library',
@@ -184,6 +185,7 @@ function addCurrentTrackToAlbum() {
   const itemId = isVirtual ? (tr.itemId || tr.id) : `${jukebox.album.id}::${tr.index}`;
   openCollectionPicker('music', {
     itemId,
+    experienceKey: tr.experienceKey || '',
     title: tr.title,
     subtitle: tr.artist || jukebox.album.gameName || '',
     coverUrl: currentJukeboxCover(),
@@ -256,7 +258,7 @@ const latestLog = computed(() => store.logs.length ? store.logs[0] : null);
         </div>
         <div style="min-width:0;">
           <div class="jukebox-track">{{ currentTrack ? `${jukebox.trackIndex + 1}. ${currentTrack.title}` : 'Soundtrack' }}</div>
-          <div class="jukebox-album">{{ currentTrack?.artist || (jukebox.album ? jukebox.album.gameName : '') }} — {{ jukebox.album ? jukebox.album.albumTitle : '' }}</div>
+          <div class="jukebox-album"><span v-if="jukebox.preparing">Loading · </span><span v-if="jukebox.alternative" :title="jukebox.alternative">Local MP3 · </span>{{ currentTrack?.artist || (jukebox.album ? jukebox.album.gameName : '') }} — {{ jukebox.album ? jukebox.album.albumTitle : '' }}</div>
           <div v-if="currentMeta && (currentMeta.bpm > 0 || currentMeta.musicalKey || currentMeta.mood.length)" style="display:flex;gap:3px;flex-wrap:wrap;margin-top:2px;">
             <span v-if="currentMeta.bpm > 0" class="badge badge-amber" style="font-size:8.5px;padding:0 5px;">{{ currentMeta.bpm }} BPM</span>
             <span v-if="currentMeta.musicalKey" class="badge badge-gold" style="font-size:8.5px;padding:0 5px;">{{ currentMeta.musicalKey }}</span>
@@ -266,10 +268,17 @@ const latestLog = computed(() => store.logs.length ? store.logs[0] : null);
         </div>
       </div>
 
-      <canvas ref="canvasRef" class="jb-spectrum-canvas" width="116" height="30" title="Real-Time Lossless Frequency Spectrum"></canvas>
+      <canvas ref="canvasRef" v-show="!jukebox.direct" class="jb-spectrum-canvas" width="116" height="30" title="Web Audio spectrum"></canvas>
+      <div v-if="jukebox.direct || jukebox.error" style="min-width:94px;max-width:210px;font-size:11px;line-height:1.35;overflow-wrap:anywhere" :title="jukebox.error || jukebox.route" role="status">
+        <span v-if="jukebox.error" class="text-amber">{{jukebox.error}}</span>
+        <span v-else>{{jukebox.route}}</span>
+      </div>
 
       <div class="jukebox-controls">
         <div class="btn-row">
+          <select class="select" v-model="jukebox.repeat" title="Repeat playback" aria-label="Repeat playback" style="width:auto;padding:3px;font-size:11px">
+            <option value="off">Repeat off</option><option value="one">Repeat track</option><option value="all">Repeat queue</option>
+          </select>
           <button class="btn btn-sm btn-purple" :class="jukebox.shuffle ? 'tab-active' : 'tab-idle'" @click="jukebox.shuffle = !jukebox.shuffle" title="Toggle Shuffle Playback"><BreezeIcon name="shuffle" :size="13" /></button>
           <button class="btn btn-sm btn-cyan" @click="jukeboxPrev" title="Previous Track (Keyboard Media Previous works everywhere)"><BreezeIcon name="skip-back" :size="13" /></button>
           <button class="btn btn-sm btn-emerald" style="min-width:82px;" @click="jukeboxTogglePlay" title="Play / Pause (Keyboard Play/Pause works everywhere)"><BreezeIcon :name="jukebox.playing ? 'pause' : 'play'" :size="13" /> {{ jukebox.playing ? 'Pause' : 'Play' }}</button>
@@ -347,7 +356,7 @@ const latestLog = computed(() => store.logs.length ? store.logs[0] : null);
         </div>
         <div class="btn-row" style="margin-bottom:12px;">
           <button class="btn btn-sm btn-emerald" @click="jukebox.inspectedAlbum.isVirtual ? startTrackAtIndex(0) : playOstAlbum(jukebox.inspectedAlbum.id, 0); jukebox.queueModalOpen = false">Play Entire Album</button>
-          <button class="btn btn-sm btn-teal" @click="jukebox.queueModalOpen = false; openAutoTuneModal('music', jukebox.inspectedAlbum)">Auto-Optimal Audiophile Chain</button>
+          <button class="btn btn-sm btn-teal" @click="jukebox.queueModalOpen = false; openAutoTuneModal('music', jukebox.inspectedAlbum)">Review audio settings</button>
         </div>
         <div style="max-height:55vh;overflow-y:auto;">
           <div v-for="t in jukebox.inspectedAlbum.tracks" :key="t.index" class="setting-row" style="padding:6px 4px;">

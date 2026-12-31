@@ -156,14 +156,25 @@ public sealed class WholePcCrashBlackScreenAndInstantFilmPlayTests
         string cinemaCs = await File.ReadAllTextAsync(Path.Combine(repoRoot, "src", "Services", "CinemaAndSystemService.cs"));
         Assert.Contains("FetchAndHotAttachSubtitlesToRunningMpvAsync", cinemaCs, StringComparison.Ordinal);
         Assert.Contains("--gpu-shader-cache-dir=", cinemaCs, StringComparison.Ordinal);
-        Assert.Contains("ApplyMpcSmartCinemaProfileNative", cinemaCs, StringComparison.Ordinal);
+        string preferences = await File.ReadAllTextAsync(Path.Combine(repoRoot, "src", "Services", "CinemaPreferences.cs"));
+        Assert.Contains("PrepareCinemaChanges", preferences, StringComparison.Ordinal);
+        Assert.Contains("MpcRenderer", preferences, StringComparison.Ordinal);
+        Assert.Contains("key.SetValue(value.Key", preferences, StringComparison.Ordinal);
+        Assert.DoesNotContain("Set-CinemaAudioMode.ps1", preferences, StringComparison.Ordinal);
+        Assert.DoesNotContain("mpv.conf", preferences, StringComparison.Ordinal);
 
         string intelEndpointsCs = await File.ReadAllTextAsync(Path.Combine(repoRoot, "src", "Endpoints", "IntelligenceAndAutoTuneEndpoints.cs"));
         Assert.Contains("body.FilmId", intelEndpointsCs, StringComparison.Ordinal);
         Assert.Contains("GetOptimalFilmRecipe", intelEndpointsCs, StringComparison.Ordinal);
 
         string appStoreJs = await File.ReadAllTextAsync(Path.Combine(repoRoot, "ui-src", "src", "stores", "appStore.js"));
-        Assert.Contains("filmId: item.id", appStoreJs, StringComparison.Ordinal);
+        var play = appStoreJs[appStoreJs.IndexOf("export async function quickAutoTuneAndLaunch", StringComparison.Ordinal)..];
+        play = play[..play.IndexOf("export async function runAskGameCheck", StringComparison.Ordinal)];
+        Assert.Contains("/api/library/play", play, StringComparison.Ordinal);
+        Assert.Contains("id: String(item.id)", play, StringComparison.Ordinal);
+        Assert.DoesNotContain("/api/autotune/", play, StringComparison.Ordinal);
+        var library = await File.ReadAllTextAsync(Path.Combine(repoRoot, "src", "Endpoints", "LibraryAndModsEndpoints.cs"));
+        Assert.Contains("cinema.PlayFilmAsync(film.FilePath",library,StringComparison.Ordinal);
 
         // 2. Verify Workbench UI exposes 11 Wizards including black_screen + full TR & DE localization
         string wbVue = await File.ReadAllTextAsync(Path.Combine(repoRoot, "ui-src", "src", "components", "TroubleshootingWorkbenchPanel.vue"));

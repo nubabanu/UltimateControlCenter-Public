@@ -437,7 +437,7 @@ async function createInstrumentalTrack() {
         [tr.filePath]: outPath,
         [trackKey.value]: outPath
       };
-      switchCurrentTrackStem('instrumental', outPath);
+      if(!await switchCurrentTrackStem('instrumental', outPath))return;
       notify(r?.message || 'Instrumental karaoke stem ready — switched live to Instrumental!', false);
     } else {
       notify(r?.message || 'Could not create instrumental stem.', true);
@@ -447,13 +447,13 @@ async function createInstrumentalTrack() {
   }
 }
 
-function selectVocalStemMode(mode) {
+async function selectVocalStemMode(mode) {
   const instPath = currentInstrumentalPath.value;
   if (mode === 'instrumental' && !instPath) {
     createInstrumentalTrack();
     return;
   }
-  const ok = switchCurrentTrackStem(mode, instPath);
+  const ok = await switchCurrentTrackStem(mode, instPath);
   if (ok) {
     notify(mode === 'instrumental'
       ? 'Switched live to Instrumental stem (timestamp preserved).'

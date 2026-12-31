@@ -236,11 +236,11 @@ public sealed class AuditFixesRegressionTests
     [Fact]
     public void WholePcMaximumPerformanceDefaults_AntiEcoQosTimerAndParallelismVerified()
     {
-        // 1) All EqCinemaWatcher defaults must enforce Maximum Whole-PC Performance out of the box
+        // 1) Reversible session boosts are separate from persistent PC and GPU locks.
         var eqCfg = new EqCinemaWatcherConfig();
-        Assert.True(eqCfg.LockMaxPerformancePowerPlan);
-        Assert.Equal("ultimate", eqCfg.LockedPowerPlanTarget);
-        Assert.True(eqCfg.LockGpuTuned24x7);
+        Assert.False(eqCfg.LockMaxPerformancePowerPlan);
+        Assert.Equal(UniversalPlatformResolver.IsDualCcdAsymmetricX3dProcessor()?"balanced":"ultimate", eqCfg.LockedPowerPlanTarget);
+        Assert.False(eqCfg.LockGpuTuned24x7);
         Assert.Equal(!UniversalPlatformResolver.IsModernCppcProcessor(), eqCfg.CpuMinState100PctWhenLocked);
         Assert.True(eqCfg.BoostActiveGameCpuAndTimer);
 

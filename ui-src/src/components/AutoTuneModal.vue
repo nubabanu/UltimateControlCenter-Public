@@ -38,8 +38,25 @@ function applyMatrixAudio(a) {
   notify(`Selected audio combo: ${a.label} (${a.format})`);
 }
 
+async function confirmRecipe() {
+  const { domain, title, recipe } = store.autoTuneModal;
+  if (!recipe) return false;
+  const changes = {
+    game: 'GPU preset and display. ' + (recipe.applySharedAudio ? 'Shared audio format and EQ are requested after the game is detected and can persist. ' : '') +
+      (recipe.sendTvPictureMode && recipe.displayTarget === 'CouchTv4K120Hgig' ? 'The TV picture mode and HGiG settings can persist. ' : '') +
+      'The optional FPS limit can only lower a unique existing RTSS limit while this game has focus.',
+    film: 'Display, sound and the shared cinema configuration. Changes can affect other films.',
+    tv: 'Display, sound and the shared cinema configuration. Changes can affect other episodes.',
+    music: 'Headphone EQ, HeSuVi, 48 kHz stereo output and any selected routing or GPU preset.'
+  };
+  return await askConfirm('Apply the displayed recipe to ' + title + '?\n' + changes[domain] +
+    '\nThese settings can persist after playback. Use Play in the library for your usual Experience settings.',
+    'Apply system changes');
+}
+
 async function saveOrRunTv(executeAndPlay, resetToAuto = false) {
   if (executeAndPlay) {
+    if (!(await confirmRecipe())) return;
     notify(`Auto-tuning & playing ${store.autoTuneModal.title}...`);
   }
   const r = await api('/api/autotune/tv', {
@@ -55,6 +72,7 @@ async function saveOrRunTv(executeAndPlay, resetToAuto = false) {
 
 async function saveOrRunGame(executeAndLaunch, resetToAuto = false) {
   if (executeAndLaunch) {
+    if (!(await confirmRecipe())) return;
     notify(`Auto-tuning & launching ${store.autoTuneModal.title}...`);
   }
   const r = await api('/api/autotune/game', {
@@ -74,6 +92,7 @@ async function saveOrRunGame(executeAndLaunch, resetToAuto = false) {
 
 async function saveOrRunFilm(executeAndPlay, resetToAuto = false) {
   if (executeAndPlay) {
+    if (!(await confirmRecipe())) return;
     notify(`Auto-tuning & playing ${store.autoTuneModal.title}...`);
   }
   const r = await api('/api/autotune/film', {
@@ -91,6 +110,7 @@ async function saveOrRunFilm(executeAndPlay, resetToAuto = false) {
 }
 
 async function applyMusic(saveOverride, resetToAuto = false) {
+  if (!resetToAuto && !(await confirmRecipe())) return;
   const r = await api('/api/autotune/music', {
     recipe: store.autoTuneModal.recipe,
     saveOverride: !resetToAuto && saveOverride,
@@ -121,7 +141,7 @@ async function resetAllDomainOverrides() {
     <div class="modal-box wide">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px;">
         <div>
-          <h2 style="font-size:17px;font-weight:800;">Auto-Optimal Recipe &amp; Full Manual Override — {{ store.autoTuneModal.title }}</h2>
+          <h2 style="font-size:17px;font-weight:800;">Manual system recipe — {{ store.autoTuneModal.title }}</h2>
           <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">{{ store.autoTuneModal.subtitle }}</div>
         </div>
         <button class="btn btn-sm btn-rose" @click="store.autoTuneModal.open = false">✕ Close</button>
@@ -166,11 +186,13 @@ async function resetAllDomainOverrides() {
               </select>
             </div>
             <div class="setting-row">
-              <div class="setting-label">VRR Frame-Rate Cap (FPS)</div>
-              <input type="number" class="input" v-model.number="store.autoTuneModal.recipe.fpsCap" style="width:95px;" />
+              <label class="setting-label"><input type="checkbox" v-model="store.autoTuneModal.recipe.useSessionLimit"> Limit FPS for this session</label>
+              <input type="number" class="input" min="1" max="1000" :disabled="!store.autoTuneModal.recipe.useSessionLimit" v-model.number="store.autoTuneModal.recipe.fpsCap" style="width:95px;" />
+              <small>Only lowers an existing limit for one confirmed game process. Requires foreground optimization and a unique RTSS profile.</small>
             </div>
             <div class="setting-row">
-              <div class="setting-label">HDR Pipeline</div>
+              <label v-if="store.autoTuneModal.recipe.displayTarget==='CouchTv4K120Hgig'" class="setting-label"><input type="checkbox" v-model="store.autoTuneModal.recipe.sendTvPictureMode"> Request LG HDR Game mode and HGiG after launch</label>
+              <div class="setting-label">HDR preference · review permanent changes separately</div>
               <select class="select" v-model="store.autoTuneModal.recipe.hdrPipeline">
                 <option value="RenoDx16Bit">RenoDX / Luma 16-Bit Native Shader HDR</option>
                 <option value="SpecialKScRgb">Special K 16-Bit scRGB HDR</option>
@@ -199,9 +221,9 @@ async function resetAllDomainOverrides() {
               </select>
             </div>
             <div class="setting-row">
-              <div class="setting-label">Audio Routing &amp; Parametric EQ</div>
-              <select class="select" v-model="store.autoTuneModal.recipe.audioAndEq">
-                <option value="Surround71Atmos">7.1 Discrete -> Dolby Atmos + Sub-Bass</option>
+              <label class="setting-label"><input type="checkbox" v-model="store.autoTuneModal.recipe.applySharedAudio"> Apply shared audio format and EQ after game detection</label>
+              <select class="select" :disabled="!store.autoTuneModal.recipe.applySharedAudio" v-model="store.autoTuneModal.recipe.audioAndEq">
+                <option value="Surround71Atmos">HeSuVi surround preset + cinematic EQ</option>
                 <option value="Surround71Footsteps">7.1 Discrete -> GSX + FPS Footsteps EQ</option>
                 <option value="Surround71Racing">7.1 Discrete -> Sim-Racing Transient EQ</option>
                 <option value="CoupleDualHeadphones">Couple 2-Headphone Sync (Same Audio)</option>
@@ -366,21 +388,22 @@ async function resetAllDomainOverrides() {
           </div>
         </div>
 
+        <p style="color:var(--text-muted);font-size:12px;">Saving keeps this recipe for manual use. Applying it can change system settings and files. Library Play follows your Experience profile.</p>
         <!-- ACTION FOOTER -->
         <div class="btn-row" style="margin-top:12px;">
           <template v-if="store.autoTuneModal.domain === 'game'">
-            <button class="btn btn-emerald" @click="saveOrRunGame(true, false)">Apply Optimal &amp; Launch Game Now</button>
-            <button class="btn btn-emerald" @click="saveOrRunGame(false, false)">Save My Custom Override</button>
+            <button class="btn btn-emerald" @click="saveOrRunGame(true, false)">Apply Recipe &amp; Launch Game Now</button>
+            <button class="btn btn-emerald" @click="saveOrRunGame(false, false)">Save Recipe</button>
             <button class="btn btn-amber" @click="saveOrRunGame(false, true)">↺ Reset to Auto-Detected</button>
           </template>
           <template v-else-if="store.autoTuneModal.domain === 'film'">
-            <button class="btn btn-emerald" @click="saveOrRunFilm(true, false)">Apply Optimal &amp; Play Film Now</button>
-            <button class="btn btn-emerald" @click="saveOrRunFilm(false, false)">Save My Custom Override</button>
+            <button class="btn btn-emerald" @click="saveOrRunFilm(true, false)">Apply Recipe &amp; Play Film Now</button>
+            <button class="btn btn-emerald" @click="saveOrRunFilm(false, false)">Save Recipe</button>
             <button class="btn btn-amber" @click="saveOrRunFilm(false, true)">↺ Reset to Auto-Detected</button>
           </template>
           <template v-else-if="store.autoTuneModal.domain === 'tv'">
-            <button class="btn btn-emerald" @click="saveOrRunTv(true, false)">Apply Optimal &amp; Play Episode Now</button>
-            <button class="btn btn-emerald" @click="saveOrRunTv(false, false)">Save My Custom Override</button>
+            <button class="btn btn-emerald" @click="saveOrRunTv(true, false)">Apply Recipe &amp; Play Episode Now</button>
+            <button class="btn btn-emerald" @click="saveOrRunTv(false, false)">Save Recipe</button>
             <button class="btn btn-amber" @click="saveOrRunTv(false, true)">↺ Reset to Auto-Detected</button>
           </template>
           <template v-else>

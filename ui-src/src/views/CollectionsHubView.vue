@@ -130,7 +130,7 @@ const itemsForActiveLabel = computed(() => {
     } else if (domain === 'music') {
       const lt = (store.universalMusicLibrary?.tracks || []).find(x => x.id === id);
       if (lt) {
-        out.push({ domain, itemId: id, source: 'local', title: lt.title, subtitle: `${lt.artist || lt.album} (${lt.format})`, coverUrl: lt.coverPath ? universalCoverUrl(lt.id) : '' });
+        out.push({ domain, itemId: id, experienceKey: lt.experienceKey || '', source: 'local', title: lt.title, subtitle: `${lt.artist || lt.album} (${lt.format})`, coverUrl: lt.coverPath ? universalCoverUrl(lt.id) : '' });
       } else {
         const [albId, trIdx] = id.split('::');
         const alb = (store.musicOverview?.ostLibrary?.albums || []).find(x => x.id === albId);
@@ -167,7 +167,7 @@ const activeShelfItems = computed(() => {
   const k = smartShelfKey.value;
   if (k === 'offline_music') {
     return (store.universalMusicLibrary?.tracks || []).map(t => ({
-      domain: 'music', itemId: t.id, source: 'local', title: t.title, subtitle: `${t.artist || t.album} • ${t.format}`,
+      domain: 'music', itemId: t.id, experienceKey: t.experienceKey || '', source: 'local', title: t.title, subtitle: `${t.artist || t.album} • ${t.format}`,
       coverUrl: t.coverPath ? universalCoverUrl(t.id) : '', raw: t
     }));
   }
@@ -207,7 +207,7 @@ const quickAddMatches = computed(() => {
   if (dom === 'music' || dom === 'mixed') {
     for (const t of (store.universalMusicLibrary?.tracks || [])) {
       if (`${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q)) {
-        out.push({ domain: 'music', itemId: t.id, source: 'local', title: t.title, subtitle: `${t.artist || t.album} (${t.format})`, coverUrl: t.coverPath ? universalCoverUrl(t.id) : '', durationSec: t.durationSec || 0 });
+        out.push({ domain: 'music', itemId: t.id, experienceKey: t.experienceKey || '', source: 'local', title: t.title, subtitle: `${t.artist || t.album} (${t.format})`, coverUrl: t.coverPath ? universalCoverUrl(t.id) : '', durationSec: t.durationSec || 0 });
       }
       if (out.length >= 16) break;
     }
@@ -307,6 +307,7 @@ async function mutateItem(colId, item, action) {
     action,
     domain: item.domain,
     itemId: item.itemId,
+    experienceKey: item.experienceKey || '',
     title: item.title,
     subtitle: item.subtitle,
     coverUrl: item.coverUrl || '',
@@ -381,13 +382,15 @@ function openItem(it) {
     store.openTvSeriesId = it.itemId;
     switchTab('tab-tvseries');
   } else if (it.domain === 'music') {
-    if (activeCollection.value && (activeCollection.value.items || []).some(x => x.itemId === it.itemId && x.domain === 'music')) {
-      const mIdx = activeCollection.value.items.filter(x => x.domain === 'music').findIndex(x => x.itemId === it.itemId);
-      playCustomMusicAlbum(activeCollection.value, Math.max(0, mIdx));
+    const tracks = (activeCollection.value?.items || []).filter(x => x.domain === 'music');
+    let index = tracks.indexOf(it);
+    if (index < 0) index = tracks.findIndex(x => it.experienceKey ? x.experienceKey === it.experienceKey : x.itemId === it.itemId);
+    if (index >= 0) {
+      playCustomMusicAlbum(activeCollection.value, index);
     } else if (it.source === 'ost') {
       const albId = it.albumId || String(it.itemId).split('::')[0];
       const trIdx = it.trackIndex >= 0 ? it.trackIndex : Number(String(it.itemId).split('::')[1] || 0);
-      playOstAlbum(albId, trIdx);
+      playOstAlbum(albId, trIdx, it.experienceKey || '');
     } else {
       playUniversalTrack(it);
     }
@@ -476,6 +479,7 @@ async function saveSmartShelfAsCollection() {
   for (const it of activeShelfItems.value.slice(0, 80)) {
     await api('/api/collections/item', {
       collectionId: created.collection.id, action: 'add', domain: it.domain, itemId: it.itemId,
+      experienceKey: it.experienceKey || '',
       title: it.title, subtitle: it.subtitle || '', coverUrl: it.coverUrl || '', source: it.source || it.domain
     });
   }
@@ -592,7 +596,7 @@ async function importUserBackupFile(ev) {
       </div>
       <div v-if="smartShelfKey" style="margin-top:12px;max-height:300px;overflow-y:auto;">
         <div v-if="!activeShelfItems.length" style="font-size:12px;color:var(--text-dim);padding:8px;">No items in this shelf yet.</div>
-        <div v-for="it in activeShelfItems" :key="`${it.domain}:${it.itemId}`" class="setting-row" style="padding:6px 4px;">
+        <div v-for="it in activeShelfItems" :key="`${it.domain}:${it.experienceKey || it.itemId}`" class="setting-row" style="padding:6px 4px;">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
             <img v-if="it.coverUrl" :src="it.coverUrl" style="width:36px;height:36px;border-radius:6px;object-fit:cover;" />
             <div style="min-width:0;">
@@ -650,7 +654,7 @@ async function importUserBackupFile(ev) {
           <div style="font-size:12px;font-weight:700;color:var(--text-teal);margin-bottom:6px;">
             Items labeled "{{ activeLabelFilter }}" ({{ itemsForActiveLabel.length }})
           </div>
-          <div v-for="it in itemsForActiveLabel" :key="`${it.domain}:${it.itemId}`" class="setting-row" style="padding:6px 4px;">
+          <div v-for="it in itemsForActiveLabel" :key="`${it.domain}:${it.experienceKey || it.itemId}`" class="setting-row" style="padding:6px 4px;">
             <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
               <img v-if="it.coverUrl" :src="it.coverUrl" style="width:36px;height:36px;border-radius:6px;object-fit:cover;" />
               <div style="min-width:0;">
@@ -707,7 +711,7 @@ async function importUserBackupFile(ev) {
       <div style="margin-bottom:12px;">
         <input v-model="quickAddQuery" class="input" style="width:100%;" placeholder="Quick-add from your local music, OSTs, games, or films..." />
         <div v-if="quickAddMatches.length" style="margin-top:6px;background:var(--surface-row);border:1px solid var(--border);border-radius:8px;padding:6px;max-height:190px;overflow-y:auto;">
-          <div v-for="m in quickAddMatches" :key="`${m.domain}:${m.itemId}`" class="setting-row" style="padding:4px 6px;">
+          <div v-for="m in quickAddMatches" :key="`${m.domain}:${m.experienceKey || m.itemId}`" class="setting-row" style="padding:4px 6px;">
             <div style="min-width:0;flex:1;">
               <span class="badge" :class="domainBadgeClass(m.domain)" style="margin-right:6px;font-size:9.5px;">{{ m.domain }}</span>
               <strong style="font-size:12px;">{{ m.title }}</strong>
@@ -725,7 +729,7 @@ async function importUserBackupFile(ev) {
       <div v-else style="display:flex;flex-direction:column;gap:5px;">
         <div
           v-for="(it, idx) in activeCollection.items"
-          :key="`${it.domain}:${it.itemId}`"
+          :key="`${it.domain}:${it.experienceKey || it.itemId}`"
           class="setting-row"
           style="padding:7px 8px;background:var(--surface-row);border-radius:7px;"
         >

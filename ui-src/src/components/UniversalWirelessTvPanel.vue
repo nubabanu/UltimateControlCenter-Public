@@ -8,6 +8,7 @@ const remotePlay = ref(null);
 const busy = ref(false);
 const showManualAdd = ref(false);
 const showQr = ref(false);
+const rememberServer = ref(false);
 const quickCastFilmId = ref('');
 
 const manualForm = ref({
@@ -101,7 +102,7 @@ async function sendTvCtrl(command, arg = null) {
 async function toggleWirelessServer(enabled) {
   busy.value = true;
   try {
-    const r = await api('/api/smart-tv/server', { enabled });
+    const r = await api('/api/smart-tv/server', { enabled, startWithApp: enabled && rememberServer.value });
     if (r?.state) tvState.value = r.state;
     notify(r?.message || 'Updated Wireless TV Server.', !r?.ok);
   } finally {
@@ -112,6 +113,7 @@ async function toggleWirelessServer(enabled) {
 async function openPortalOnTv() {
   if (!tvState.value?.wirelessServerRunning) {
     await toggleWirelessServer(true);
+    if (!tvState.value?.wirelessServerRunning) return;
   }
   const url = tvState.value?.portalLaunchUrl || tvState.value?.portalUrl;
   if (activeDevice.value && ['lg_webos', 'samsung_tizen'].includes(activeDevice.value.brand)) {
@@ -268,6 +270,8 @@ async function sunshineAct(action) {
         </div>
 
         <!-- Mode B: Smart TV Browser Cinema Portal -->
+        <label v-if="!tvState?.wirelessServerRunning"><input type="checkbox" v-model="rememberServer"> Start TV sharing with UCC after I start the server</label>
+        <small v-else>{{tvState?.wirelessServerEnabled ? 'Starts with UCC. Stop to disable.' : 'Sharing for this session only.'}}</small>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           <button
             class="btn btn-sm"

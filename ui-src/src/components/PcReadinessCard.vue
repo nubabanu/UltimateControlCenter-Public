@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { api, notify, switchTab, navigateToFeature, loadDashboard } from '../stores/appStore';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import BreezeIcon from './BreezeIcon.vue';
+import { askConfirm } from '../composables/useConfirm';
+const setupResults = ref([]);
 
 const props = defineProps({
   compact: { type: Boolean, default: false }
@@ -63,10 +65,31 @@ async function runFix(action, label = '') {
   if (!action || busyAction.value) return;
   busyAction.value = action;
   try {
-    const r = await api('/api/setup/readiness/fix', { action });
+    const payload = { action };
+    if (action === 'install_essentials' || action === 'create_media_folders') {
+      const plan = report.value;
+      const folders = (plan?.essentialFolders || []).filter(f => ['link','create'].includes(f.status));
+      const offline = (plan?.essentialFolders || []).filter(f => f.status === 'offline');
+      const tools = action === 'install_essentials' ? plan?.essentialTools || [] : [];
+      payload.reviewed = true;
+      payload.folders = [];
+      payload.tools = [];
+      if (offline.length) notify('Unavailable folders will stay unchanged · ' + offline.map(f => f.path).join(' · '), true);
+      if (folders.length && await askConfirm(folders.map(f => f.kind + ' · ' + f.status + ' · ' + f.path).join('\n') + '\nUse these folders in your saved profile?', 'Review media folders'))
+        payload.folders = folders.map(f => f.path);
+      if (tools.length && await askConfirm(tools.map(t => t.name).join('\n') + '\nInstall missing tools? Downloads, installer windows and Windows permission prompts may follow.', 'Review companion installers'))
+        payload.tools = tools.map(t => t.id);
+      if (action === 'install_essentials' && plan?.modelMissing && plan.recommendedAiModelId &&
+          await askConfirm('Download ' + plan.recommendedAiModelName + '? This optional local AI model may require several GB.', 'Optional model download'))
+        payload.modelId = plan.recommendedAiModelId;
+      if (!payload.folders.length && !payload.tools.length && !payload.modelId) return;
+      if (!await askConfirm([...payload.folders,...payload.tools,payload.modelId].filter(Boolean).join('\n'), 'Apply these selected setup steps?')) return;
+    } else if (action === 'open_eqapo_configurator' && !await askConfirm('Open Device Selector? Windows may ask for permission. UCC does not grant folder access. Choose devices in the selector.', 'Equalizer APO')) return;
+    const r = await api('/api/setup/readiness/fix', payload);
+    setupResults.value = r?.outcomes || [];
     notify(r?.message || `${label || 'Auto-setup'} started.`, !r?.ok);
     await loadReadiness();
-    if (r?.started || report.value?.job?.running) startPoll();
+    if (report.value?.job?.running) startPoll();
     loadDashboard(true);
   } catch (err) {
     notify(`Setup failed: ${err?.message || err}`, true);
@@ -84,6 +107,9 @@ onUnmounted(stopPoll);
 </script>
 
 <template>
+  <div v-if="setupResults.length" role="status" class="card">
+    <div v-for="row in setupResults" :key="row.label">{{ row.label }} · {{ row.ok ? (row.started ? 'Requested' : 'Done') : 'Needs attention' }} · {{ row.detail }}</div>
+  </div>
   <!-- COMPACT BANNER FOR HOME & SCENES (Visible automatically when any subsystem needs setup!) -->
   <div
     v-if="props.compact && report && actionItems.length > 0 && !dismissedCompact"
@@ -107,7 +133,7 @@ onUnmounted(stopPoll);
           :disabled="!!busyAction || report.job?.running"
           @click="runFix('install_essentials', '1-Click Auto-Setup')"
         >
-          {{ report.job?.running ? `Installing (${report.job.completed}/${report.job.total})…` : '1-Click Auto-Setup Essential PC Kit' }}
+          {{ report.job?.running ? `Installing (${report.job.completed}/${report.job.total})…` : 'Review essential setup…' }}
         </button>
         <button class="btn btn-sm btn-cyan" @click="openDoctorTab">
           See What &amp; Why →
@@ -137,7 +163,7 @@ onUnmounted(stopPoll);
           :disabled="!!busyAction || report.job?.running"
           @click="runFix('install_essentials', '1-Click Essential Setup')"
         >
-          {{ report.job?.running ? `Setting Up (${report.job.completed}/${report.job.total})…` : '1-Click Auto-Setup Essential PC Kit' }}
+          {{ report.job?.running ? `Setting Up (${report.job.completed}/${report.job.total})…` : 'Review essential setup…' }}
         </button>
         <button class="btn btn-sm btn-cyan" :disabled="loading" @click="loadReadiness">
           <BreezeIcon name="refresh" :size="12" /> {{ loading ? 'Checking…' : 'Re-Check PC' }}
@@ -204,7 +230,7 @@ onUnmounted(stopPoll);
 
       <div v-else class="rd-all-good">
         <span class="badge badge-emerald">100% Core Subsystems Ready</span>
-        <span>Every core feature (GPU telemetry, RTSS FPS overlay, Local AI Copilot, SmartCinema 4K, yt-dlp/FFmpeg &amp; media folders) is active and verified on this PC!</span>
+        <span>No setup issues detected. Confirm audio and playback in Experience.</span>
       </div>
 
       <!-- 2. OPTIONAL HARDWARE / ADD-ONS -->

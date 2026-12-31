@@ -1,4 +1,5 @@
 <script setup>
+import ExperiencePanel from './ExperiencePanel.vue';
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { store, TAB_TITLES, api, notify, sysToggle, refreshAll, sendHostMsg, switchTab, navigateToFeature, executeCustomQuickButton, goBack, goForward, canGoBack, canGoForward, toggleMasterPopupsQuick } from '../stores/appStore';
 import BreezeIcon from './BreezeIcon.vue';
@@ -224,7 +225,29 @@ function onGlobalMouseNav(e) {
   else if (e.button === 4) { e.preventDefault(); goForward(); }
 }
 
+const commands=ref(null);
+const canGoLeft=ref(false),canGoRight=ref(false);
+let commandObserver;
+function refreshCommands(){
+  const row=commands.value;
+  if(!row)return;
+  canGoLeft.value=row.scrollLeft>1;
+  canGoRight.value=row.scrollWidth-row.clientWidth-row.scrollLeft>1;
+}
+function moveCommands(dir){commands.value?.scrollBy({left:dir*Math.max(160,commands.value.clientWidth*0.8),behavior:'smooth'});}
+function wheelCommands(e){
+  const row=commands.value;
+  if(!row || !e.deltaY || e.ctrlKey || row.scrollWidth<=row.clientWidth)return;
+  row.scrollLeft+=e.deltaY*(e.deltaMode===1?18:1);
+  e.preventDefault();
+}
 onMounted(() => {
+  commandObserver=new ResizeObserver(refreshCommands);
+  if(commands.value){
+    commandObserver.observe(commands.value);
+    for(const child of commands.value.children)commandObserver.observe(child);
+    refreshCommands();
+  }
   applyTheme(activeTheme.value || 'breeze-dark');
   pollControllersAndUndo();
   loadHouseholdPill();
@@ -237,6 +260,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  commandObserver?.disconnect();
   releasePoll?.stop();
   batTimer?.stop();
   batTimer = null;
@@ -248,14 +272,14 @@ onUnmounted(() => {
 
 const displayLabel = computed(() => {
   const d = store.dash?.display;
-  return d ? `${d.width}×${d.height} @ ${d.hz}Hz` : 'Display…';
+  return d?.width && d.height && d.hz ? `${d.width}×${d.height} @ ${d.hz}Hz` : 'Display…';
 });
 
 const gpuLabel = computed(() => {
   const g = store.dash?.gpu;
   if (!g) return 'GPU…';
-  const p = g.profile === 'Tuned' ? 'OC' : (g.profile === 'Quiet' ? 'Quiet' : 'Stock');
-  return g.telemetry ? `${p} ${g.telemetry.maxClockMHz}MHz` : p;
+  if(g.telemetry?.ok && g.telemetry.maxClockMHz) return 'Limit '+g.telemetry.maxClockMHz+' MHz';
+  return g.profile && g.profile!=='Unconfirmed'?'Requested '+g.profile:'GPU';
 });
 
 const tvReachable = computed(() => !!store.dash?.tv?.reachable);
@@ -372,7 +396,7 @@ function onTopbarPointerDown(e) {
 
     <div v-if="isTopChromeVisible('chrome_telemetry')" class="telemetry-strip">
       <div class="tele-pill tele-cyan" title="Active Display — Click to open Displays & TV settings" style="cursor:pointer;" @click="switchTab('tab-displays')"><span class="tele-dot"></span><span>{{ displayLabel }}</span></div>
-      <div class="tele-pill tele-copper" title="Active GPU Profile & Clock — Click to open Performance & Drivers" style="cursor:pointer;" @click="switchTab('tab-perf')"><span class="tele-dot"></span><span>{{ gpuLabel }}</span></div>
+      <div class="tele-pill tele-copper" title="Reported driver limit or saved profile request · Performance & Drivers" style="cursor:pointer;" @click="switchTab('tab-perf')"><span class="tele-dot"></span><span>{{ gpuLabel }}</span></div>
       <div v-if="showTvPill" class="tele-pill tele-gold" title="Smart TV Network Power Status — Click to open Displays & TV" style="cursor:pointer;" @click="switchTab('tab-displays')">
         <span class="tele-dot" :class="{ off: !tvReachable }"></span>
         <span>TV: {{ tvReachable ? 'On' : 'Standby' }}</span>
@@ -400,7 +424,9 @@ function onTopbarPointerDown(e) {
       </div>
     </div>
 
-    <div class="topbar-actions">
+    <button v-if="canGoLeft" type="button" class="btn btn-sm" aria-label="Previous toolbar actions" @click="moveCommands(-1)">‹</button>
+    <div ref="commands" class="topbar-actions" @wheel="wheelCommands" @scroll.passive="refreshCommands">
+      <ExperiencePanel />
       <button v-if="releaseVersion" class="btn btn-sm btn-emerald" title="Update Center" @click="navigateToFeature({ tab: 'tab-doctor', subTab: 'updater' })">
         <BreezeIcon name="download" :size="13" /> v{{ releaseVersion }}
       </button>
@@ -498,6 +524,7 @@ function onTopbarPointerDown(e) {
       </template>
     </div>
 
+    <button v-if="canGoRight" type="button" class="btn btn-sm" aria-label="More toolbar actions" @click="moveCommands(1)">›</button>
     <div class="topbar-win-controls">
       <button v-if="isTopChromeVisible('chrome_refresh')" class="btn btn-sm btn-teal topbar-win-btn" @click="refreshAll" title="Refresh All Live Sensors &amp; Libraries"><BreezeIcon name="refresh" :size="13" /></button>
       <button class="btn btn-sm btn-purple topbar-win-btn" @click="sendHostMsg('MINIMIZE_TRAY')" title="Hide Quietly to System Tray (Ctrl+Shift+Space)"><BreezeIcon name="chevron-down" :size="13" /></button>

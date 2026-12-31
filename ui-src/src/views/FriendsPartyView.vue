@@ -4,11 +4,15 @@ import {
   store, api, notify, quickAutoTuneAndLaunch, installOwnedGame, openExternalUrl, navigateToFeature
 } from '../stores/appStore';
 import BreezeIcon from '../components/BreezeIcon.vue';
+import { askConfirm } from '../composables/useConfirm';
 import CloudPartySyncPanel from '../components/CloudPartySyncPanel.vue';
 import { useViewPref } from '../utils/viewPrefs';
 
 const section = useViewPref('friendsHub', 'section', 'watch'); // watch | games | room
 const dash = ref(null);
+const includeRoomInvite = ref(false);
+const includeExeAccess=ref(false);
+const packExporting=ref(false);
 const busy = ref(false);
 let pollTimer = null;
 
@@ -109,10 +113,21 @@ let rtcLocalScreenStream = null;
 let rtcIceConfigCache = null;
 let rtcSignalPollTimer = null;
 let rtcSelfPeerId = '';
+let rtcGeneration = 0;
+let dashboardGeneration = 0;
+let roomGeneration=0;
+const switchingRoom=ref(false);
+const rtcConnecting=ref(false);
+let rtcMounted = true;
+function inMesh(generation) {
+  return rtcMounted && generation === rtcGeneration && rtcActive.value && rtcTopologyActive.value === 'p2p_mesh' && !livekitRoom;
+}
 
 // Wave 3: Sequential Private MonoTorrent Piece Streamer & 1-Click Co-Op / Turkish Patch Packs (ucc-pack://)
 const seqMagnetOrTorrent = ref('');
-const seqStreamStatus = ref(null);
+const seqStreamStatus = ref([]);
+const seqActive = ref(false);
+const seqPending=ref(false);
 const packGameId = ref('');
 const packKind = ref('coop_mod');
 const packTitleInput = ref('');
@@ -185,46 +200,74 @@ async function syncPartyLobbyNow() {
   notify(r?.message || 'Synced live lobby & room state with connected peers!');
 }
 
+let streamGeneration=0;
+async function loadTransfers(){
+  const stamp=++streamGeneration;
+  try {
+    const ts=await api('/api/party/watch/torrent-status');
+    if(stamp!==streamGeneration || !ts?.ok)return;
+    seqStreamStatus.value=ts.sessions||[];
+    seqActive.value=!!ts.running || seqStreamStatus.value.length>0;
+  }catch{ /* Keep the last Stop button when a poll fails. */ }
+}
 async function loadInstalledCoopPacks() {
+  const polling=loadTransfers();
   try {
-    const r = await api('/api/party/packs');
-    if (r?.ok) installedPacks.value = r.installedPacks || [];
-    const ts = await api('/api/party/watch/torrent-status');
-    if (ts?.ok) seqStreamStatus.value = ts.sessions || [];
-  } catch {}
+    const r=await api('/api/party/packs');
+    if(r?.ok)installedPacks.value=r.installedPacks||[];
+  }catch{}
+  await polling;
 }
-
+async function stopSequential() {
+  ++streamGeneration;
+  const r=await api('/api/party/watch/torrent-stop',{});
+  if(r?.ok){seqActive.value=false;seqStreamStatus.value=[];}
+  notify(r?.message || 'Check stream transfers.',!r?.ok);
+  await loadTransfers();
+}
+async function startTransfer(action,data){
+  if(seqPending.value||seqActive.value)return;
+  seqPending.value=true;
+  busy.value=true;
+  const stamp=++streamGeneration;
+  try {
+    if (!['torrent-host', 'torrent-join'].includes(action)) throw new Error('Unsupported transfer request.');
+    const r=action==='torrent-host'
+      ? await api('/api/party/watch/torrent-host',data)
+      : await api('/api/party/watch/torrent-join',data);
+    if(stamp!==streamGeneration)return;
+    seqActive.value=!!r?.ok;
+    notify(r?.message || 'Check the stream status.',!r?.ok);
+  } catch(e) {
+    if(stamp===streamGeneration)seqActive.value=true;
+    notify(e?.message||'Stream state unavailable. Use Stop transfers if needed.',true);
+  } finally {
+    seqPending.value=false;
+    busy.value=false;
+    await Promise.all([loadPartyDash(),loadTransfers()]);
+  }
+}
 async function hostSequentialTorrentStream() {
-  busy.value = true;
-  try {
-    let filePath = customVideoPath.value;
-    let title = '';
-    if (watchDomain.value === 'film') {
-      const f = localFilms.value.find(x => x.id === selectedFilmId.value);
-      if (f) { filePath = f.filePath; title = f.title; }
-    } else if (watchDomain.value === 'tv') {
-      filePath = selectedTvEpisodePath.value;
-    }
-    const r = await api('/api/party/watch/torrent-host', { filePath, title, autoLaunchMpv: true });
-    notify(r?.message || 'Started Private Sequential Torrent Stream!', !r?.ok);
-    await Promise.all([loadPartyDash(), loadInstalledCoopPacks()]);
-  } finally {
-    busy.value = false;
-  }
+  const epoch=roomGeneration;
+  if(switchingRoom.value || !dash.value?.p2pServerEnabled || dash.value.localOnly || busy.value)return;
+  let filePath=customVideoPath.value, title='';
+  if(watchDomain.value==='film'){
+    const f=localFilms.value.find(x=>x.id===selectedFilmId.value);
+    filePath=f?.filePath;
+    title=f?.title||'';
+  } else if(watchDomain.value==='tv')filePath=selectedTvEpisodePath.value;
+  if(!filePath){notify('Choose a local video.',true);return;}
+  if(!(await askConfirm('Share '+filePath+' with room participants? This opens peer connections, shares connection details and may trigger Windows Firewall. Stop transfers disconnects peers.','Share this video?')))return;
+  if(!rtcMounted || !dash.value?.p2pServerEnabled || epoch!==roomGeneration || switchingRoom.value)return;
+  await startTransfer('torrent-host',{filePath,title,autoLaunchMpv:true});
 }
-
 async function joinSequentialTorrentStream() {
-  busy.value = true;
-  try {
-    const r = await api('/api/party/watch/torrent-join', {
-      magnetOrTorrent: seqMagnetOrTorrent.value.trim(),
-      autoLaunchMpv: true
-    });
-    notify(r?.message || 'Joined Sequential Torrent Stream!', !r?.ok);
-    await loadInstalledCoopPacks();
-  } finally {
-    busy.value = false;
-  }
+  const epoch=roomGeneration;
+  if(switchingRoom.value || dash.value?.localOnly || busy.value)return;
+  const magnetOrTorrent=seqMagnetOrTorrent.value.trim();
+  if(!(await askConfirm('Joining receives and sends video pieces to peers, stores them locally and shares connection details. Windows may ask for network access.','Join a peer-to-peer stream?')))return;
+  if(!rtcMounted || epoch!==roomGeneration || switchingRoom.value || seqMagnetOrTorrent.value.trim()!==magnetOrTorrent)return;
+  await startTransfer('torrent-join',{magnetOrTorrent,autoLaunchMpv:true});
 }
 
 async function createAndShareCoopPack() {
@@ -311,8 +354,8 @@ function attachPeerAudioStream(peerId, stream) {
 function removePeerConn(peerId) {
   const pc = rtcPeerConns.get(peerId);
   if (pc) {
-    try { pc.close(); } catch {}
     rtcPeerConns.delete(peerId);
+    try { pc.close(); } catch {}
   }
   rtcPendingIceByPeer.delete(peerId);
   const audioEl = rtcPeerAudioEls.get(peerId);
@@ -345,6 +388,7 @@ function syncLocalTracksontoPeerConn(pc) {
 }
 
 function getOrCreatePeerConn(remotePeerId) {
+  if (!inMesh(rtcGeneration)) return null;
   const peerId = String(remotePeerId || '').trim();
   if (!peerId || (rtcSelfPeerId && peerId === rtcSelfPeerId)) return null;
   if (rtcPeerConns.has(peerId)) {
@@ -355,7 +399,10 @@ function getOrCreatePeerConn(remotePeerId) {
   const pc = new RTCPeerConnection({ iceServers: rtcIceConfigCache || [{ urls: ['stun:stun.cloudflare.com:3478'] }] });
   syncLocalTracksontoPeerConn(pc);
 
+  const generation=rtcGeneration;
+  const current=()=>inMesh(generation) && rtcPeerConns.get(peerId)===pc;
   pc.onicecandidate = (ev) => {
+    if(!current())return;
     if (ev.candidate) {
       api('/api/party/webrtc/signal', {
         signalType: 'ice',
@@ -365,6 +412,7 @@ function getOrCreatePeerConn(remotePeerId) {
     }
   };
   pc.ontrack = (ev) => {
+    if(!current())return;
     const stream = ev.streams?.[0] || new MediaStream([ev.track]);
     const hasVideo = ev.track?.kind === 'video' || stream.getVideoTracks().length > 0;
     if (hasVideo) {
@@ -380,6 +428,7 @@ function getOrCreatePeerConn(remotePeerId) {
     }
   };
   pc.onconnectionstatechange = () => {
+    if(!current())return;
     if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
       removePeerConn(peerId);
     }
@@ -398,13 +447,17 @@ async function flushQueuedIceCandidates(peerId, pc) {
 }
 
 async function sendOfferToPeer(remotePeerId) {
+  const generation = rtcGeneration;
+  if (!inMesh(generation)) return false;
   const peerId = String(remotePeerId || '').trim();
   if (!peerId || (rtcSelfPeerId && peerId === rtcSelfPeerId)) return false;
   const pc = getOrCreatePeerConn(peerId);
   if (!pc) return false;
   syncLocalTracksontoPeerConn(pc);
   const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+  if (!inMesh(generation)) return false;
   await pc.setLocalDescription(offer);
+  if (!inMesh(generation)) return false;
   await api('/api/party/webrtc/signal', {
     signalType: 'offer',
     targetPeerId: peerId,
@@ -437,8 +490,10 @@ async function fetchActiveRemotePeerIds() {
 
 async function ensureMeshOffersForNewPeers() {
   if (!rtcActive.value || rtcTopologyActive.value !== 'p2p_mesh' || livekitRoom) return;
+  const generation=rtcGeneration;
   const remotePeers = await fetchActiveRemotePeerIds();
   for (const remotePeerId of remotePeers) {
+    if(!inMesh(generation))return;
     if (!rtcPeerConns.has(remotePeerId)) {
       try { await sendOfferToPeer(remotePeerId); } catch {}
     }
@@ -446,8 +501,10 @@ async function ensureMeshOffersForNewPeers() {
 }
 
 async function pollWebRtcSignals() {
+  const generation = rtcGeneration;
   try {
     const r = await api('/api/party/webrtc/signals');
+    if (!rtcMounted || generation !== rtcGeneration) return;
     if (r?.selfPeerId) rtcSelfPeerId = r.selfPeerId;
     for (const sig of (r?.signals || [])) {
       const sigFromId = String(sig.fromPeerId || sig.peerId || '').trim();
@@ -493,7 +550,7 @@ async function pollWebRtcSignals() {
         rtcStatusNote.value = `${sig.fromNickname || 'Host'} started LiveKit SFU Watch Party — click Join Party Voice or Share 60 FPS Window to connect!`;
         continue;
       }
-      if (livekitRoom) continue;
+      if (!inMesh(generation)) continue;
 
       if (sig.signalType === 'stream_ended') {
         removePeerConn(fromId);
@@ -504,12 +561,14 @@ async function pollWebRtcSignals() {
       if (sig.signalType === 'stream_ready') {
         if (rtcActive.value && rtcTopologyActive.value === 'p2p_mesh' && !rtcPeerConns.has(fromId)) {
           await ensureRtcIceConfig();
+          if (!inMesh(generation)) return;
           await sendOfferToPeer(fromId);
         }
         continue;
       }
 
       await ensureRtcIceConfig();
+      if (!inMesh(generation)) return;
       if (sig.signalType === 'offer' && sig.sdpOrCandidate) {
         const pc = getOrCreatePeerConn(fromId);
         if (!pc) continue;
@@ -521,21 +580,22 @@ async function pollWebRtcSignals() {
         await pc.setRemoteDescription(new RTCSessionDescription(sig.sdpOrCandidate));
         await flushQueuedIceCandidates(fromId, pc);
         const ans = await pc.createAnswer();
+        if (!inMesh(generation)||rtcPeerConns.get(fromId)!==pc) return;
         await pc.setLocalDescription(ans);
+        if (!inMesh(generation)) return;
         await api('/api/party/webrtc/signal', {
           signalType: 'answer',
           targetPeerId: fromId,
           sdpOrCandidate: { type: ans.type, sdp: ans.sdp }
         });
-        rtcActive.value = true;
-        rtcTopologyActive.value = 'p2p_mesh';
-        publishPartyVoiceState(true, rtcMicMuted.value, 'p2p_mesh');
+        if (!inMesh(generation)) return;
         rtcStatusNote.value = `Connected live P2P WebRTC with ${sig.fromNickname || 'Friend'} (${rtcPeerConns.size} peer${rtcPeerConns.size === 1 ? '' : 's'})!`;
       } else if (sig.signalType === 'answer' && sig.sdpOrCandidate) {
         const pc = rtcPeerConns.get(fromId);
         if (pc && pc.signalingState === 'have-local-offer') {
           await pc.setRemoteDescription(new RTCSessionDescription(sig.sdpOrCandidate));
           await flushQueuedIceCandidates(fromId, pc);
+          if(!inMesh(generation)||rtcPeerConns.get(fromId)!==pc)return;
           rtcStatusNote.value = `WebRTC stream & voice live with ${sig.fromNickname || 'Friend'} (${rtcPeerConns.size} peer${rtcPeerConns.size === 1 ? '' : 's'})!`;
         }
       } else if (sig.signalType === 'ice' && sig.sdpOrCandidate) {
@@ -553,14 +613,25 @@ async function pollWebRtcSignals() {
 }
 
 async function connectLiveKitSfuSession(topo, withScreen60Fps) {
+  const generation=rtcGeneration;
   if (livekitRoom) {
-    try { await livekitRoom.disconnect(); } catch {}
-    livekitRoom = null;
+    const prior=livekitRoom;
+    livekitRoom=null;
+    try { await prior.disconnect(); } catch {}
   }
   const { Room, RoomEvent, Track } = await import('livekit-client');
+  if(!rtcMounted || generation!==rtcGeneration)return;
   const room = new Room({ adaptiveStream: true, dynacast: true });
+  livekitRoom=room;
+  const current=()=>rtcMounted && generation===rtcGeneration && livekitRoom===room;
+  function verifyRoom(){
+    if(current()) return true;
+    try{Promise.resolve(room.disconnect()).catch(()=>{});}catch{}
+    return false;
+  }
 
   room.on(RoomEvent.TrackSubscribed, (track) => {
+    if(!current())return;
     if (track.kind === Track.Kind.Video || track.kind === 'video') {
       rtcRemoteStreamActive.value = true;
       if (remoteRtcVideoEl.value) {
@@ -579,6 +650,7 @@ async function connectLiveKitSfuSession(topo, withScreen60Fps) {
   });
 
   room.on(RoomEvent.TrackUnsubscribed, (track) => {
+    if(!current())return;
     const detached = track.detach();
     for (const el of detached) {
       if (el !== remoteRtcVideoEl.value) {
@@ -593,17 +665,12 @@ async function connectLiveKitSfuSession(topo, withScreen60Fps) {
   });
 
   room.on(RoomEvent.Disconnected, () => {
-    if (livekitRoom === room) {
-      livekitRoom = null;
-      rtcActive.value = false;
-      rtcTopologyActive.value = 'standby';
-      rtcRemoteStreamActive.value = false;
-      publishPartyVoiceState(false, rtcMicMuted.value, 'standby');
-    }
+    if (!current())return;
+    livekitRoom=null;
+    stopWebRtcPartySession();
   });
-
   await room.connect(topo.livekitUrl, topo.token);
-  livekitRoom = room;
+  if(!verifyRoom())return;
 
   if (rtcLocalMicStream) {
     for (const audioTrack of rtcLocalMicStream.getAudioTracks()) {
@@ -612,6 +679,7 @@ async function connectLiveKitSfuSession(topo, withScreen60Fps) {
         name: 'party-mic',
         source: Track.Source.Microphone
       });
+      if(!verifyRoom())return;
     }
   }
 
@@ -625,15 +693,18 @@ async function connectLiveKitSfuSession(topo, withScreen60Fps) {
         simulcast: false,
         videoEncoding: { maxBitrate, maxFramerate: maxFps }
       });
+      if(!verifyRoom())return;
     }
     for (const sysAudioTrack of rtcLocalScreenStream.getAudioTracks()) {
       await room.localParticipant.publishTrack(sysAudioTrack, {
         name: 'party-screen-audio',
         source: Track.Source.ScreenShareAudio
       });
+      if(!verifyRoom())return;
     }
   }
 
+  if(!verifyRoom())return;
   rtcActive.value = true;
   rtcTopologyActive.value = 'livekit_sfu';
   publishPartyVoiceState(true, rtcMicMuted.value, 'livekit_sfu');
@@ -655,32 +726,50 @@ function maxFpsLabel(topo) {
 }
 
 async function startWebRtcPartySession(withScreen60Fps = false) {
+  if(!rtcMounted || !dash.value || dash.value.localOnly || rtcConnecting.value || switchingRoom.value)return;
+  if(withScreen60Fps && !navigator.mediaDevices?.getDisplayMedia){notify('Screen sharing is unavailable.',true);return;}
+  if(rtcActive.value || livekitRoom || rtcLocalMicStream || rtcLocalScreenStream)stopWebRtcPartySession();
+  rtcConnecting.value=true;
+  const generation=++rtcGeneration;
+  const stopped=()=>!rtcMounted || generation!==rtcGeneration;
   try {
     await ensureRtcIceConfig();
+    if (stopped()) return;
     if (!rtcLocalMicStream && navigator.mediaDevices?.getUserMedia) {
-      rtcLocalMicStream = await navigator.mediaDevices.getUserMedia({
+      const requestedMic = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         video: false
       }).catch(() => null);
+      if (stopped()) { requestedMic?.getTracks().forEach(t=>t.stop()); return; }
+      rtcLocalMicStream = requestedMic;
     }
+    if(!rtcLocalMicStream?.getAudioTracks().length)throw Error('Microphone unavailable. No voice session started.');
     if (rtcLocalMicStream) {
       rtcLocalMicStream.getAudioTracks().forEach(t => { t.enabled = !rtcMicMuted.value; });
     }
+    if (withScreen60Fps && !navigator.mediaDevices?.getDisplayMedia)throw Error('Screen sharing is unavailable.');
     if (withScreen60Fps && navigator.mediaDevices?.getDisplayMedia) {
       if (rtcLocalScreenStream) {
         rtcLocalScreenStream.getTracks().forEach(t => t.stop());
       }
-      rtcLocalScreenStream = await navigator.mediaDevices.getDisplayMedia({
+      const requestedScreen = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 60, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
         audio: true
       });
+      if (stopped()) { requestedScreen.getTracks().forEach(t=>t.stop()); return; }
+      rtcLocalScreenStream = requestedScreen;
       rtcSharingScreen.value = true;
-      rtcLocalScreenStream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      if (!requestedScreen.getVideoTracks().length)throw Error('No screen selected.');
+      requestedScreen.getVideoTracks()[0].addEventListener('ended', () => {
+        if (stopped() || requestedScreen!==rtcLocalScreenStream)return;
+        rtcLocalScreenStream=null;
+        requestedScreen.getTracks().forEach(t=>t.stop());
         rtcSharingScreen.value = false;
       });
     }
 
     const remotePeerIds = await fetchActiveRemotePeerIds();
+    if (stopped()) return;
     const expectedPeers = Math.max(2, remotePeerIds.length + 1);
     const myNick = dash.value?.nickname || nicknameInput.value || 'Host';
     const topo = await api('/api/wave5/watch-party/resolve-topology', {
@@ -689,6 +778,7 @@ async function startWebRtcPartySession(withScreen60Fps = false) {
     }).catch(() => null);
 
     const sfuAvailable = Boolean((topo?.sfuAvailable || topo?.sfuUsed) && topo?.livekitUrl && topo?.token);
+    if (stopped()) return;
     if (sfuAvailable) {
       for (const pid of [...rtcPeerConns.keys()]) removePeerConn(pid);
       await connectLiveKitSfuSession(topo, withScreen60Fps);
@@ -700,15 +790,18 @@ async function startWebRtcPartySession(withScreen60Fps = false) {
       try { await livekitRoom.disconnect(); } catch {}
       livekitRoom = null;
     }
+    if (stopped()) return;
     rtcActive.value = true;
     rtcTopologyActive.value = 'p2p_mesh';
     publishPartyVoiceState(true, rtcMicMuted.value, 'p2p_mesh');
 
     let offeredCount = 0;
     for (const remotePeerId of remotePeerIds) {
+      if (stopped()) return;
       if (await sendOfferToPeer(remotePeerId)) offeredCount++;
     }
 
+    if (stopped()) return;
     await api('/api/party/webrtc/signal', {
       signalType: 'stream_ready',
       targetPeerId: '',
@@ -716,14 +809,18 @@ async function startWebRtcPartySession(withScreen60Fps = false) {
       sdpOrCandidate: null
     }).catch(() => {});
 
+    if (stopped()) return;
     if (!rtcSignalPollTimer) rtcSignalPollTimer = setInterval(pollWebRtcSignals, 950);
     rtcStatusNote.value = withScreen60Fps
       ? `Broadcasting 60 FPS WebRTC Video + Audio & Party Voice over Cloudflare TURN TLS 443 (${offeredCount} peer${offeredCount === 1 ? '' : 's'} dialed)!`
       : `Party Voice Chat active over P2P Mesh (${offeredCount} peer${offeredCount === 1 ? '' : 's'} dialed — auto-dials joining friends)!`;
     notify(rtcStatusNote.value);
   } catch (err) {
-    notify(`WebRTC start note: ${err?.message || err}`, true);
-  }
+    if(!stopped()){
+      stopWebRtcPartySession();
+      notify(err?.message || 'Voice connection failed.', true);
+    }
+  } finally { if(!stopped())rtcConnecting.value=false; }
 }
 
 function toggleRtcMicMute() {
@@ -750,6 +847,8 @@ function updateRtcRemoteVolume() {
 }
 
 function stopWebRtcPartySession() {
+  rtcGeneration++;
+  rtcConnecting.value=false;
   const wasActive = rtcActive.value;
   const hadP2p = rtcPeerConns.size > 0;
   for (const pid of [...rtcPeerConns.keys()]) {
@@ -761,7 +860,7 @@ function stopWebRtcPartySession() {
   if (livekitRoom) {
     const rm = livekitRoom;
     livekitRoom = null;
-    try { rm.disconnect(); } catch {}
+    try { Promise.resolve(rm.disconnect()).catch(()=>{}); } catch {}
   }
   for (const el of livekitAttachedEls) {
     try { el.srcObject = null; el.remove(); } catch {}
@@ -824,20 +923,36 @@ watch(selectedTvId, sid => {
   loadTvEpisodesForSeries(sid);
 });
 
-async function togglePartyServer() {
-  const curOn = !!(dash.value?.p2pServerEnabled ?? dash.value?.p2pServerRunning);
-  const next = !curOn;
-  const r = await api('/api/party/server-toggle', { enabled: next });
-  if (r?.dashboard) dash.value = r.dashboard;
-  else await loadPartyDash();
-  notify(r?.message || (next ? 'P2P Party Room Server started on :47890!' : 'P2P Party Room Server paused.'));
+async function togglePartyServer(enabled, startWithUcc = false) {
+  if(busy.value) return;
+  busy.value = true;
+  try {
+    const r = await api('/api/party/server-toggle', { enabled, startWithUcc });
+    ++dashboardGeneration;
+    if(!r?.ok) throw Error(r?.message || 'Room Server unavailable.');
+    if(r.p2pServerEnabled !== enabled || !!r.startWithUcc !== !!startWithUcc)
+      throw Error('Sharing settings were not confirmed. Check the current room state.');
+    dash.value = r;
+    if(!enabled) {includeRoomInvite.value = false; stopWebRtcPartySession(); if(seqActive.value)await stopSequential();}
+    notify(enabled ? (startWithUcc ? 'Room Server will also start with UCC.' : 'Room Server is on for this session only.') : 'Room Server stopped.');
+  } catch(e) {
+    notify(e?.message || 'Room Server unavailable.', true);
+    await loadPartyDash();
+  } finally {busy.value = false;}
 }
 
 async function loadPartyDash() {
+  const request=++dashboardGeneration;
   try {
     const r = await api('/api/party/dashboard');
+    if(!rtcMounted || request!==dashboardGeneration)return;
     if (r?.ok) {
+      if(dash.value && roomIdentity(dash.value)!==roomIdentity(r)){
+        await stopForRoomChange();
+        if(!rtcMounted || request+1!==dashboardGeneration)return;
+      }
       dash.value = r;
+      if(!seqPending.value)void loadTransfers();
       if (!nicknameInput.value) nicknameInput.value = r.nickname || '';
       if (r.lanRelay?.ports?.length && !busy.value) {
         customRelayPortsCsv.value = r.lanRelay.ports.join(', ');
@@ -906,7 +1021,39 @@ async function copyInvite(useDirectLan = false) {
   } catch {}
 }
 
+function roomIdentity(value){
+  return [value?.role,value?.roomKey,value?.joinedRemoteHost?.id,value?.joinedRemoteHost?.hostIp,value?.joinedRemoteHost?.roomKey].join('|');
+}
+async function stopForRoomChange(){
+  ++roomGeneration;
+  ++dashboardGeneration;
+  includeRoomInvite.value=false;
+  includeExeAccess.value=false;
+  stopWebRtcPartySession();
+  if(seqActive.value || seqPending.value) {
+    await stopSequential();
+    if(seqActive.value || seqPending.value){notify('Stop transfers before changing rooms.',true);return false;}
+  }
+  return true;
+}
+async function changeRoom(action){
+  if(switchingRoom.value)return;
+  switchingRoom.value=true;
+  try {
+    if(await stopForRoomChange())return await action();
+  } finally {++dashboardGeneration; ++roomGeneration; switchingRoom.value=false;}
+}
+async function cloudJoined(pj){
+  ++dashboardGeneration;
+  if (pj?.dashboard)dash.value=pj.dashboard;
+  else await loadPartyDash();
+  await runCompareLibraries();
+}
 async function saveRoomSettings(rotateKey = false) {
+  if(rotateKey)return changeRoom(()=>writeRoomSettings(true));
+  return writeRoomSettings(false);
+}
+async function writeRoomSettings(rotateKey) {
   const r = await api('/api/party/settings', {
     nickname: nicknameInput.value,
     hostOnlyControl: !!dash.value?.hostOnlyControl,
@@ -932,7 +1079,9 @@ async function joinFriendRoom(uriOverride = '') {
   if (!uri) { notify('Paste your friend\'s ucc-party:// invite link first.', true); return; }
   busy.value = true;
   try {
-    const r = await api('/api/party/join', { inviteUri: uri, setActiveRoom: true });
+    const r = await changeRoom(()=>api('/api/party/join', { inviteUri: uri, setActiveRoom: true }));
+    if(!r)return;
+    ++dashboardGeneration;
     notify(r?.message || 'Connected.', !r?.ok);
     if (r?.ok) {
       joinInviteInput.value = '';
@@ -945,8 +1094,11 @@ async function joinFriendRoom(uriOverride = '') {
 }
 
 async function leaveRemoteRoom() {
-  const r = await api('/api/party/leave', {});
-  if (r?.ok) dash.value = r;
+  const r = await changeRoom(()=>api('/api/party/leave', {}));
+  if(!r)return;
+  if (!r?.ok) {notify(r?.message || 'Could not leave room.', true);return;}
+  ++dashboardGeneration;
+  dash.value = r;
   notify('Returned to your own Host Room.');
 }
 
@@ -1049,7 +1201,13 @@ async function toggleLanBroadcastRelay(nextState) {
     .map(s => parseInt(s.trim(), 10))
     .filter(n => n > 1024 && n <= 65534);
   const r = await api('/api/party/lan-relay', { enabled: nextState, ports });
-  if (r?.ok) dash.value = r;
+  if(!r?.ok || r.lanRelay?.enabled!==nextState) {
+    notify(r?.message || 'The relay did not confirm the requested state.', true);
+    await loadPartyDash();
+    return;
+  }
+  ++dashboardGeneration;
+  dash.value = r;
   notify(nextState
     ? 'Native UDP LAN Broadcast Relay ACTIVE — DRM-Free & LAN games can now discover lobbies over Tailscale!'
     : 'UDP LAN Broadcast Relay stopped.');
@@ -1085,36 +1243,42 @@ async function sunshineAct(action) {
 }
 
 async function exportFriendPack() {
+  if(packExporting.value)return;
+  packExporting.value=true;
+  const includePartyInvite=includeRoomInvite.value && !!dash.value?.p2pServerEnabled;
+  includeRoomInvite.value=false;
+  try {
   const r = await api('/api/customization/friend-pack/export', {
     includeScenes: true,
     includeTweaks: true,
     includeLinksAndIndexers: true,
     includeAutomationRules: true,
-    includePartyInvite: true
+    includePartyInvite
   });
-  if (!r?.ok || !r.pack) return;
+  if (!r?.ok || !r.pack) {notify('Could not export Friend Pack.',true);return;}
   const blob = new Blob([JSON.stringify(r.pack, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `UCC-FriendPack-${r.pack.sharedBy || 'Host'}.ucc-friendpack.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-  notify(`Exported unified v${store.dash?.appVersion || '10.17.2'} Friend Pack (.ucc-friendpack.json — zero private paths or keys)!`);
+  notify(r.pack.partyInviteUri ? 'Friend Pack exported with room access. Share it privately.' : 'Friend Pack exported without a room invitation.');
+  } finally {packExporting.value=false;}
 }
 
 async function buildQuickFriendExe() {
   if (quickFriendExeBusy.value) return;
   quickFriendExeBusy.value = true;
   const targetName = quickFriendExeName.value.trim();
-  notify(targetName
-    ? `Building 1-File All-in-One Friend .EXE for ${targetName} (with scoped Cloud Room token & Friend Pack)...`
-    : 'Building 1-File All-in-One Friend .EXE (with scoped Cloud Room token & Friend Pack)...');
+  const access=includeExeAccess.value;
+  includeExeAccess.value=false;
+  notify(access?'Preparing Friend build with scoped room access.':'Preparing Friend build without room access.');
   try {
     const r = await api('/api/customization/portable-exe/build', {
       friendName: targetName,
       preferredUiLang: '',
       includeFriendPack: true,
-      mintScopedToken: true
+      mintScopedToken: access
     });
     if (r?.ok) {
       quickFriendExeResult.value = r;
@@ -1182,11 +1346,15 @@ async function consumeIncomingProtocolUri() {
     const lower = rawUri.toLowerCase();
     if (lower.startsWith('ucc-pack://')) {
       section.value = 'games';
-      packInstallInput.value = rawUri;
-      await installFriendCoopPack();
+      if(packInstallInput.value!==rawUri){
+        packInstallInput.value = rawUri;
+        notify('Pack link received. Check the source and choose Install only if you trust it.');
+      }
     } else if (lower.startsWith('ucc-party://') || lower.startsWith('ucc-cloud://')) {
-      joinInviteInput.value = rawUri;
-      await joinFriendRoom(rawUri);
+      if(joinInviteInput.value!==rawUri){
+        joinInviteInput.value = rawUri;
+        notify('Room link received. Review the invitation and choose Join.');
+      }
     }
   } catch {} finally {
     consumingPendingUri = false;
@@ -1209,11 +1377,13 @@ onMounted(async () => {
   await Promise.all([loadPartyDash(), loadTvList(), loadSunshineStatus(), loadInstalledCoopPacks(), loadCloudSharedPacks()]);
   if (!selectedTvId.value && tvList.value.length) selectedTvId.value = tvList.value[0].id;
   await consumeIncomingProtocolUri();
+  if (!rtcMounted) return;
   pollTimer = setInterval(loadPartyDash, 2500);
   rtcSignalPollTimer = setInterval(pollWebRtcSignals, 1400);
 });
 
 onUnmounted(() => {
+  rtcMounted = false;
   if (typeof window !== 'undefined') {
     window.removeEventListener('ucc-refresh-party', handleRefreshParty);
   }
@@ -1233,19 +1403,34 @@ onUnmounted(() => {
         </p>
       </div>
       <div class="btn-row" style="flex-wrap:wrap;justify-content:flex-end;">
-        <button class="btn btn-sm" :class="dash?.p2pServerEnabled ? 'btn-emerald' : 'btn-amber'" @click="togglePartyServer" title="Turn P2P listener (:47890) ON when hosting friends, or OFF when playing solo so zero ports stay open">
+        <span v-if="dash?.hostingRequested&&!dash?.p2pServerEnabled" role="alert">Sharing unavailable. Check the port or start the desktop app.</span>
+        <button class="btn btn-sm" :disabled="busy || dash?.localOnly" :class="dash?.p2pServerEnabled ? 'btn-emerald' : 'btn-amber'" @click="togglePartyServer(!dash?.p2pServerEnabled)" title="Allows incoming room connections for this session. Windows Firewall may ask when you share.">
           {{ dash?.p2pServerEnabled ? `Room Server: ON (:${dash?.p2pPort || 47890})` : `Enable Room Server (:${dash?.p2pPort || 47890})` }}
         </button>
-        <button class="btn btn-sm btn-pink" @click="copyInvite">
+        <button class="btn btn-sm btn-pink" :disabled="!dash?.inviteUri" @click="copyInvite(false)">
           <BreezeIcon name="copy" :size="12" /> Copy My Invite Link
         </button>
-        <button class="btn btn-sm btn-pink" @click="exportFriendPack">Export Friend Pack</button>
+        <label v-if="dash?.p2pServerEnabled" title="Start this network listener on future launches. Turn the server off to clear it.">
+          <input type="checkbox" :checked="dash.startWithUcc" :disabled="busy" @change="togglePartyServer(true, $event.target.checked)" /> Start Room Server with UCC
+        </label>
+        <label v-if="dash?.p2pServerEnabled" title="An invite gives the recipient access to your room. Share only with people you trust.">
+          <input type="checkbox" v-model="includeRoomInvite" /> Include room invitation in export
+        </label>
+        <button v-if="rtcActive || rtcConnecting || rtcRemoteStreamActive" class="btn btn-sm btn-rose" @click="stopWebRtcPartySession">{{rtcConnecting?'Cancel voice':'Hang Up'}}</button>
+        <template v-if="seqActive || seqPending">
+          <span v-for="session in seqStreamStatus" :key="session.sessionId">{{session.title}} · ↑ {{session.uploadRateKbps}} KB/s · ↓ {{session.downloadRateKbps}} KB/s</span>
+          <button class="btn btn-sm btn-amber" @click="stopSequential">{{seqPending?'Cancel stream':'Stop transfers'}}</button>
+        </template>
+        <button class="btn btn-sm btn-pink" :disabled="packExporting" @click="exportFriendPack">Export Friend Pack</button>
         <input ref="friendPackInputRef" type="file" accept=".json" style="display:none;" @change="importFriendPack" />
         <button class="btn btn-sm btn-pink" @click="friendPackInputRef?.click()">Import Friend Pack</button>
+        <label title="Anyone with this file may use the invitation until it is revoked.">
+          <input type="checkbox" v-model="includeExeAccess" :disabled="quickFriendExeBusy" /> Invite this friend to my cloud room
+        </label>
         <input
           class="input"
           v-model="quickFriendExeName"
-          placeholder="Friend name (e.g. Player)"
+          placeholder="Friend name"
           maxlength="36"
           style="width:158px;padding:3px 8px;font-size:11.5px;"
           @keydown.enter="buildQuickFriendExe"
@@ -1253,7 +1438,7 @@ onUnmounted(() => {
         <button
           class="btn btn-sm btn-emerald"
           :disabled="quickFriendExeBusy"
-          title="Build a single self-extracting Friend .EXE pre-loaded with a revocable Cloud Room token &amp; sanitized Friend Pack"
+          title="Build a Friend .EXE with your Friend Pack. Cloud access is optional."
           @click="buildQuickFriendExe"
         >
           <BreezeIcon name="sparkles" :size="12" /> {{ quickFriendExeBusy ? 'Building .EXE…' : 'Build 1-File Friend .EXE' }}
@@ -1278,7 +1463,7 @@ onUnmounted(() => {
     </div>
 
     <!-- ZERO-TAILSCALE CLOUD PARTY RELAY & E2E ENCRYPTED SYNC -->
-    <CloudPartySyncPanel @joined="async (pj) => { if (pj?.dashboard) dash = pj.dashboard; await runCompareLibraries(); }" />
+    <CloudPartySyncPanel :change-room="changeRoom" @joined="cloudJoined" />
 
     <!-- TOP ROOM CONNECTION & PRESENCE BAR -->
     <div class="grid-2" style="margin-bottom:14px;">
@@ -1303,8 +1488,8 @@ onUnmounted(() => {
               <button class="btn btn-sm btn-pink" @click="saveRoomSettings(true)" title="Invalidate old invite link and generate a new cryptographic Room Key">Rotate Key</button>
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-              <input class="input" readonly :value="dash?.inviteUri || 'Loading...'" style="flex:1;min-width:140px;font-family:Consolas,monospace;font-size:11px;padding:4px 8px;" />
-              <button class="btn btn-sm btn-cyan" @click="copyInvite(false)">Copy Internet Link</button>
+              <input class="input" readonly :value="dash?.inviteUri || 'Enable Room Server to share an invite'" style="flex:1;min-width:140px;font-family:Consolas,monospace;font-size:11px;padding:4px 8px;" />
+              <button class="btn btn-sm btn-cyan"  :disabled="!dash?.inviteUri" @click="copyInvite(false)">Copy Internet Link</button>
               <button v-if="dash?.directP2pInviteUri && dash?.directP2pInviteUri !== dash?.inviteUri" class="btn btn-sm btn-indigo" title="Copy offline local Wi-Fi / Tailscale direct P2P link" @click="copyInvite(true)">Copy LAN Link</button>
               <button class="btn btn-sm btn-teal" title="Add Windows Defender Firewall Private-network TCP &amp; UDP allow rules so friends can reach your Watch Party / Co-Op room" @click="api('/api/diagnostics/repair', { action: 'allow_party_firewall' }).then(r => notify(r?.message || 'Firewall updated.', !r?.ok))">Allow Firewall</button>
             </div>
@@ -1580,10 +1765,11 @@ onUnmounted(() => {
           </div>
 
           <div class="btn-row" style="gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-gold" :disabled="busy" @click="startHostingWatchParty">
+            <button v-if="!dash?.p2pServerEnabled" class="btn btn-amber" :disabled="busy || dash?.localOnly" @click="togglePartyServer(true)">Enable Room Server for this session</button>
+            <button v-else class="btn btn-gold" :disabled="busy" @click="startHostingWatchParty">
               <BreezeIcon name="play" :size="13" /> Start Hosting Watch Party &amp; Open My mpv
             </button>
-            <button class="btn btn-teal" :disabled="busy" @click="hostSequentialTorrentStream" title="Creates a strictly Private (Zero-DHT) sequential .torrent registered in your encrypted ucc.zuhal.dev room so friends behind strict CGNAT can stream pieces straight into mpv!">
+            <button v-if="dash?.p2pServerEnabled" class="btn btn-teal" :disabled="busy || seqActive" @click="hostSequentialTorrentStream" title="Shares the selected video with room participants. No automatic port forwarding.">
               <BreezeIcon name="wifi" :size="13" /> Host Private Sequential Torrent Stream
             </button>
           </div>
@@ -1621,7 +1807,7 @@ onUnmounted(() => {
             <button class="btn btn-sm btn-pink" @click="pickCustomVideoFile">Pick Local Copy</button>
           </div>
 
-          <button v-if="joinWatchMode === 'torrent'" class="btn btn-cyan" :disabled="busy" @click="joinSequentialTorrentStream">
+          <button v-if="joinWatchMode === 'torrent'" class="btn btn-cyan" :disabled="busy || seqActive || dash?.localOnly" @click="joinSequentialTorrentStream">
             <BreezeIcon name="play" :size="13" /> Join Sequential Private Torrent &amp; Open Synced mpv
           </button>
           <button v-else class="btn btn-emerald" :disabled="busy || dash?.role !== 'guest'" @click="joinFriendWatchPlayback">
@@ -1638,10 +1824,10 @@ onUnmounted(() => {
         <div class="card-title" style="flex-wrap:wrap;gap:8px;">
           <span>Zero-Tailscale WebRTC 60 FPS Live Stream, Game Screen-Share &amp; Party Voice Chat (CGNAT STUN + TURN TLS 443)</span>
           <div class="btn-row">
-            <button class="btn btn-sm btn-emerald" @click="startWebRtcPartySession(false)">
+            <button class="btn btn-sm btn-emerald" :disabled="!dash || dash.localOnly || rtcConnecting || switchingRoom" @click="startWebRtcPartySession(false)">
               <BreezeIcon name="mic" :size="12" /> {{ rtcActive ? 'Reconnect Voice' : 'Join Party Voice' }}
             </button>
-            <button class="btn btn-sm btn-purple" @click="startWebRtcPartySession(true)">
+            <button class="btn btn-sm btn-purple" :disabled="!dash || dash.localOnly || rtcConnecting || switchingRoom" @click="startWebRtcPartySession(true)">
               <BreezeIcon name="tv" :size="12" /> Share 60 FPS Movie / Game Window
             </button>
             <button v-if="rtcActive" class="btn btn-sm" :class="rtcMicMuted ? 'btn-amber' : 'btn-cyan'" @click="toggleRtcMicMute">

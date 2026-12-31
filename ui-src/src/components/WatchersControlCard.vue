@@ -2,9 +2,21 @@
 import { ref, onMounted } from 'vue';
 import { api, notify } from '../stores/appStore';
 
+import { askConfirm } from '../composables/useConfirm';
+async function recoverWatchers() {
+  if(saving.value || !await askConfirm('Restore the recovered settings shown here? UCC will keep a copy of the damaged file. Windows startup stays unchanged.'))return;
+  saving.value=true;
+  try {
+    const r=await api('/api/watchers/recover',{});
+    notify(r.message,!r.ok);
+    await loadStatus(true);
+  }catch(e){notify(e.message,true);}finally{saving.value=false;}
+}
+
 const loading = ref(false);
 const saving = ref(false);
 const modeBusy = ref(false);
+const sharing=ref(null);
 const data = ref(null);
 const cfg = ref(null);
 const showLists = ref(false);
@@ -32,6 +44,7 @@ async function loadStatus(refresh = false) {
     const r = await api(`/api/watchers/status${refresh ? '?refresh=1' : ''}`);
     if (r?.ok) {
       data.value = r;
+      sharing.value=await api('/api/watchers/sharing').catch(()=>null);
       const cloned = JSON.parse(JSON.stringify(r.config));
       if (cloned?.controller) {
         if (!cloned.controller.mouseChord) cloned.controller.mouseChord = 'Back+L3';
@@ -118,13 +131,18 @@ async function setAllWatchersEnabled(val) {
   await saveConfig();
 }
 
-async function toggleAutoStart(enable) {
+async function toggleAutoStart(enable,tray=data.value?.config?.startInTray||false) {
+  if(modeBusy.value || loading.value || typeof data.value?.autoStartEnabled!=='boolean')return;
   modeBusy.value = true;
   try {
-    const r = await api('/api/watchers/autostart', { enable });
-    msg.value = r?.message || '';
-    notify(r?.message || 'Auto-start updated', !r?.ok);
+    const r = await api('/api/watchers/autostart', { enable,tray });
     await loadStatus(false);
+    const verified=r?.ok && data.value?.autoStartEnabled===enable && (!enable || data.value?.loginTray===tray);
+    msg.value = verified ? (r.message||'Startup verified in Windows.') : (r?.ok?'Windows startup change not confirmed.':(r?.message||'Startup change failed.'));
+    notify(msg.value, !verified);
+  } catch(e) {
+    msg.value=e?.message||'Startup change not confirmed.';
+    notify(msg.value,true);
   } finally {
     modeBusy.value = false;
   }
@@ -169,14 +187,29 @@ onMounted(() => loadStatus(false));
       <button class="btn btn-sm btn-cyan" @click="previewOled">Preview 0-Nit Curtain</button>
       <button class="btn btn-sm btn-cyan" :disabled="modeBusy || data?.useNative" @click="switchMode(true)">Switch to Native (Disable 3 PS1 Tasks)</button>
       <button class="btn btn-sm btn-amber" :disabled="modeBusy || !data?.useNative" @click="switchMode(false)">Restore Legacy PS1 Tasks</button>
-      <button class="btn btn-sm" :class="data?.autoStartEnabled ? 'btn-emerald' : 'btn-purple'" :disabled="modeBusy" @click="toggleAutoStart(!data?.autoStartEnabled)" title="Standard Edition starts in the system tray.">
+      <button class="btn btn-sm" :class="data?.autoStartEnabled ? 'btn-emerald' : 'btn-purple'" :disabled="modeBusy || loading || !!data?.loginNotice||!!data?.watcherRecovery||typeof data?.autoStartEnabled!=='boolean'" @click="toggleAutoStart(!data?.autoStartEnabled)" title="Choose a window or the system tray.">
         {{ data?.autoStartEnabled ? 'Start with Windows · ON' : 'Start with Windows · OFF' }}
       </button>
+      <button class="btn btn-sm" :disabled="modeBusy||!!data?.loginNotice||!!data?.watcherRecovery||!data?.autoStartEnabled" @click="toggleAutoStart(true,!data?.loginTray)">
+        {{data?.loginTray?'Open window at sign-in':'Start in tray instead'}}
+      </button>
+      <small v-if="data?.loginNotice" role="status">{{data.loginNotice}}</small>
+      <small v-if="data?.watcherRecovery" role="alert">{{data.watcherRecovery}} <button class="btn btn-sm" :disabled="saving" @click="recoverWatchers">Recover settings</button></small>
+      <small v-if="data?.autoStartEnabled">{{data?.loginMethod}} · {{data?.loginTray?'Tray':'Window'}}</small>
       <button class="btn btn-sm btn-rose" :disabled="saving" @click="resetDefaults">Reset Defaults</button>
     </div>
 
     <div v-if="msg" style="margin-bottom:10px;font-size:12px;color:var(--text-emerald);">{{ msg }}</div>
 
+    <details style="margin:10px 0 16px">
+      <summary style="cursor:pointer">Network sharing · {{sharing?.localOnly?'local session':sharing?.services?sharing.services.filter(x=>x.running).length+' active':'status unavailable'}}</summary>
+      <p>Enable incoming connections only for features you use. Windows may ask for permission when you start sharing. Refresh to check the current status.</p>
+      <div v-for="item in sharing?.services||[]" :key="item.name" class="setting-row">
+        <strong>{{item.name}}</strong>
+        <span>{{item.running?'Active · TCP '+item.port:'Off'}}{{item.discoveryRequested?' · LAN discovery requested':''}}</span>
+        <span>{{item.atStart?'Start with UCC':'Off at startup'}}</span>
+      </div>
+    </details>
     <div v-if="cfg" class="grid-3" style="gap:12px;">
       <!-- 1. OLED Burn-In Shield -->
       <div style="background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius);padding:12px;">
@@ -228,6 +261,9 @@ onMounted(() => loadStatus(false));
             <label class="switch"><input type="checkbox" v-model="cfg.eqCinema.enabled" /><span class="slider-tog"></span></label>
           </div>
         </div>
+        <p>Session boosts work without a permanent Windows power or GPU lock. Review these automation choices after upgrading from v10.</p>
+        <label><input type="checkbox" v-model="cfg.eqCinema.boostActiveGameCpuAndTimer"> Reversible per-game session optimization</label>
+        <label><input type="checkbox" v-model="cfg.eqCinema.autoControllerMapping"> Allow automatic DS4Windows and HidHide switching</label>
         <div class="setting-row">
           <div class="setting-label" title="Matches all 1,450+ library games + active 3D executables automatically">Auto Genre EQ (All Library Games)</div>
           <label class="switch"><input type="checkbox" v-model="cfg.eqCinema.autoGenreEq" /><span class="slider-tog"></span></label>
@@ -255,7 +291,7 @@ onMounted(() => loadStatus(false));
           <label class="switch"><input type="checkbox" v-model="cfg.eqCinema.lockGpuTuned24x7" /><span class="slider-tog"></span></label>
         </div>
         <div class="setting-row">
-          <div class="setting-label" title="Auto-applies 16-bit 48kHz for Red Dead Redemption (RAGE engine) and restores 24-bit surround on exit">Auto Per-Game Audio Compatibility</div>
+          <div class="setting-label" title="Temporarily uses 16-bit 48 kHz on a supported current output for Red Dead Redemption. Restores its previous format after exit unless you changed it.">Auto Per-Game Audio Compatibility</div>
           <label class="switch"><input type="checkbox" v-model="cfg.eqCinema.autoAudioCompatPerGame" /><span class="slider-tog"></span></label>
         </div>
         <div class="setting-row">
@@ -342,7 +378,7 @@ onMounted(() => loadStatus(false));
           </div>
         </div>
         <div class="setting-row" style="border-bottom:none;">
-          <div class="setting-label">Auto-Start DS4Windows + Poll ms</div>
+          <div class="setting-label">Start DS4Windows once per controller connection · poll interval (ms)</div>
           <div class="btn-row" style="align-items:center;">
             <input type="number" class="input" v-model.number="cfg.controller.pollIntervalMs" min="100" max="1000" step="50" style="width:62px;padding:3px 6px;" />
             <label class="switch"><input type="checkbox" v-model="cfg.controller.autoStartDs4Windows" /><span class="slider-tog"></span></label>

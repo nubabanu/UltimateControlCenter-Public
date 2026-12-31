@@ -120,7 +120,7 @@ Vortex                                          NexusMods.Vortex                
         Assert.Contains("isUpgrade ? \"upgrade\" : \"install\"", compSvc);
 
         string compVue = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "components", "CompanionSetupCard.vue"));
-        Assert.Contains("v-if=\"item.updateAvailable\"", compVue);
+        Assert.Contains("v-if=\"canUpgrade.some(t => t.id === item.id)\"", compVue);
         Assert.DoesNotContain(">Upd</button>", compVue);
 
         string hdrSvc = File.ReadAllText(Path.Combine(repo, "src", "Services", "HdrGuardAndModUpdaterService.cs"));

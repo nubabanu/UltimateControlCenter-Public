@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
-import { store, api, notify, sendHostMsg, openExternalUrl } from '../stores/appStore';
+import { store, api, notify, sendHostMsg, openExternalUrl, switchTab } from '../stores/appStore';
 import { askConfirm } from '../composables/useConfirm';
 import BreezeIcon from './BreezeIcon.vue';
 import Wave5CloudPerksStudioPanel from './Wave5CloudPerksStudioPanel.vue';
@@ -50,7 +50,12 @@ const updater = ref(null);
 const checkRes = ref(null);
 const checkingUpd = ref(false);
 
+const managedBuild = computed(() => /developer/i.test(updater.value?.edition || ''));
+let checkGeneration = 0;
+const sourceSnapshot = ref('');
+const unsavedSource = computed(() => !!sourceSnapshot.value && JSON.stringify(updater.value?.config) !== sourceSnapshot.value);
 async function loadAll() {
+  const request = checkGeneration;
   try {
     const [p, r, m, t, u] = await Promise.all([
       api('/api/ecosystem/profiles/state'),
@@ -69,7 +74,12 @@ async function loadAll() {
       if (typeof m.config?.eventSoundVolumePct === 'number') fsVol.value = m.config.eventSoundVolumePct;
     }
     if (t?.ok) telemetry.value = t;
-    if (u?.ok) { updater.value = u; checkRes.value = u.lastCheck; transfer.value = u.transfer; }
+    if (u?.ok && request === checkGeneration && !unsavedSource.value) {
+      updater.value = u;
+      sourceSnapshot.value = JSON.stringify(u.config);
+      checkRes.value = u.lastCheck;
+      transfer.value = u.transfer;
+    }
   } catch {}
 }
 
@@ -174,11 +184,16 @@ async function deleteProfile(id) {
 }
 
 // Mobile Remote + Voice + Alerts
-async function saveRvConfig(rotatePin = false) {
+async function saveRvConfig(rotatePin = false, saveRemote = false) {
   if (!rv.value?.config) return;
-  const payload = { ...rv.value.config, rotatePin };
+  const { remoteEnabled, remotePin, requirePin, telemetryRefreshMs, ...preferences } = rv.value.config;
+  const payload = rotatePin ? { rotatePin } : saveRemote ? { saveRemote, remoteEnabled, remotePin, requirePin, telemetryRefreshMs } : preferences;
   const r = await api('/api/ecosystem/remote-voice/config', payload);
-  if (r?.ok) { rv.value = r; notify(rotatePin ? 'Rotated Mobile Remote PIN!' : 'Saved Mobile Remote, Voice & Alert settings.'); }
+  if (r?.ok) {
+    rv.value = r;
+    notify(rotatePin ? 'Rotated Mobile Remote PIN!' : saveRemote && remoteEnabled && !r.lanListenerRunning ?
+      'Remote saved. Start sharing in Friends & Party when you want to connect.' : 'Settings saved.');
+  } else notify(r?.message || 'Settings could not be saved.', true);
 }
 async function runVoiceCommand() {
   if (!voiceInput.value.trim() || voiceBusy.value) return;
@@ -396,19 +411,32 @@ async function testTelemetry() {
   if (t?.ok) telemetry.value = t;
 }
 async function saveUpdater() {
+  if (managedBuild.value || transferring.value || actionBusy.value) return;
+  const request = ++checkGeneration;
+  checkingUpd.value = false;
+  checkRes.value = null;
+  transfer.value = null;
   const r = await api('/api/ecosystem/updater/config', updater.value.config);
-  if (r?.ok) { updater.value = r; notify('Saved Self-Updater settings.'); }
+  if (request !== checkGeneration) return;
+  if (r?.ok) {
+    updater.value = r;
+    sourceSnapshot.value = JSON.stringify(r.config);
+    notify('Settings saved. Check the selected source again.');
+  } else notify(r?.message || 'Could not save settings.', true);
 }
-let checkGeneration = 0;
 async function checkUpdates() {
-  if (checkingUpd.value) return;
-  checkGeneration++;
+  if (managedBuild.value || checkingUpd.value || unsavedSource.value) return;
+  const request = ++checkGeneration;
   checkingUpd.value = true;
+  checkRes.value = null;
   try {
     const r = await api('/api/ecosystem/updater/check', {});
+    if (request !== checkGeneration || unsavedSource.value) return;
     checkRes.value = r;
     notify(r?.message || 'Update check complete.', !r?.ok);
-  } finally { checkGeneration++; checkingUpd.value = false; }
+  } finally {
+    if (request === checkGeneration) { checkGeneration++; checkingUpd.value = false; }
+  }
 }
 const transfer = ref(null);
 const actionBusy = ref(false);
@@ -416,7 +444,7 @@ const transferred = computed(() => transfer.value?.received ? (transfer.value.re
 const transferring = computed(() => ['preparing', 'downloading', 'verifying', 'extracting', 'restarting'].includes(transfer.value?.phase));
 let updateTimer;
 async function readTransfer() {
-  if (sub.value !== 'updates') return;
+  if (sub.value !== 'updates' || managedBuild.value || unsavedSource.value) return;
   try {
     const generation = checkGeneration;
     const data = await api('/api/ecosystem/updater/progress');
@@ -428,17 +456,25 @@ async function readTransfer() {
   } catch { /* UCC may be restarting. */ }
 }
 async function updateAction(mode) {
-  if (actionBusy.value || transferring.value) return;
+  if (managedBuild.value || unsavedSource.value || actionBusy.value || transferring.value) return;
+  const observed = checkGeneration;
+  const offer = Object.freeze({ ...checkRes.value });
   const rollback = mode === 'rollback';
   if (mode !== 'stage' && !(await askConfirm(rollback
     ? 'Restore the previous build and restart UCC now? Save your work first.'
-    : 'Install the checked release and restart UCC now? Save your work first.'))) return;
+    : 'Install v' + offer.latestVersion + ' from ' + offer.sourceUsed + ' and restart UCC? Save your work first.\nSHA-256 ' + (offer.expectedSha256 || 'not supplied, download and review first')))) return;
+  if (!rollback && (!offer.offerId || offer.offerId !== checkRes.value?.offerId)) {
+    notify('Release changed. Review the current offer and try again.', true);
+    return;
+  }
+  if (observed !== checkGeneration || unsavedSource.value || (!rollback && (!offer?.updateAvailable || !offer.directDownloadAvailable))) return;
   actionBusy.value = true;
   try {
     const result = rollback ? await api('/api/ecosystem/updater/rollback', {}) : await api('/api/ecosystem/updater/apply', {
-      zipPath: checkRes.value?.localZipPath || '',
-      downloadUrl: checkRes.value?.downloadUrl || '',
-      expectedSha256: checkRes.value?.expectedSha256 || '',
+      offerId: offer.offerId,
+      zipPath: offer.localZipPath || '',
+      downloadUrl: offer.downloadUrl || '',
+      expectedSha256: offer.expectedSha256 || '',
       dryRunOnly: mode === 'stage'
     });
     notify(result?.message || 'Update action finished.', !result?.ok);
@@ -541,7 +577,10 @@ onMounted(loadAll);
             Works over your home Wi-Fi or Tailscale with zero cloud services! Control LG OLED TV, Desk/TV displays, GPU profile, mic mute, instant replay clips, voice commands &amp; live GPU/FPS gauges from your phone.
           </div>
           <div class="sub-box" style="font-size:12px;margin-bottom:10px;">
-            <div><strong>LAN Wi-Fi URL:</strong> <code>{{ rv.lanRemoteUrl || 'Enable P2P Server in Friends & Party' }}</code></div>
+            <div><strong>LAN Wi-Fi URL:</strong> <code>{{ rv.lanRemoteUrl || 'Offline'  }}</code></div>
+            <div v-if="!rv.lanListenerRunning" style="margin:8px 0">Network sharing is off. Starting it can trigger a Windows Firewall prompt.
+              <button class="btn btn-sm" @click="switchTab('tab-friends')">Friends &amp; Party</button>
+            </div>
             <div v-if="rv.tailscaleRemoteUrl"><strong>Tailscale URL:</strong> <code>{{ rv.tailscaleRemoteUrl }}</code></div>
             <div><strong>Local Preview:</strong> <code>{{ rv.localPreviewUrl }}</code></div>
             <div style="margin-top:6px;"><strong>PIN:</strong> <code>{{ rv.config.remotePin }}</code></div>
@@ -549,7 +588,7 @@ onMounted(loadAll);
           <div class="btn-row">
             <label style="font-size:12px;"><input type="checkbox" v-model="rv.config.remoteEnabled" /> Remote Enabled</label>
             <label style="font-size:12px;"><input type="checkbox" v-model="rv.config.requirePin" /> Require PIN</label>
-            <button class="btn btn-sm btn-emerald" @click="saveRvConfig(false)">Save Remote Settings</button>
+            <button class="btn btn-sm btn-emerald" @click="saveRvConfig(false,true)">Save Remote Settings</button>
             <button class="btn btn-sm btn-amber" @click="saveRvConfig(true)">Rotate PIN</button>
             <button v-if="rv.localPreviewUrl" class="btn btn-sm btn-cyan" @click="openExternalUrl(rv.localPreviewUrl)">Preview Remote PWA</button>
           </div>
@@ -806,17 +845,22 @@ onMounted(loadAll);
         </div>
       </div>
 
-      <div class="card accent-teal">
+      <div v-if="managedBuild" class="card accent-teal">
+        <strong>{{ updater.edition }} · v{{ updater.currentVersion }}</strong>
+        <p>Use the build and promotion tools supplied with this edition. The Standard updater is disabled for this installation.</p>
+      </div>
+      <div v-else class="card accent-teal">
         <div style="font-weight:700;font-size:14px;margin-bottom:6px;">Update Center · v{{ updater.currentVersion }}</div>
         <div style="font-size:12px;opacity:.8;margin-bottom:8px;">
           {{ updater.edition }} · {{ updater.config.sourceMode === 'github_releases' ? 'GitHub Releases' : updater.config.sourceMode === 'local_folder' ? 'Local folder' : 'Friend portal' }}
+          <p v-if="unsavedSource">Save settings and check this source before installing.</p>
           <p>Downloads are staged separately. Installation and rollback require confirmation.</p>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;margin-bottom:8px;">
           <label><input type="checkbox" v-model="updater.config.enabled" /> Updater Enabled</label>
           <label><input type="checkbox" v-model="updater.config.autoCheckOnStartup" /> Auto-Check Quietly on Boot</label>
           <label><input type="checkbox" v-model="updater.config.autoFallbackSources" /> Auto-Fallback Sources</label>
-          <label><input type="checkbox" v-model="updater.config.verifySha256" /> Verify SHA-256</label>
+          <label><input type="checkbox" v-model="updater.config.verifySha256" /> Require published SHA-256 for web downloads</label>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <select v-model="updater.config.sourceMode" class="inp">
@@ -833,9 +877,9 @@ onMounted(loadAll);
         <input v-model="updater.config.portalReleaseUrl" class="inp" style="margin-bottom:6px;" placeholder="Portal Release JSON URL" />
         <input v-model="updater.config.localDropFolder" class="inp" style="margin-bottom:8px;" placeholder="Offline Local/LAN Drop Folder (optional)" />
         <div class="btn-row">
-          <button class="btn btn-sm btn-emerald" @click="saveUpdater">Save Updater</button>
-          <button class="btn btn-sm btn-cyan" :disabled="checkingUpd" @click="checkUpdates">{{ checkingUpd ? 'Checking…' : 'Check for Updates' }}</button>
-          <template v-if="checkRes?.updateAvailable && checkRes.directDownloadAvailable">
+          <button class="btn btn-sm btn-emerald" :disabled="transferring || actionBusy" @click="saveUpdater">Save Updater</button>
+          <button class="btn btn-sm btn-cyan" :disabled="checkingUpd || unsavedSource || transferring || actionBusy" @click="checkUpdates">{{ checkingUpd ? 'Checking…' : 'Check for Updates' }}</button>
+          <template v-if="!unsavedSource && checkRes?.updateAvailable && checkRes.directDownloadAvailable">
             <button class="btn btn-sm btn-cyan" :disabled="checkingUpd || actionBusy || transferring" @click="updateAction('stage')">Download and check</button>
             <button class="btn btn-sm btn-emerald" :disabled="checkingUpd || actionBusy || transferring" @click="updateAction('install')">Install and restart</button>
           </template>
@@ -852,7 +896,9 @@ onMounted(loadAll);
         </details>
         <div v-if="checkRes" class="sub-box" style="margin-top:8px;font-size:12px;">
           <strong>{{ checkRes.sourceUsed }}</strong>: {{ checkRes.message }}
+          <div v-if="checkRes.expectedSha256" style="overflow-wrap:anywhere">SHA-256 {{ checkRes.expectedSha256 }}</div>
         </div>
+        <div v-if="updater.lastRestart" class="sub-box">Last restart · {{ updater.lastRestart.timestampUtc }} · {{ updater.lastRestart.status }} · {{ updater.lastRestart.reason }}</div>
       </div>
 
       <DevOpsFrameworkAndCloudStudioPanel @check-app-updates="checkUpdates" />

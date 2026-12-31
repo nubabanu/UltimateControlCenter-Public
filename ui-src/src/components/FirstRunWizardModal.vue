@@ -26,33 +26,44 @@ const autoOptBusy = ref(false);
 const autoOptResult = ref('');
 const oneClickBusy = ref(false);
 const oneClickMsg = ref('');
-const includeModsAndHdr = ref(true);
-const includePcAutoOpt = ref(true);
+const includeModsAndHdr = ref(false);
+const includePcAutoOpt = ref(false);
+const includeAi = ref(false);
+const setupOutcomes = ref([]);
 const friendPackRef = ref(null);
 
 async function runFriendOneClickAll() {
   if (oneClickBusy.value) return;
   oneClickBusy.value = true;
-  oneClickMsg.value = 'Creating smart folders, installing hardware-matched tools & optimizing your PC…';
+  oneClickMsg.value = 'Checking the selected tools…';
+  setupOutcomes.value = [];
   try {
-    await saveWizardProfile();
+    if(!await saveWizardProfile())throw Error('Profile could not be saved. No installation requested.');
     const r = await api('/api/setup/friend-one-click', {
       includeModsAndHdr: includeModsAndHdr.value,
-      includePcAutoOptimize: includePcAutoOpt.value
+      includePcAutoOptimize: includePcAutoOpt.value,
+      includeAi: includeAi.value
     });
-    oneClickMsg.value = r?.message || '1-Click Friend Setup started!';
-    notify(oneClickMsg.value, !r?.ok);
-    if (r?.ok && r?.started) {
-      for (let i = 0; i < 160; i++) {
-        await new Promise(res => setTimeout(res, 1500));
-        const st = await api('/api/setup/status').catch(() => null);
-        if (!(st?.job?.running ?? st?.running)) break;
+    if(!r?.ok)throw Error(r?.message || 'Setup could not start.');
+    oneClickMsg.value = r.message;
+    if(r.started) {
+      let job;
+      for(let i=0;i<160;i++) {
+        await new Promise(res=>setTimeout(res,1500));
+        const st=await api('/api/setup/status');
+        job=st?.job;
+        if(!job)throw Error('Status unavailable. Check progress in Companion Tools.');
+        setupOutcomes.value=job.results||[];
+        if(!job.running)break;
+        oneClickMsg.value=job.completed+' / '+job.total+' · '+job.currentTool;
       }
+      const done=setupOutcomes.value.filter(x=>x.ok).length;
+      oneClickMsg.value=job.running?'Still working. Follow progress in Companion Tools.':
+        done+' / '+job.total+' tools reported success. Review the results below.';
+      if(includeAi.value)oneClickMsg.value+=' Check the separate model download in AI Assistant.';
     }
-    await api('/api/setup/auto-configure-all', {}).catch(() => null);
     await loadWizardData();
     loadDashboard(false);
-    oneClickMsg.value = 'All set! Folders, GPU-matched mpv, Music yt-dlp/FFmpeg, 7-Zip, RTSS, AI & PC optimizations are ready. You can customize anything anytime.';
   } catch (err) {
     oneClickMsg.value = `Setup note: ${err?.message || err}`;
     notify(oneClickMsg.value, true);
@@ -92,8 +103,9 @@ async function saveWizardProfile() {
   try {
     const cur = store.customization?.state?.profile || {};
     const r = await api('/api/customization/profile-endpoints', { profile: { ...cur, ...profileSetup } });
-    if (r?.ok === false) notify(r.message || 'Could not save profile preferences.', true);
+    if (!r?.ok) { notify(r?.message || 'Could not save profile preferences.', true);return false; }
     await loadCustomization();
+    return true;
   } catch (err) {
     notify(`Could not save profile: ${err?.message || err}`, true);
   }
@@ -139,7 +151,6 @@ async function installEssentialPack() {
         if (!stillRunning) break;
       }
     }
-    await api('/api/setup/auto-configure-all', {}).catch(() => null);
     await loadWizardData();
   } finally {
     busyId.value = '';
@@ -288,15 +299,15 @@ onMounted(() => {
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
             <div style="flex:1;min-width:260px;">
               <div style="font-size:14.2px;font-weight:800;color:var(--text-main);">
-                1-Click Make Everything Ready For My PC
+                Set up this PC
                 <span class="badge badge-emerald" style="margin-left:6px;">Auto-Matched to Your Hardware</span>
               </div>
               <div style="font-size:11.6px;color:var(--text-muted);margin-top:3px;">
-                Built-in No-Seed Film, TV &amp; Non-DRM Game downloads, Music downloads, Official/Free DLCs &amp; Hardware-Matched Game Tuning work right out of the box! Click once to auto-create folders on your best drive, install &amp; auto-configure <code>mpv</code> (matched to your GPU VRAM), <code>FFmpeg</code>, <code>yt-dlp</code>, <code>7-Zip</code>, <code>RTSS</code>, and local AI — every setting stays 100% changeable later.
+                Create media folders and install missing tools. Includes mpv, FFmpeg, yt-dlp, 7-Zip and RTSS. UCC configures newly installed players and monitors. Existing tools keep their settings.
               </div>
             </div>
             <button class="btn btn-emerald" :disabled="oneClickBusy || !!busyId" @click="runFriendOneClickAll">
-              <BreezeIcon name="zap" :size="14" /> {{ oneClickBusy ? 'Setting Up Your PC…' : '1-Click Auto-Setup Everything' }}
+              <BreezeIcon name="zap" :size="14" /> {{ oneClickBusy ? 'Setting Up Your PC…' : 'Install selected tools' }}
             </button>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:11.5px;color:var(--text-muted);">
@@ -306,10 +317,12 @@ onMounted(() => {
             </label>
             <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
               <input type="checkbox" v-model="includePcAutoOpt" />
-              Auto-Optimize Monitor Hz, Mouse 1:1 Aim, Audio &amp; Installed Games (100% Undoable)
+              Apply previously approved Windows and device settings. Review game edits separately.
             </label>
           </div>
-          <div v-if="oneClickMsg" style="margin-top:8px;font-size:11.6px;color:var(--text-emerald);font-weight:600;">
+          <label><input type="checkbox" v-model="includeAi" /> Add llama.cpp and download a local AI model (may use several GB)</label>
+          <div v-for="item in setupOutcomes" :key="item.id">{{item.name}} · {{item.ok?'Installed':'Check required'}} · {{item.message}}</div>
+          <div v-if="oneClickMsg" style="margin-top:8px;font-size:11.6px;color:var(--text-main);font-weight:600;">
             {{ oneClickMsg }}
           </div>
         </div>

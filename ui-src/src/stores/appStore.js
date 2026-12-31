@@ -90,6 +90,8 @@ export const store = reactive({
   occasions: [],
   games: [],
   films: [],
+  gameCatalogReady:false,
+  filmCatalogReady:false,
   tvSeries: [],
   musicOverview: null,
   universalMusicLibrary: null,
@@ -1150,6 +1152,7 @@ export function openCollectionPicker(domain, item) {
     domain: domain || 'music',
     item: {
       itemId: String(item.itemId ?? item.id ?? ''),
+      experienceKey: item.experienceKey || '',
       title: item.title || item.name || item.albumTitle || 'Untitled',
       subtitle: item.subtitle || item.artist || item.gameName || item.year || '',
       coverUrl: stripApiSessionToken(item.coverUrl || ''),
@@ -1331,8 +1334,17 @@ export async function loadOccasions() {
   } catch {}
 }
 
+import { askConfirm as reviewScene } from '../composables/useConfirm';
 export async function runOccasion(id) {
   const occ = store.occasions.find(x => x.id === id);
+  if (!occ) {notify('Refresh Home to load the scene.',true);return;}
+  const plan=occ.steps.filter(x=>x.enabled).map(x=>{
+    const action=({gamemode_on:'Review Windows Game Mode manually',oled_1300nit:'Turn off uniform brightness, outer dimming and LED',
+      gpu_347w:'Request Tuned GPU profile',audio_solo_71:'Route to headset and request 8 channels at 24 bits'})[x.id];
+    return [action||x.label,x.stepType||x.id,x.paramValue].filter(Boolean).join(' · ');
+  });
+  if(!plan.length){notify('Enable at least one step first.',true);return;}
+  if(!await reviewScene([occ.title,...plan,'Some settings affect the whole PC and persist. Undo covers only recorded display, audio and GPU selections. Continue?'].join('\n')))return;
   notify(`Activating ${occ ? occ.title : id}...`);
   const r = await api('/api/occasions/run', { id });
   notify(r.message, !r.ok);
@@ -1354,11 +1366,12 @@ export async function loadGames(force = false) {
       g._searchBlob = `${g.name || ''} ${g.source || ''} ${(g.genres || []).join(' ')} ${(g.tags || []).join(' ')} ${g.developer || ''} ${g.engine || ''} ${g.dir || ''}`.toLowerCase();
     }
     store.games = list;
+    store.gameCatalogReady=true;
   }
 }
 
 export async function loadFilms(refresh = false, deepHdd = false) {
-  if (deepHdd) notify('Waking Archive HDD for deep film index...');
+  if (deepHdd) notify('Scanning all configured movie drives…');
   const list = await api(`/api/cinema/films?refresh=${refresh ? 1 : 0}&deepHdd=${deepHdd ? 1 : 0}`);
   if (Array.isArray(list)) {
     freezeCatalogSubtreesRaw(list);
@@ -1371,6 +1384,7 @@ export async function loadFilms(refresh = false, deepHdd = false) {
       f._searchBlob = `${f.title || ''} ${f.year || ''} ${(f.genres || []).join(' ')} ${(f.directors || []).join(' ')} ${(f.stars || []).join(' ')} ${f.plot || ''} ${f.filePath || ''}`.toLowerCase();
     }
     store.films = list;
+    store.filmCatalogReady=true;
   }
 }
 
@@ -1517,53 +1531,28 @@ export async function openAutoTuneModal(domain, item) {
   }
 }
 
+// Ordinary Play honors the Experience profile. Machine-wide recipes are
+// available separately in their preview, never as a side effect of Play.
+const pendingLaunches = new Set();
 export async function quickAutoTuneAndLaunch(domain, item) {
-  if (!item) return;
+  if (!item?.id || !['game', 'film', 'tv'].includes(domain)) return;
+  const key = [domain, item.id, item.episodeCode || ''].join('|');
+  if (pendingLaunches.has(key)) return;
+  pendingLaunches.add(key);
   try {
-    if (domain === 'game') {
-      notify(`Auto-tuning optimal Display, HDR, GPU & 7.1/5.1/2.0 Audio for ${item.name}...`);
-      const recipe = await api(`/api/autotune/game?id=${encodeURIComponent(item.id)}`);
-      const r = await api('/api/autotune/game', { recipe, executeAndLaunch: true, resetToAuto: false, saveOverride: false });
-      notify(r.message, !r.ok);
-      loadDashboard(false);
-    } else if (domain === 'film') {
-      notify(`Auto-tuning optimal 35mm/4K Shader, FP16 HDR, Surround Audio & OLED Subtitles for ${item.title}...`);
-      const secondarySubLang = item.secondarySubLang || item.preferredDualSubLang || '';
-      const r = await api('/api/autotune/film', {
-        filmId: item.id,
-        secondarySubLang: secondarySubLang || undefined,
-        executeAndPlay: true,
-        resetToAuto: false,
-        saveOverride: false
-      });
-      notify(r.message, !r.ok);
-    } else if (domain === 'tv') {
-      notify(`Auto-tuning Display, Shader, HDR & Surround Audio for ${item.title}...`);
-      const q = new URLSearchParams({
-        id: item.id,
-        title: item.title || '',
-        year: String(item.year || ''),
-        genres: Array.isArray(item.genres) ? item.genres.join(', ') : (item.genres || '')
-      });
-      const recipe = await api(`/api/autotune/tv?${q.toString()}`);
-      if (item.episodeCode) recipe.episodeCode = item.episodeCode;
-      if (item.filePath) recipe.filePath = item.filePath;
-      const r = await api('/api/autotune/tv', { recipe, executeAndPlay: true, resetToAuto: false, saveOverride: false });
-      notify(r.message, !r.ok);
-    } else if (domain === 'music') {
-      const q = new URLSearchParams({
-        id: item.id,
-        title: `${item.gameName || ''} ${item.albumTitle || item.name || ''}`,
-        genre: item.artistsPreview || item.primaryFormat || '',
-        lossless: item.isLossless === false ? '0' : '1'
-      });
-      const recipe = await api(`/api/autotune/music?${q.toString()}`);
-      const r = await api('/api/autotune/music', { recipe, saveOverride: false });
-      notify(r.message, !r.ok);
-      loadDashboard(false);
-    }
+    const result = await api('/api/library/play', {
+      kind: domain, id: String(item.id), episodeCode: item.episodeCode || undefined,
+      subLang: item.launchSubLang || undefined, audioLang: item.launchAudioLang || undefined,
+      secondarySubLang: item.secondarySubLang || undefined,
+      experienceKey:item.experienceKey||undefined, stamp:item.stamp||undefined, measureWithMpv:item.measureWithMpv===true||undefined
+    });
+    notify(result?.message || (result?.ok ? 'Playback requested.' : 'Launch failed.'), !result?.ok);
+    if (domain === 'game' && result?.ok) loadDashboard(false);
+    return result;
   } catch (err) {
-    notify(`Launch error: ${err?.message || err}`, true);
+    notify('Launch failed. ' + (err?.message || err), true);
+  } finally {
+    pendingLaunches.delete(key);
   }
 }
 

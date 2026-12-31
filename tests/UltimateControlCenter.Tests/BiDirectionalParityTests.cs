@@ -298,6 +298,44 @@ public sealed class BiDirectionalParityTests
     // ═══════════════════════════════════════════════════════════════════════════
 
     [Fact]
+    public void Pillar3_MusicCollections_RetainRecordingIdentityAfterReloadAndAlbumReordering()
+    {
+        WithIsolatedProfile((gt, runner) =>
+        {
+            var service = new CollectionsAndMusicDlService(runner);
+            string id = service.CreateCollectionInternal("Recording identity", "music", "indigo", "", "");
+            string first = CinemaAndSystemService.AvKey("music", Path.Combine(gt, "first.flac"));
+            string second = CinemaAndSystemService.AvKey("music", Path.Combine(gt, "second.flac"));
+            JsonElement Change(string action, string key, string itemId = "album::1") =>
+                ParseJson(service.MutateCollectionItem(ParseJson(new
+                {
+                    collectionId = id, action, domain = "music", itemId,
+                    source = "ost", experienceKey = key, trackIndex = 1, title = "Same title"
+                })));
+
+            Assert.True(Change("add", first).GetProperty("ok").GetBoolean());
+            Assert.True(Change("add", second).GetProperty("ok").GetBoolean());
+            Assert.False(Change("add", "invalid").GetProperty("ok").GetBoolean());
+            Assert.True(Change("add", first, "album::8").GetProperty("alreadyExists").GetBoolean());
+
+            service = new CollectionsAndMusicDlService(runner);
+            var snapshot = ParseJson(service.GetCollectionsSnapshot());
+            var items = snapshot.GetProperty("collections").EnumerateArray()
+                .Single(c => c.GetProperty("id").GetString() == id).GetProperty("items");
+            Assert.Equal(2, items.GetArrayLength());
+            Assert.Equal(first, items[0].GetProperty("experienceKey").GetString());
+            Assert.Equal(second, items[1].GetProperty("experienceKey").GetString());
+
+            Assert.False(Change("remove", "").GetProperty("ok").GetBoolean());
+            var moved = Change("up", second).GetProperty("collection").GetProperty("items");
+            Assert.Equal(second, moved[0].GetProperty("experienceKey").GetString());
+            var remaining = Change("remove", first, "album::8").GetProperty("collection").GetProperty("items");
+            Assert.Equal(1, remaining.GetArrayLength());
+            Assert.Equal(second, remaining[0].GetProperty("experienceKey").GetString());
+        });
+    }
+
+    [Fact]
     public void Pillar3_Collections_SortClearExportAndNonDestructiveMergeImport()
     {
         WithIsolatedProfile((gt, runner) =>
@@ -655,32 +693,32 @@ public sealed class BiDirectionalParityTests
             using var svc = new NativeAutomationWatchersService(runner);
             var st0 = ParseJson(await svc.GetStatusAsync(false));
             var eq0 = st0.GetProperty("config").GetProperty("eqCinema");
-            Assert.True(eq0.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
-            Assert.Equal("ultimate", eq0.GetProperty("lockedPowerPlanTarget").GetString());
-            Assert.True(eq0.GetProperty("lockGpuTuned24x7").GetBoolean());
+            Assert.False(eq0.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
+            Assert.Equal(UniversalPlatformResolver.IsDualCcdAsymmetricX3dProcessor()?"balanced":"ultimate", eq0.GetProperty("lockedPowerPlanTarget").GetString());
+            Assert.False(eq0.GetProperty("lockGpuTuned24x7").GetBoolean());
 
-            // User can explicitly opt out (unlock 24/7 locks or switch target to "high")
+            // User can explicitly opt in (use 24/7 locks or switch target to "high")
             var cfg = JsonSerializer.Deserialize<WatchersConfig>(st0.GetProperty("config").GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-            cfg.EqCinema.LockMaxPerformancePowerPlan = false;
+            cfg.EqCinema.LockMaxPerformancePowerPlan = true;
             cfg.EqCinema.LockedPowerPlanTarget = "high";
-            cfg.EqCinema.LockGpuTuned24x7 = false;
+            cfg.EqCinema.LockGpuTuned24x7 = true;
             svc.UpdateConfig(cfg);
 
             var st1 = ParseJson(await svc.GetStatusAsync(false));
             var eq1 = st1.GetProperty("config").GetProperty("eqCinema");
-            Assert.False(eq1.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
+            Assert.True(eq1.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
             Assert.Equal("high", eq1.GetProperty("lockedPowerPlanTarget").GetString());
-            Assert.False(eq1.GetProperty("lockGpuTuned24x7").GetBoolean());
-            Assert.False(NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic);
+            Assert.True(eq1.GetProperty("lockGpuTuned24x7").GetBoolean());
+            Assert.True(NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic);
 
-            // Reset ONLY eqCinema section -> restores Maximum Performance defaults (true + "ultimate" + GPU Tuned 24/7 true)
+            // Reset ONLY eqCinema section -> restores conservative defaults without overwriting unrelated preferences
             svc.ResetWatcherSection("eqCinema");
             var st2 = ParseJson(await svc.GetStatusAsync(false));
             var eq2 = st2.GetProperty("config").GetProperty("eqCinema");
-            Assert.True(eq2.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
-            Assert.Equal("ultimate", eq2.GetProperty("lockedPowerPlanTarget").GetString());
-            Assert.True(eq2.GetProperty("lockGpuTuned24x7").GetBoolean());
-            Assert.True(NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic);
+            Assert.False(eq2.GetProperty("lockMaxPerformancePowerPlan").GetBoolean());
+            Assert.Equal(UniversalPlatformResolver.IsDualCcdAsymmetricX3dProcessor()?"balanced":"ultimate", eq2.GetProperty("lockedPowerPlanTarget").GetString());
+            Assert.False(eq2.GetProperty("lockGpuTuned24x7").GetBoolean());
+            Assert.False(NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic);
         });
     }
 
@@ -794,21 +832,21 @@ public sealed class BiDirectionalParityTests
         string ultraConf = CompanionSetupService.BuildHardwareMatchedMpvConfig("ultra", 1200);
         Assert.Contains("FSRCNNX_x2_16-0-4-1.glsl", ultraConf);
         Assert.Contains("fbo-format=rgba16f", ultraConf);
-        Assert.Contains("d3d11-flip=no", ultraConf);
+        Assert.Contains("d3d11-flip=yes", ultraConf);
         Assert.Contains("video-sync=audio", ultraConf);
         Assert.Contains("interpolation=no", ultraConf);
 
         string balConf = CompanionSetupService.BuildHardwareMatchedMpvConfig("balanced", 400);
         Assert.Contains("KrigBilateral.glsl", balConf);
         Assert.DoesNotContain("FSRCNNX_x2_16-0-4-1.glsl", balConf);
-        Assert.Contains("d3d11-flip=no", balConf);
+        Assert.Contains("d3d11-flip=yes", balConf);
         Assert.Contains("video-sync=audio", balConf);
 
         string laptopConf = CompanionSetupService.BuildHardwareMatchedMpvConfig("smooth_laptop", 400);
         Assert.Contains("profile=fast", laptopConf);
         Assert.Contains("hwdec=d3d11va", laptopConf);
         Assert.DoesNotContain("glsl-shaders=", laptopConf);
-        Assert.Contains("d3d11-flip=no", laptopConf);
+        Assert.Contains("d3d11-flip=yes", laptopConf);
         Assert.Contains("video-sync=audio", laptopConf);
 
         // 2b. Verify PatchMpvConfForZeroFlash240Hz heals legacy VRR-strobing mpv.conf without clobbering user settings

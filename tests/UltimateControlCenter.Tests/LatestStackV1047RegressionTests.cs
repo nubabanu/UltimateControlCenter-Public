@@ -14,6 +14,7 @@ public sealed class LatestStackV1047RegressionTests
         private int _pos;
         public WaveFormat WaveFormat { get; }
 
+        public int MaxRead { get; init; } = int.MaxValue;
         public SyntheticSampleSource(int sampleRate, int channels, float[] samples)
         {
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
@@ -23,7 +24,7 @@ public sealed class LatestStackV1047RegressionTests
         public int Read(Span<float> buffer)
         {
             int avail = Math.Max(0, _samples.Length - _pos);
-            int toCopy = Math.Min(buffer.Length, avail);
+            int toCopy = Math.Min(MaxRead, Math.Min(buffer.Length, avail));
             if (toCopy > 0)
             {
                 _samples.AsSpan(_pos, toCopy).CopyTo(buffer);
@@ -69,6 +70,13 @@ public sealed class LatestStackV1047RegressionTests
         Span<float> stereoOut = stackalloc float[2];
         int readStereo = downmixer.Read(stereoOut);
         Assert.Equal(2, readStereo);
+        // Preserve the original downmix ratios, with constant gain for correlated peaks.
+        const float normalization=1f/(1f+3*.70710678f+.35f);
+        Assert.Equal(normalization,downmixer.CoefficientScale,5);
+        Assert.Equal((.4f+.35f*.70710678f+.035f)*normalization,stereoOut[0],5);
+        Assert.Equal((.2f+.5f*.70710678f+.035f)*normalization,stereoOut[1],5);
+        var raw=new NativeAudioRouterService.SmartChannelAdapter(new SyntheticSampleSource(48000,8,frame8Ch),2,reserveHeadroom:false);
+        Assert.Equal(2,raw.Read(stereoOut));
         Assert.InRange(stereoOut[0], 0.65f, 0.75f);
         Assert.InRange(stereoOut[1], 0.50f, 0.62f);
 
@@ -206,5 +214,97 @@ public sealed class LatestStackV1047RegressionTests
                 Assert.False(string.IsNullOrWhiteSpace(ver));
             }
         }
+    }
+
+    [Theory]
+    [InlineData(3,2,7,3)]
+    [InlineData(4,2,0x33,3)]
+    [InlineData(5,2,0x37,3)]
+    [InlineData(6,2,0x60f,3)]
+    [InlineData(8,2,0x63f,3)]
+    [InlineData(8,6,0x63f,0x3f)]
+    [InlineData(8,6,0x63f,0x60f)]
+    [InlineData(6,6,0x3f,0x60f)]
+    [InlineData(6,6,0x60f,0x3f)]
+    [InlineData(7,1,0x70f,4)]
+    public void EverySpeakerSurvivesAndUnisonStaysWithinHeadroom(int source,int target,int from,int to)
+    {
+        float[] frame=new float[source*(source+1)];
+        for(int i=0;i<source;i++){frame[i*source+i]=1;frame[source*source+i]=1;}
+        var mixer=new NativeAudioRouterService.SmartChannelAdapter(new SyntheticSampleSource(48000,source,frame),target,from,to);
+        float[] mixed=new float[target*(source+1)];
+        Assert.Equal(mixed.Length,mixer.Read(mixed));
+        Assert.Equal(0,mixer.Read(new float[target]));
+        for(int i=0;i<source;i++)Assert.Contains(mixed.Skip(i*target).Take(target),x=>x>0);
+        Assert.All(mixed,x=>Assert.InRange(x,0f,1.000001f));
+        if(source==3)Assert.Equal(mixed[4],mixed[5],5);
+        if(source==8 && target==6)
+        {
+            Assert.True(mixed[2*6+2]>0 && mixed[3*6+3]>0);
+            Assert.True(mixed[4*6+4]>0 && mixed[6*6+4]>0);
+            Assert.True(mixed[5*6+5]>0 && mixed[7*6+5]>0);
+        }
+    }
+
+    [Fact]
+    public void UnknownPositionsAreRejectedInsteadOfDroppingChannels()
+    {
+        var src=new SyntheticSampleSource(48000,3,[1f,1f,1f]);
+        Assert.Throws<NotSupportedException>(()=>new NativeAudioRouterService.SmartChannelAdapter(src,2,sourceMask:3));
+        Assert.Throws<NotSupportedException>(()=>new NativeAudioRouterService.SmartChannelAdapter(src,2,sourceMask:0x1003));
+    }
+
+    [Theory]
+    [InlineData(3,1)]
+    [InlineData(6,7)]
+    [InlineData(8,9)]
+    public void PartialInterleavedReadsPreserveSpeakerTimeAndOrder(int channels,int chunk)
+    {
+        float[] input = new float[channels*9];
+        for(int i=0;i<9;i++)input[channels*i]=.1f*(i+1);
+        var source=new SyntheticSampleSource(48000,channels,input){MaxRead=chunk};
+        var mix=new NativeAudioRouterService.SmartChannelAdapter(source,2,reserveHeadroom:false);
+        float[] frame=new float[1];
+        for(int i=0;i<9;i++)
+        {
+            Assert.Equal(1,mix.Read(frame));
+            Assert.Equal(input[channels*i],frame[0]);
+            Assert.Equal(1,mix.Read(frame));
+            Assert.Equal(0f,frame[0]);
+        }
+        Assert.Equal(0,mix.Read(frame));
+    }
+
+    [Theory]
+    [InlineData(1,2)]
+    [InlineData(10,6)]
+    [InlineData(10,2)]
+    public void ClockDriftEmitsEveryFrameAndDoesNotBuzzAfterUnderflow(int count,int channels)
+    {
+        float[] input=new float[channels*count];
+        for(int i=0;i<count;i++)input[i*channels]=.1f*(i+1);
+        var source=new SyntheticSampleSource(48000,channels,input){MaxRead=channels+1};
+        var drift=new NativeAudioRouterService.AdaptiveClockDriftSampleProvider(source,()=>32,0);
+        float[] output=new float[16*channels];
+        Assert.Equal(output.Length,drift.Read(output));
+        Assert.Equal(input,output[..input.Length]);
+        Assert.All(output[input.Length..],x=>Assert.Equal(0f,x));
+        Assert.Equal(output.Length,drift.Read(output));
+        Assert.All(output,x=>Assert.Equal(0f,x));
+    }
+
+    [Fact]
+    public void InvalidSignalDoesNotSilenceOtherChannels()
+    {
+        var mix=new NativeAudioRouterService.SmartChannelAdapter(
+            new SyntheticSampleSource(48000,3,[float.NaN,.75f,0f]),2,reserveHeadroom:false);
+        float[] output=new float[2];
+        Assert.Equal(2,mix.Read(output));
+        Assert.Equal(0f,output[0]);
+        Assert.Equal(.75f,output[1]);
+        var meter=new NativeAudioRouterService.GainMuteMeterProvider(new SyntheticSampleSource(48000,2,[float.NaN,.5f]),100,false);
+        Assert.Equal(2,meter.Read(output));
+        Assert.Equal(0f,output[0]);
+        Assert.Equal(.5f,meter.Peak);
     }
 }

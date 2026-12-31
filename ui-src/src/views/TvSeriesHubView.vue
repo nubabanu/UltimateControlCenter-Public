@@ -1,4 +1,5 @@
 <script setup>
+function showExperience(){window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:'tv',tab:0}}));}
 import { ref, computed, watch, onUnmounted } from 'vue';
 import { store, api } from '../stores/appStore';
 import { useViewPref } from '../utils/viewPrefs';
@@ -73,6 +74,7 @@ watch(() => store.openTvSeriesId, (val) => {
         <p class="section-desc">Track local &amp; added TV shows (not downloaded yet), resume episodes right where you left off, or browse TVMaze to add shows and find season packs.</p>
       </div>
       <div class="btn-row">
+        <button class="btn btn-cyan" @click="showExperience">Experience</button>
         <button class="btn btn-indigo" :class="subTab === 'library' ? 'tab-active' : 'tab-idle'" @click="subTab = 'library'">
           <BreezeIcon name="tv" :size="13" /> Library (Local &amp; Added)
         </button>

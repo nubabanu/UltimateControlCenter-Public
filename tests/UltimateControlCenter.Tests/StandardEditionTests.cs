@@ -12,11 +12,12 @@ namespace UltimateControlCenter.Tests;
 public class StandardEditionTests
 {
     [Fact]
-    public void AutoStart_KeepsStandardInTray()
+    public void AutoStart_OpensWindowAndSupportsTray()
     {
         string exe = Path.Combine(Path.GetTempPath(), "UCC Test", "UltimateControlCenter.exe");
         string command = NativeAutomationWatchersService.BuildAutoStartCommand(exe);
-        Assert.Equal($"\"{exe}\" --start-minimized", command);
+        Assert.Equal($"\"{exe}\"", command);
+        Assert.Equal($"\"{exe}\" --start-minimized", NativeAutomationWatchersService.BuildAutoStartCommand(exe,true));
     }
 
     [Fact]

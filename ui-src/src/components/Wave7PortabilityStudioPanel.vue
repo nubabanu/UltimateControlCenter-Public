@@ -151,7 +151,7 @@ async function freeAiVramNow() {
   vramBusy.value = true;
   try {
     const r = await api('/api/wave7/local-ai/unload-vram', {});
-    notify(r?.message || 'Freed Local AI GPU VRAM.', !r?.ok);
+    notify(r?.message || 'Check the local model status.', !r?.ok);
     await loadStatus();
   } finally {
     vramBusy.value = false;
@@ -504,39 +504,39 @@ onMounted(() => {
       <div class="card-title">
         <span style="display:flex;align-items:center;gap:7px;">
           <BreezeIcon name="cpu" :size="15" />
-          <span>Zero-Config Local AI Model Hub &amp; Instant 0-MB Game-Launch GPU VRAM Guard</span>
+          <span>Local models &amp; game launch</span>
         </span>
         <div class="btn-row" style="flex-wrap:wrap;">
           <span v-if="aiHub.gpuName" class="badge badge-cyan">{{ aiHub.gpuName }} ({{ aiHub.gpuVramGb }} GB • Safe Budget {{ aiHub.safeVramBudgetGb }} GB)</span>
           <span class="badge badge-emerald">{{ aiHub.totalDiscovered || 0 }} Local Model(s)</span>
           <button class="btn btn-sm btn-amber" :disabled="vramBusy" @click="freeAiVramNow">
             <BreezeIcon name="zap" :size="11" />
-            {{ vramBusy ? 'Evicting VRAM…' : 'Free 100% AI GPU VRAM Now' }}
+            {{ vramBusy ? 'Checking idle models…' : 'Stop idle UCC models' }}
           </button>
         </div>
       </div>
       <div class="card-sub">
-        Zero-copy auto-discovery across <code>GameTools\LocalAI</code>, <code>ExtraAiModelDirs</code>, HuggingFace, LM Studio, <code>LLAMA_CACHE</code> &amp; Ollama with 4 KB GGUF header VRAM calculation — and instant 100% GPU VRAM eviction (+ automatic Cloud Turbo Copilot handoff) the moment any 3D game launches.
+        Memory estimates use each model’s header. Only idle chat and dictation helpers started by UCC can be stopped here. Other applications and active requests stay open.
       </div>
 
       <div class="grid-2" style="margin-bottom:10px;">
         <div class="setting-row">
           <div>
-            <div class="setting-label">Auto-Unload 100% Local AI VRAM When Any 3D Game Starts</div>
-            <div class="setting-hint">{{ vramGuard.lastNote || 'Calls llama-server /models/unload + Ollama keep_alive:0 automatically' }}</div>
+            <div class="setting-label">Stop idle UCC dictation when a game starts</div>
+            <div class="setting-hint">{{ vramGuard.lastNote || 'Applies to new launches after sign-in.' }}</div>
           </div>
           <label class="switch">
-            <input type="checkbox" :checked="cfg.autoUnloadAiVramOnGameLaunch !== false" @change="saveConfigPatch({ autoUnloadAiVramOnGameLaunch: $event.target.checked })" />
+            <input type="checkbox" :checked="!!cfg.autoUnloadAiVramOnGameLaunch" @change="saveConfigPatch({ autoUnloadAiVramOnGameLaunch: $event.target.checked })" />
             <span class="slider-tog"></span>
           </label>
         </div>
         <div class="setting-row">
           <div>
-            <div class="setting-label">Also Park <code>llama-server</code> Process on Game Launch</div>
-            <div class="setting-hint">Frees the final ~420 MB Vulkan driver context so games get 100.0% of VRAM</div>
+            <div class="setting-label">Also stop the idle UCC chat model</div>
+            <div class="setting-hint">Keeps the model open when AI Assistant allows local use while gaming.</div>
           </div>
           <label class="switch">
-            <input type="checkbox" :checked="cfg.fullStopLlamaSubprocessOnGameLaunch !== false" @change="saveConfigPatch({ fullStopLlamaSubprocessOnGameLaunch: $event.target.checked })" />
+            <input type="checkbox" :disabled="!cfg.autoUnloadAiVramOnGameLaunch" :checked="!!cfg.fullStopLlamaSubprocessOnGameLaunch" @change="saveConfigPatch({ fullStopLlamaSubprocessOnGameLaunch: $event.target.checked })" />
             <span class="slider-tog"></span>
           </label>
         </div>

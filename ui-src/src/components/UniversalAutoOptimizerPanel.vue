@@ -18,20 +18,20 @@ const customFolderName = ref('');
 
 const cfg = reactive({
   enabled: true,
-  autoOptimizeNewGamesOnScan: true,
-  preLaunchDllAndEngineHealer: true,
+  autoOptimizeNewGamesOnScan: false,
+  preLaunchDllAndEngineHealer: false,
   pinAllGamesToDiscreteGpu: true,
   highDpiOverrideLegacyX86: true,
   enable4GbLaaOnUnsignedX86: true,
   skipSteamBinariesForLaa: true,
   optimizeUnityGfxJobs: true,
-  autoUnpackDormantSfxFolders: true,
-  autoMonitorMaxRefreshOnHotplug: true,
-  autoAudioHijackGuardOnHotplug: true,
-  autoPeripheralRawInputOnHotplug: true,
+  autoUnpackDormantSfxFolders: false,
+  autoMonitorMaxRefreshOnHotplug: false,
+  autoAudioHijackGuardOnHotplug: false,
+  autoPeripheralRawInputOnHotplug: false,
   enforceHighPerfPowerAndUsbNoSleep: true,
   enforceRawMouseInput: true,
-  friendPcOsMutationsApproved: true,
+  friendPcOsMutationsApproved: false,
   laptopBatteryEcoAutopilot: true,
   bluetoothStereoMicGuardEnabled: true,
   allowControllerHeadphoneJack: false,
@@ -40,7 +40,7 @@ const cfg = reactive({
 
 const gamePolicies = [
   { key: 'autoOptimizeNewGamesOnScan', title: 'Auto-Optimize Newly Installed Games', desc: 'Automatically detects new Steam, Epic, GOG, Hydra & DRM-Free installs in the background.' },
-  { key: 'preLaunchDllAndEngineHealer', title: 'Pre-Launch Missing DLL & Corrupt Config Healer', desc: 'Heals missing PhysX/TBB/OpenAL/DX9 DLLs, quarantines 0-byte configs & mismatched proxy DLLs, and caps >4GB VRAM on 32-bit Rage games (<5 ms cached).' },
+  { key: 'preLaunchDllAndEngineHealer', title: 'Include DLL and game configuration repairs', desc: 'Use only in the file optimization pass. This can change game files or quarantine a corrupt configuration. The ordinary Play button skips these repairs.' },
   { key: 'pinAllGamesToDiscreteGpu', title: 'Pin Every Game to High-Performance dGPU', desc: 'Writes DirectX UserGpuPreferences GpuPreference=2 so no game ever lands on slow integrated graphics.' },
   { key: 'highDpiOverrideLegacyX86', title: '4K / High-DPI Scaling Protection (Classic 32-Bit)', desc: 'Applies ~ HIGHDPIAWARE on legacy 32-bit games lacking <dpiAware> manifests when Windows scaling > 100%.' },
   { key: 'enable4GbLaa' + 'OnUnsignedX86', title: '4 GB LargeAddressAware Upgrade (Unsigned x86 Classics)', desc: 'Upgrades unsigned non-SFX 32-bit classics from 2 GB -> 4 GB virtual RAM with .ucc_laa_bak backup & PE checksum recalculation.' },
@@ -61,7 +61,7 @@ const osPolicies = [
   { key: 'enforceHighPerfPowerAndUsbNoSleep', title: 'High-Performance Power Plan + PCIe/USB No-Sleep', desc: 'Activates High Performance power scheme with PCIe ASPM OFF and USB Selective Suspend Disabled (0) to prevent micro-dropouts.' },
   { key: 'laptopBatteryEcoAutopilot', title: 'Laptop Battery Eco-Autopilot (Auto-Pause High-Perf on Battery)', desc: 'On laptops running unplugged on battery power, preserves battery-saving OS power plans automatically and restores High Performance on AC charger.' },
   { key: 'enforceRawMouseInput', title: '1:1 Raw Mouse Input & Windows Game Mode (DVR OFF)', desc: 'Locks MouseSpeed=0 (zero OS acceleration curve), enables Windows Game Mode, and disables background GameDVR capture overhead.' },
-  { key: 'friendPcOsMutationsApproved', title: 'Approve OS Power & Mouse Changes on This PC', desc: 'On Friend PCs, keeps OS pointer precision & power plans untouched until approved here or via 1-Click Full Sweep.' },
+  { key: 'friendPcOsMutationsApproved', title: 'Allow Windows and device settings changes on this PC', desc: 'Enable the selected Windows power, input, display, GPU preference and audio policies on this PC. A one-time sweep cannot grant this permission.' },
   { key: 'offloadBgWebHelpersOnHybridGpu', title: 'Hybrid Multi-GPU Background VRAM Offload', desc: 'On PCs with both iGPU + dGPU, pins background web helpers (SteamWebHelper, Razer, Spotify, EpicWebHelper) to iGPU while keeping OBS Studio on dGPU.' }
 ];
 
@@ -167,10 +167,19 @@ async function toggleSessionRestore(nextVal) {
   }
 }
 
-async function triggerSessionRestoreNow() {
+async function triggerSessionRestoreNow(keep = false) {
+  const p = sessionRestore.value?.pending;
+  if (!p?.id) return;
+  const details = [p.title, p.note,
+    p.expectedScreen && ('Display · ' + p.expectedScreen + ' → ' + p.beforeScreen),
+    p.expectedGpu && ('UCC GPU preset · ' + p.expectedGpu + ' → ' + p.priorGpuProfile),
+    keep ? 'Current settings stay unchanged. Discard this recovery record?' :
+      'Only values still matching the recorded change are eligible. GPU labels describe the UCC preset. Check hardware readings separately.'
+  ].filter(Boolean);
+  if (!await askConfirm(details.join('\n'), keep ? 'Keep current settings?' : 'Review session recovery')) return;
   busyAction.value = 'session-restore';
   try {
-    const r = await api('/api/autotune/session-restore', { restoreNow: true });
+    const r = await api('/api/autotune/session-restore', { restoreNow: !keep, clear: keep, id: p.id });
     if (r?.state) sessionRestore.value = r.state;
     lastBanner.value = r?.message || 'Restored pre-session desktop rig state!';
     notify(lastBanner.value, !r?.ok);
@@ -191,6 +200,7 @@ async function saveConfigToggle() {
 }
 
 async function runWholePcHardwareAdmin() {
+  if(!await askConfirm({title:'Windows administrator approval',message:'Apply system-wide kernel, USB, network and pagefile preferences? Windows will request permission.'}))return;
   busyAction.value = 'hw-admin';
   try {
     notify('Applying Hardware-Adaptive Kernel, USB/NIC Zero-Sleep & Fastest-NVMe Pagefile rules (approve Windows UAC)...');
@@ -206,6 +216,8 @@ async function runWholePcHardwareAdmin() {
 }
 
 async function runMasterOptimize() {
+  const effects = gamePolicies.filter(p=>cfg[p.key]).map(p=>p.title);
+  if (!await askConfirm({title:'Review permanent changes',message:[cfg.friendPcOsMutationsApproved?'Windows power, display, audio and input policies may change.':'Windows and device policies will be skipped.', 'This can change files and registry preferences for all included games.', ...effects].join('\n')}))return;
   busyAction.value = 'run-all';
   confirmUndo.value = false;
   try {
@@ -214,7 +226,7 @@ async function runMasterOptimize() {
       includeOsAndPower: true,
       includeDevices: true,
       includeAllGames: true,
-      unpackDormantSfx: true
+      unpackDormantSfx: cfg.autoUnpackDormantSfxFolders
     });
     if (r?.status) applyStatusPayload(r.status);
     else await fetchStatus();
@@ -341,13 +353,14 @@ onMounted(fetchStatus);
           </div>
           <div v-if="sessionRestore" style="margin-top:8px;padding:7px 10px;border-radius:7px;background:var(--surface-subtle);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:11.5px;">
             <div>
-              <strong>Post-Session Rig State Auto-Restore:</strong>
+              <strong>Auto-restore · manual recipes</strong>
               <span class="badge" :class="sessionRestore.autoRestoreOnExit ? 'badge-emerald' : 'badge-amber'" style="margin-left:6px;">
-                {{ sessionRestore.autoRestoreOnExit ? 'Active on Game/Movie Exit' : 'Manual Only' }}
+                {{ sessionRestore.autoRestoreOnExit ? 'After confirmed exit' : 'Off' }}
               </span>
               <span v-if="sessionRestore.hasPendingSession" class="badge badge-cyan" style="margin-left:6px;">
-                Tracking: {{ sessionRestore.pending?.title || 'Active Session' }}
+                {{ sessionRestore.pending?.review ? 'Review' : 'Tracking' }} · {{ sessionRestore.pending?.title || 'Active Session' }}
               </span>
+              <div v-if="sessionRestore.pending?.note" style="margin-top:5px">{{sessionRestore.pending.note}}</div>
               <span v-else-if="sessionRestore.lastRestoredSummary" style="color:var(--text-muted);margin-left:6px;">
                 {{ sessionRestore.lastRestoredSummary }}
               </span>
@@ -357,13 +370,12 @@ onMounted(fetchStatus);
                 <input type="checkbox" :checked="!!sessionRestore.autoRestoreOnExit" @change="toggleSessionRestore($event.target.checked)" />
                 <span class="slider-tog"></span>
               </label>
-              <button v-if="sessionRestore.hasPendingSession" class="btn btn-sm btn-amber" :disabled="!!busyAction" @click="triggerSessionRestoreNow">
-                Restore Desktop Now
-              </button>
+              <button v-if="sessionRestore.pending?.recoverable" class="btn btn-sm btn-amber" :disabled="!!busyAction" @click="triggerSessionRestoreNow(false)">Review restoration</button>
+              <button v-if="sessionRestore.hasPendingSession" class="btn btn-sm" :disabled="!!busyAction" @click="triggerSessionRestoreNow(true)">Keep current settings</button>
             </div>
           </div>
           <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-            100% self-contained C# engine — works identically on your rig and every friend's PC (NVIDIA, AMD, Intel, laptops &amp; desktops) with automatic pre-launch healing, hotplug shields, granular toggles, and 1-click Undo backups.
+            Recovery checks the original display and UCC GPU preset. New manual changes are kept. Other driver, TV, audio, player and game file settings may persist. Review their backups in Undo.
           </div>
         </div>
         <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:700;cursor:pointer;">

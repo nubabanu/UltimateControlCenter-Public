@@ -125,7 +125,7 @@ function setBanner(text, isError = false, opts = {}) {
 
 function getMirrorCfg(id) {
   if (!mirrorConfigs.value[id]) {
-    mirrorConfigs.value[id] = { selected: false, gainPct: 100, muted: false, delayMs: 0 };
+    mirrorConfigs.value[id] = { selected:false,gainPct:100,muted:false,delayMs:0,downmixHeadroom:true,lfePct:35 };
   }
   return mirrorConfigs.value[id];
 }
@@ -215,7 +215,7 @@ async function loadAudio(syncForms = true) {
             selected: true,
             gainPct: t.gainPct ?? 100,
             muted: !!t.muted,
-            delayMs: t.delayMs ?? 0
+            delayMs: t.delayMs ?? 0, downmixHeadroom: t.downmixHeadroom!==false, lfePct: t.lfePct??35
           };
         }
       }
@@ -277,7 +277,7 @@ async function applyOutputGroup() {
         deviceNameHint: dev?.name || '',
         gainPct: Number(cfg.gainPct ?? 100),
         muted: !!cfg.muted,
-        delayMs: Number(cfg.delayMs ?? 0)
+        delayMs: Number(cfg.delayMs ?? 0), downmixHeadroom: cfg.downmixHeadroom!==false, lfePct:Number(cfg.lfePct??35)
       };
     });
 
@@ -459,7 +459,7 @@ async function saveCurrentAsScene() {
         deviceNameHint: dev?.name || '',
         gainPct: Number(cfg.gainPct ?? 100),
         muted: !!cfg.muted,
-        delayMs: Number(cfg.delayMs ?? 0)
+        delayMs: Number(cfg.delayMs ?? 0), downmixHeadroom: cfg.downmixHeadroom!==false, lfePct:Number(cfg.lfePct??35)
       };
     });
 
@@ -495,7 +495,7 @@ async function applyAudioScene(id) {
           selected: true,
           gainPct: t.gainPct ?? 100,
           muted: !!t.muted,
-          delayMs: t.delayMs ?? 0
+          delayMs: t.delayMs ?? 0, downmixHeadroom: t.downmixHeadroom!==false, lfePct: t.lfePct??35
         };
       }
     }
@@ -1144,6 +1144,13 @@ async function healKbDriver() {
         </div>
 
         <div class="grid-2" style="margin-bottom:10px;gap:10px;">
+          <label v-if="kbMedia.hasRazerKeyboard" class="setting-row">
+            <div>
+              <div class="setting-label">Start Razer AppEngine with UCC</div>
+              <div class="setting-hint">Only starts a missing helper. Keeps your Windows GPU and lighting choices.</div>
+            </div>
+            <input type="checkbox" :checked="!!kbMedia.config?.startKeyboardHelper" :disabled="kbMediaBusy" @change="updateKbMediaPatch({ startKeyboardHelper: $event.target.checked })" />
+          </label>
           <label class="setting-row" style="padding:5px 0;cursor:pointer;">
             <div>
               <div class="setting-label">Sync Volume Wheel Across Active Outputs</div>
@@ -1322,7 +1329,7 @@ async function healKbDriver() {
                 </label>
                 <div class="btn-row" style="gap:5px;">
                   <span v-if="activeTargetMap[d.id]" class="badge badge-emerald">
-                    {{ activeTargetMap[d.id].syncMode }} • {{ activeTargetMap[d.id].bufferedMs }}ms
+                    {{ activeTargetMap[d.id].syncMode }} • {{ activeTargetMap[d.id].bufferedMs }}ms · {{ activeTargetMap[d.id].signalPath }}
                   </span>
                   <span style="font-size:11px;color:var(--text-muted);">{{ d.channels }}ch {{ d.sampleRate }}Hz</span>
                   <button class="btn btn-sm btn-rose" :class="(getMirrorCfg(d.id).muted) ? 'tab-active' : 'tab-idle'" @click="getMirrorCfg(d.id).muted = !getMirrorCfg(d.id).muted; liveTweakTarget(d.id)">
@@ -1342,6 +1349,11 @@ async function healKbDriver() {
                 </div>
               </div>
 
+              <div v-if="getMirrorCfg(d.id).selected" class="setting-hint">
+                <label><input type="checkbox" v-model="getMirrorCfg(d.id).downmixHeadroom" /> Reserve headroom when folding channels</label>
+                <label> · LFE without a subwoofer channel <input type="range" min="0" max="100" step="5" v-model.number="getMirrorCfg(d.id).lfePct" /> {{getMirrorCfg(d.id).lfePct}}%</label>
+                <p>Apply the output group to rebuild the mix. Gain above 100% or disabling headroom can clip loud passages.</p>
+              </div>
               <div v-if="activeTargetMap[d.id]" class="bar-track" style="height:4px;margin-top:6px;">
                 <div class="bar-fill emerald" :style="{ width: Math.min(100, activeTargetMap[d.id].peakPct || 0) + '%' }"></div>
               </div>

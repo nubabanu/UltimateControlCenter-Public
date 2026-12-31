@@ -62,29 +62,38 @@ watch(() => store.collectionModal.open, async (open) => {
 });
 
 function isInCollection(col) {
-  if (!item.value) return false;
-  return (col.items || []).some(
-    x => x.domain === domain.value && x.itemId === String(item.value.itemId)
-  );
+  const selected = item.value;
+  if (!selected) return false;
+  return (col.items || []).some(x => x.domain === domain.value && (
+    selected.experienceKey && x.experienceKey
+      ? x.experienceKey === selected.experienceKey
+      : x.itemId === String(selected.itemId)
+  ));
+}
+
+function itemRequest(selected) {
+  return {
+    domain: domain.value,
+    itemId: String(selected.itemId),
+    experienceKey: selected.experienceKey || '',
+    title: selected.title || '',
+    subtitle: selected.subtitle || '',
+    coverUrl: selected.coverUrl || '',
+    source: selected.source || domain.value,
+    queryOrPath: selected.queryOrPath || '',
+    trackIndex: selected.trackIndex ?? -1,
+    durationSec: selected.durationSec ?? 0
+  };
 }
 
 async function toggleCollection(col) {
-  if (!item.value) return;
+  if (!item.value || busy.value) return;
   busy.value = true;
   try {
-    const inCol = isInCollection(col);
     const r = await api('/api/collections/item', {
+      ...itemRequest(item.value),
       collectionId: col.id,
-      action: inCol ? 'remove' : 'add',
-      domain: domain.value,
-      itemId: String(item.value.itemId),
-      title: item.value.title || '',
-      subtitle: item.value.subtitle || '',
-      coverUrl: item.value.coverUrl || '',
-      source: item.value.source || domain.value,
-      queryOrPath: item.value.queryOrPath || '',
-      trackIndex: item.value.trackIndex ?? -1,
-      durationSec: item.value.durationSec ?? 0
+      action: isInCollection(col) ? 'remove' : 'add'
     });
     notify(r.message, !r.ok);
     await loadCollections();
@@ -97,37 +106,32 @@ async function toggleCollection(col) {
 
 async function createAndAddCollection() {
   const name = newColName.value.trim();
-  if (!name || !item.value) return;
+  const selected = item.value;
+  if (!name || !selected || busy.value) return;
+  const entry = itemRequest(selected);
   busy.value = true;
   try {
     const cr = await api('/api/collections/save', {
       name,
-      domain: domain.value,
+      domain: entry.domain,
       color: newColColor.value,
       description: newColDesc.value.trim(),
-      coverUrl: item.value.coverUrl || ''
+      coverUrl: entry.coverUrl
     });
-    if (cr?.ok && cr.collection?.id) {
-      await api('/api/collections/item', {
-        collectionId: cr.collection.id,
-        action: 'add',
-        domain: domain.value,
-        itemId: String(item.value.itemId),
-        title: item.value.title || '',
-        subtitle: item.value.subtitle || '',
-        coverUrl: item.value.coverUrl || '',
-        source: item.value.source || domain.value,
-        queryOrPath: item.value.queryOrPath || '',
-        trackIndex: item.value.trackIndex ?? -1,
-        durationSec: item.value.durationSec ?? 0
-      });
-      notify(`Created '${name}' and added '${item.value.title}'!`);
+    if (!cr?.ok || !cr.collection?.id) {
+      notify(cr?.message || 'Could not create collection.', true);
+      return;
+    }
+    const added = await api('/api/collections/item', {
+      ...entry, collectionId: cr.collection.id, action: 'add'
+    }).catch(err => ({ ok: false, message: err?.message }));
+    if (added?.ok) notify(`Created '${name}' and added '${entry.title}'.`);
+    else notify(`Created '${name}', but could not add '${entry.title}'. ${added?.message || 'Try adding it again.'}`, true);
+    if (item.value === selected && newColName.value.trim() === name) {
       newColName.value = '';
       newColDesc.value = '';
-      await loadCollections();
-    } else {
-      notify(cr?.message || 'Could not create collection.', true);
     }
+    await loadCollections();
   } catch (err) {
     notify(err?.message || 'Could not create collection.', true);
   } finally {

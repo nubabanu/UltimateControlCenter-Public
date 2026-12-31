@@ -1,10 +1,21 @@
 <script setup>
+import { translatePhrase as tr } from '../composables/useI18n';
+async function locateCompanion(){
+  checkingCompanion.value=true;
+  try {
+    const data=await api('/api/experience',{kind:'game',action:'companions'});
+    if(data?.ok)installedCompanion.value=data.tool;
+    else notify(tr('Inspection stopped'),'warning');
+  }finally{checkingCompanion.value=false;}
+}
+function showExperience(){window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:'game',tab:3}}));}
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { api, notify, openExternalUrl } from '../stores/appStore';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import { askConfirm } from '../composables/useConfirm';
 import BreezeIcon from './BreezeIcon.vue';
 
+const installedCompanion=ref(null), checkingCompanion=ref(false);
 const state = ref(null);
 const loading = ref(false);
 const configBusyId = ref('');
@@ -12,6 +23,11 @@ const autoConfigAllBusy = ref(false);
 const selectedToolIds = ref([]);
 const job = ref({ running: false, currentId: '', currentTool: '', completed: 0, total: 0, logs: [], results: [] });
 let pollTimer = null;
+let generation = 0;
+const checkingApproval = ref(false);
+const wingetOK = computed(() => !loading.value && state.value?.scanStatus === 'ok');
+const canUpgrade = computed(() => wingetOK.value ? (state.value.items || []).filter(t => t.installed && t.updateAvailable &&
+  t.wingetId && t.installedVersion && t.availableVersion && !t.isRunning && t.installMethod === 'winget') : []);
 
 function stopPolling() {
   if (pollTimer) {
@@ -31,11 +47,10 @@ function startPolling() {
         if (wasRunning && !r.job.running) {
           stopPolling();
           await loadState(true);
-          const okCnt = (r.job.results || []).filter(x => x.ok).length;
-          const failCnt = (r.job.results || []).length - okCnt;
-          notify(failCnt === 0
-            ? `Setup complete! ${okCnt} tool(s) ready & pc-profile.json refreshed.`
-            : `Setup finished: ${okCnt} succeeded, ${failCnt} failed (see log below).`, failCnt > 0);
+          const results = r.job.results || [];
+          const confirmed = results.filter(x => x.ok && !x.pending && x.verified !== false && x.status !== 'pending').length;
+          const pending = results.filter(x => x.pending || x.status === 'pending' || x.verified === false).length;
+          notify(`Setup results · ${confirmed} confirmed · ${pending} pending · ${results.length - confirmed - pending} failed`, confirmed < results.length);
         }
       }
     } catch {}
@@ -43,9 +58,12 @@ function startPolling() {
 }
 
 async function loadState(forceRefresh = false) {
+  const current = ++generation;
   loading.value = true;
   try {
     const r = await api(forceRefresh ? '/api/setup/companions?refresh=1' : '/api/setup/companions');
+    if (generation !== current) return;
+    if (!r?.ok) throw new Error('Scan unavailable');
     if (r?.ok) {
       state.value = r;
       if (r.job) {
@@ -54,9 +72,11 @@ async function loadState(forceRefresh = false) {
       }
     }
   } catch {
+    if (generation !== current) return;
+    state.value = { ...(state.value || {}), scanStatus: 'failed', updatesAvailableCount: 0, message: 'Scan failed. Rescan to update.' };
     notify('Could not scan companion tools.', true);
   } finally {
-    loading.value = false;
+    if (generation === current) loading.value = false;
   }
 }
 
@@ -70,7 +90,9 @@ async function installTool(item) {
 }
 
 async function installAllMissing() {
-  const r = await api('/api/setup/install-all', {});
+  const missing = (state.value?.items || []).filter(x => !x.installed);
+  if (!missing.length || !(await askConfirm(missing.map(x => x.name).join('\n'), 'Install these missing tools?'))) return;
+  const r = await api('/api/setup/install-batch', { ids: missing.map(x => x.id) });
   notify(r?.message || 'Install queue started.', !r?.ok);
   if (r?.started) {
     job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
@@ -96,12 +118,23 @@ async function installBatchIds(ids) {
 }
 
 async function updateInstalledTools(ids = []) {
-  const r = await api('/api/setup/update-installed', ids.length ? { ids } : {});
-  notify(r?.message || 'Update queue started.', !r?.ok);
-  if (r?.started) {
-    job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
-    startPolling();
-  }
+  if (checkingApproval.value || job.value.running || !wingetOK.value) return;
+  const current = generation;
+  const selected = canUpgrade.value.filter(t => !ids.length || ids.includes(t.id));
+  const approved = selected.map(t => ({ id: t.id, packageId: t.wingetId, installed: t.installedVersion, offered: t.availableVersion, exePath: t.exePath, observedExeVersion: t.observedExeVersion }));
+  if (!approved.length) return;
+  checkingApproval.value = true;
+  try {
+    const list = selected.map(t => `${t.name} · ${t.wingetId} · ${t.installedVersion} → ${t.availableVersion}\nUCC file · ${t.exePath || 'unavailable'} · ${t.observedExeVersion || 'version unknown'}`).join('\n');
+    if (!(await askConfirm(`${list}\n\nWinGet will check each version again and skip open tools. UCC will leave your tool settings alone.`, 'Review companion updates'))) return;
+    if (current !== generation || !wingetOK.value) return;
+    const r = await api('/api/setup/update-installed', { approved });
+    notify(r?.message || 'Check update details.', !r?.ok);
+    if (r?.started) {
+      job.value = { ...job.value, running: true, completed: 0, total: r.count || 1 };
+      startPolling();
+    }
+  } finally { checkingApproval.value = false; }
 }
 
 async function uninstallTool(item) {
@@ -117,6 +150,11 @@ async function uninstallTool(item) {
 }
 
 async function installStarterPack(pack) {
+  if (!pack.missingCount) {
+    await loadState(true);
+    notify('Review each installed tool below. No settings changed.');
+    return;
+  }
   const r = await api('/api/setup/install-pack', { packId: pack.id });
   notify(r?.message || `Starting ${pack.name}…`, !r?.ok);
   if (r?.started) {
@@ -128,6 +166,15 @@ async function installStarterPack(pack) {
 }
 
 async function configureTool(item) {
+  const impact = {
+    eqapo: 'Open the Equalizer APO Device Selector. Windows may ask for permission. UCC grants no file permissions. Only enable the playback or recording devices you choose.',
+    mpv: 'Check the player configuration, shaders and display settings. Existing edits may be kept.',
+    qbittorrent: 'Restart qBittorrent and enable its local Web UI. Active transfers may pause.',
+    rtss: 'Open RTSS to supply frame data.',
+    hwinfo: 'Set SharedMemorySupport to 1 for the current Windows user. Restart sensors manually if needed.',
+    ludusavi: 'Create a vault configuration if missing. Existing custom backup paths stay in place.'
+  };
+  if (!(await askConfirm(impact[item.id] || item.configStatus || 'This action may change local settings.', `Configure ${item.name}`))) return;
   configBusyId.value = item.id;
   try {
     const r = await api('/api/setup/configure', { id: item.configAction || item.id });
@@ -139,10 +186,11 @@ async function configureTool(item) {
 }
 
 async function autoConfigureAllInstalled() {
+  if (!(await askConfirm('Check mpv settings, restart qBittorrent with its Web UI, create missing Ludusavi settings, enable the HWiNFO shared memory preference and open RTSS where installed. You can also configure each tool separately.', 'Review companion configuration'))) return;
   autoConfigAllBusy.value = true;
   try {
     const r = await api('/api/setup/auto-configure-all', {});
-    notify(r?.message || 'Auto-configured all installed tools!', !r?.ok);
+    notify([r?.message, ...(r?.details || [])].filter(Boolean).join('\n') || 'No result returned.', !r?.ok);
     await loadState();
   } finally {
     autoConfigAllBusy.value = false;
@@ -207,6 +255,19 @@ onUnmounted(() => {
 <template>
   <div class="card accent-cyan" style="margin-bottom:16px;">
     <div class="card-title">
+      <span>CreamInstaller · CreamAPI</span>
+      <span class="badge">{{tr('Read-only inspection')}}</span>
+      <div class="btn-row">
+        <button class="btn" :disabled="checkingCompanion" @click="locateCompanion">{{tr(checkingCompanion?'Checking…':'Check installation')}}</button>
+        <button class="btn btn-cyan" @click="showExperience">{{tr('Inspect game library')}}</button>
+      </div>
+    </div>
+    <p v-if="installedCompanion&&!installedCompanion.installed">{{tr('No installation found in standard folders or checked drive roots.')}}</p>
+    <p v-for="entry in installedCompanion?.locations||[]" :key="entry.fullName">{{entry.fullName}} · {{entry.version||tr('Version unknown')}}</p>
+    <p>{{tr('Review local files and possible conflicts. Verify DLC in your official launcher.')}}</p>
+  </div>
+  <div class="card accent-cyan" style="margin-bottom:16px;">
+    <div class="card-title">
       <span>Companion Setup Hub (Auto-Installer &amp; Quick Launcher)</span>
       <div class="btn-row" style="gap:6px;">
         <span v-if="state" class="badge" :class="state.installedCount === state.totalCount ? 'badge-emerald' : 'badge-cyan'">
@@ -232,21 +293,11 @@ onUnmounted(() => {
         >
           Install Selected ({{ selectedToolIds.length }})
         </button>
-        <button
-          v-if="state && (state.updatesAvailableCount || 0) > 0"
-          class="btn btn-sm btn-indigo"
-          :disabled="job.running"
-          @click="updateInstalledTools([])"
-          title="Runs winget upgrade on all outdated companion tools"
-        >
-          Update Outdated ({{ state.updatesAvailableCount }})
+        <button v-if="canUpgrade.length" class="btn btn-sm btn-indigo" :disabled="job.running || checkingApproval" @click="updateInstalledTools([])">
+          Update Outdated ({{ canUpgrade.length }})
         </button>
-        <span
-          v-else-if="state && state.installedCount > 0"
-          class="badge badge-emerald"
-          title="Verified against WinGet — 0 pending companion updates"
-        >
-          All Up to Date ✓
+        <span v-if="state && !loading" class="badge" :class="wingetOK ? 'badge-cyan' : 'badge-amber'" :title="state.message || ''">
+          {{ wingetOK ? (state.updatesAvailableCount || 0) + ' available via WinGet' : 'WinGet unavailable · ' + (state.scanStatus || 'unknown') }}
         </span>
         <button
           v-if="state && state.missingCount > 0"
@@ -303,7 +354,7 @@ onUnmounted(() => {
             style="padding:2px 8px;font-size:10.8px;"
             @click="installStarterPack(pack)"
           >
-            {{ pack.missingCount > 0 ? `1-Click Install (${pack.missingCount})` : (pack.needsConfigCount > 0 ? `Auto-Config (${pack.needsConfigCount})` : 'Ready ✓ Sync') }}
+            {{ pack.missingCount > 0 ? `1-Click Install (${pack.missingCount})` : (pack.needsConfigCount > 0 ? 'Review tools below' : 'Installed') }}
           </button>
         </div>
       </div>
@@ -360,7 +411,9 @@ onUnmounted(() => {
                 <div class="setup-name">
                   <span>{{ item.name }}</span>
                   <span v-if="item.installed && item.installedVersion && !item.updateAvailable" class="badge badge-cyan" style="font-size:9.8px;padding:1px 5px;">v{{ item.installedVersion.replace(/^v/i, '') }}</span>
-                  <span v-if="item.installed && item.updateAvailable" class="badge badge-gold" style="font-size:9.8px;padding:1px 6px;">
+                  <span v-if="item.installed && item.isRunning" class="badge badge-amber">Open · skipped</span>
+                  <span v-if="item.observedExeVersion && item.observedExeVersion !== item.installedVersion" class="badge badge-cyan">Executable · {{ item.observedExeVersion }}</span>
+                  <span v-if="wingetOK && item.installed && item.updateAvailable" class="badge badge-gold" style="font-size:9.8px;padding:1px 6px;">
                     v{{ (item.installedVersion || '?').replace(/^v/i, '') }} → v{{ (item.availableVersion || 'New').replace(/^v/i, '') }}
                   </span>
                   <span v-if="item.installed && item.configured" class="badge badge-emerald" style="font-size:10px;padding:1px 6px;">{{ item.configStatus || 'Installed' }}</span>
@@ -392,7 +445,7 @@ onUnmounted(() => {
                     {{ configBusyId === item.id ? '…' : (item.configured ? 'Re-Cfg' : 'Configure') }}
                   </button>
                   <button
-                    v-if="item.updateAvailable"
+                    v-if="canUpgrade.some(t => t.id === item.id)"
                     class="btn btn-sm btn-indigo"
                     style="padding:3px 8px;font-size:10.5px;"
                     :disabled="job.running"

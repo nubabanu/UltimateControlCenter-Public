@@ -188,7 +188,7 @@ async function confirmDeleteFile() {
       if (r?.ok) await loadFilms(true, false);
     } else if (it.domain === 'game') {
       if (it.steamAppId) {
-        r = await api('/api/intelligence/cleanup', { kind: 'steamUninstall', steamAppId: String(it.steamAppId), backupFirst: true });
+        r = await api('/api/intelligence/cleanup', { kind: 'steamUninstall', dir: it.installDir, steamAppId: String(it.steamAppId), backupFirst: true });
       } else if (it.installDir) {
         r = await api('/api/intelligence/cleanup', { kind: 'recycleGameFolder', dir: it.installDir });
       }
@@ -399,31 +399,30 @@ async function launchContinue(it) {
 async function playMusicItem(it) {
   try {
     if (it.source === 'ost' && (it.albumId || it.id)) {
-      await playOstAlbum(it.albumId || it.id, it.trackIndex || 0);
-      notify(`Playing OST: ${it.title}`);
+      if(await playOstAlbum(it.albumId || it.id, it.trackIndex || 0, it.experienceKey || '', it.albumId ? it.title : ''))
+        notify('Playing ' + it.title);
       return;
     }
     if (it.source === 'local') {
       const allLocal = store.universalMusicLibrary?.tracks || [];
-      const albTracks = it.album
-        ? allLocal.filter(t => (t.album || '').toLowerCase() === it.album.toLowerCase())
-        : [];
-      const chosen = allLocal.find(t => t.id === (it.trackId || it.id)) || {
-        id: it.trackId || it.id,
-        itemId: it.trackId || it.id,
+      const match = allLocal.find(t => it.experienceKey ? it.experienceKey===t.experienceKey : t.id===(it.trackId||it.id));
+      const chosen = match || {
+        id: it.experienceKey || it.trackId || it.id,
+        itemId: it.experienceKey || it.trackId || it.id,
+        experienceKey: it.experienceKey || '',
         title: it.title,
         artist: it.artist || '',
         album: it.album || 'Offline Library',
         format: it.format || 'LOCAL',
         source: 'local'
       };
-      playUniversalTrack(chosen, albTracks.length ? albTracks : [chosen], {
-        id: it.album || chosen.id,
+      const album = match?.editionKey ? allLocal.filter(t=>t.editionKey===match.editionKey) : [chosen];
+      if(await playUniversalTrack(chosen, album, {
+        id: chosen.editionKey || chosen.id,
         gameName: it.artist || 'Offline Library',
         albumTitle: it.album || it.title,
         primaryFormat: it.format || 'LOCAL'
-      });
-      notify(`Playing local audio: ${it.title}`);
+      })) notify('Playing ' + it.title);
       return;
     }
     playUniversalTrack({
@@ -763,7 +762,7 @@ function shortDate(lbl) {
               <div class="qh-rec-why" :title="r.why">{{ r.why }}</div>
             </div>
             <div style="display:flex;gap:4px;flex-shrink:0;">
-              <button class="btn btn-sm btn-emerald" title="Auto-Tune &amp; Play" @click="launchRec(r)">
+              <button class="btn btn-sm btn-emerald" title="Play" @click="launchRec(r)">
                 <BreezeIcon name="play" :size="11" />
               </button>
               <button class="btn btn-sm btn-purple" title="Not interested (skip &amp; train taste weights)" @click="skipRecommendation(r)">
@@ -814,7 +813,7 @@ function shortDate(lbl) {
               <div class="qh-rec-why" :title="r.why">{{ r.why }}</div>
             </div>
             <div style="display:flex;gap:4px;flex-shrink:0;">
-              <button class="btn btn-sm btn-gold" :title="r.domain === 'tv' ? 'Play / Open Show' : 'Auto-Tune &amp; Watch'" @click="launchRec(r)">
+              <button class="btn btn-sm btn-gold" :title="r.domain === 'tv' ? 'Play / Open Show' : 'Watch'" @click="launchRec(r)">
                 <BreezeIcon name="play" :size="11" />
               </button>
               <button class="btn btn-sm btn-purple" title="Not interested (skip &amp; train taste weights)" @click="skipRecommendation(r)">

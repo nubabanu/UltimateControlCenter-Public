@@ -56,8 +56,11 @@ async function probeBackupKv() {
 }
 
 const emit = defineEmits(['joined']);
+const props=defineProps({changeRoom:Function});
+function changing(action){return props.changeRoom?props.changeRoom(action):action();}
 
-async function connectRoom() {
+function connectRoom(){return changing(connectRoomNow);}
+async function connectRoomNow() {
   busy.value = true;
   try {
     const rawCode = joinCode.value.trim();
@@ -81,7 +84,8 @@ async function connectRoom() {
   } finally { busy.value = false; }
 }
 
-async function disconnectRoom() {
+function disconnectRoom(){return changing(disconnectRoomNow);}
+async function disconnectRoomNow() {
   const r = await api('/api/ecosystem/cloud-party/disconnect', {});
   if (r?.status) state.value = r.status;
   notify(r?.message || 'Disconnected.');

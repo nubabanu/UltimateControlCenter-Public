@@ -31,7 +31,7 @@ const STEP_TYPES = [
   { id: 'run_script', label: 'Execute PowerShell Command', placeholder: 'PowerShell one-liner' }
 ];
 
-const isOwnerRig = computed(() => store.dash?.profile?.isOwnerRig !== false);
+const isOwnerRig = computed(() => store.dash?.profile?.isOwnerRig === true);
 const oledUiActive = computed(() => store.customization ? store.customization.oledUiActive !== false : true);
 const visibleOccasions = computed(() => (store.occasions || []).filter(o => showHiddenScenes.value || !o.hidden));
 const hiddenSceneCount = computed(() => (store.occasions || []).filter(o => o.hidden).length);
@@ -43,28 +43,17 @@ const customUtilityButtons = computed(() => {
 });
 
 const gpuProfileLabel = computed(() => {
-  const p = store.dash?.gpu?.profile;
-  if (!isOwnerRig.value) return p === 'Tuned' ? 'Tuned OC' : (p === 'Quiet' ? 'Quiet Mode' : 'Stock');
-  return p === 'Tuned' ? '347W Max OC' : (p === 'Quiet' ? '260W Quiet' : 'Stock');
+  const name=store.dash?.gpu?.profile;
+  return !name || name==='Unconfirmed'?'Profile unknown':'Requested '+name;
 });
-
 const gpuTel = computed(() => store.dash?.gpu?.telemetry);
-
 const displaySummary = computed(() => {
-  const d = store.dash?.display;
-  if (!d) return { mode: 'Detecting…', nits: isOwnerRig.value ? '1200 nits' : 'HDR Auto', sub: isOwnerRig.value ? 'Dual-OLED Ready' : 'Display Ready', pct: 50 };
-  const is480 = d.hz >= 360;
-  const isTv = String(d.activeTarget || '').toLowerCase().includes('tv');
-  const nits = isOwnerRig.value ? (isTv ? '800 nits' : (is480 ? '500 nits' : '1200 nits')) : (d.hdrOn ? 'HDR ON' : 'SDR');
-  const pct = isTv ? 50 : (is480 ? 100 : 80);
-  return { mode: `${d.width}×${d.height} @ ${d.hz}Hz`, nits, sub: `${d.activeTarget} • ${isOwnerRig.value ? 'HDR Peak ' + nits : nits}`, pct };
-});
-
-const gpuPowerPct = computed(() => {
-  const p = store.dash?.gpu?.profile;
-  if (p === 'Tuned') return 92;
-  if (p === 'Quiet') return 62;
-  return 78;
+  const d=store.dash?.display;
+  return {
+    mode:d?.width && d?.height && d?.hz ? [d.width,'×',d.height,' @ ',d.hz,' Hz'].join(''):'Reading display…',
+    nits:typeof d?.hdrOn==='boolean'?(d.hdrOn?'HDR on':'SDR'):'HDR unknown',
+    sub:d?.activeTarget||'Primary display'
+  };
 });
 
 function pickGameArt(pattern) {
@@ -136,8 +125,7 @@ async function approveCurrentGpuDriver() {
 }
 
 function toggleGameMode() {
-  const on = !!store.dash?.flags?.gameModeActive;
-  sysToggle('gameMode', { enable: !on });
+  sysToggle('gameMode', {});
 }
 
 function openOccCustomizer(occ) {
@@ -154,9 +142,7 @@ function openCreateNewScene() {
     description: 'Custom 1-click display, audio, GPU & launcher preset.',
     targetTab: 'tab-overview',
     hidden: false,
-    steps: [
-      { id: 'step_' + Date.now(), label: 'Apply Tuned GPU Profile', enabled: true, stepType: 'gpu_profile', paramValue: 'Tuned' }
-    ]
+    steps: []
   };
 }
 
@@ -228,6 +214,9 @@ async function unhideAllScenes() {
 
 async function testSingleStep(step) {
   if (!editingOcc.value || !step?.id) return;
+  const saved=store.occasions.find(x=>x.id===editingOcc.value.id)?.steps?.find(x=>x.id===step.id);
+  if(!saved || saved.paramValue!==step.paramValue || saved.stepType!==step.stepType) { notify('Save your changes before testing this step.',true); return; }
+  if(!await askConfirm('Apply this saved step now?\\n'+[saved.label,saved.stepType||saved.id,saved.paramValue].filter(Boolean).join(' · ')))return;
   notify(`Testing step: ${step.label}...`);
   const r = await api('/api/occasions/run-step', { id: editingOcc.value.id, stepId: step.id });
   notify(r?.message || 'Step executed.', !r?.ok);
@@ -278,7 +267,7 @@ async function mediaAct(action) {
         <button class="btn btn-purple" @click="store.omniboxOpen = true">Describe What You Want (Ctrl+K)</button>
         <button class="btn btn-cyan" @click="sysToggle('hdrScreenshot')">4K HDR→SDR Shot (Ctrl+Alt+P)</button>
         <button class="btn btn-emerald" @click="toggleGameMode">
-          {{ store.dash?.flags?.gameModeActive ? 'Game Mode ON (Restore)' : 'Engage Game Mode' }}
+          Windows Game Mode settings
         </button>
       </div>
     </div>
@@ -293,18 +282,16 @@ async function mediaAct(action) {
           <span class="badge badge-gold">{{ displaySummary.nits }}</span>
         </div>
         <div class="hw-strip-val">{{ displaySummary.mode }}</div>
-        <div class="bar-track"><div class="bar-fill" :style="{ width: displaySummary.pct + '%' }"></div></div>
         <div class="hw-strip-sub">{{ displaySummary.sub }}</div>
       </div>
 
       <div class="hw-strip-tile" style="border-left:3px solid var(--copper);">
         <div class="hw-strip-head">
-          <span>GPU Silicon Profile</span>
+          <span>GPU settings</span>
           <span class="badge badge-copper">{{ gpuProfileLabel }}</span>
         </div>
-        <div class="hw-strip-val">{{ gpuTel?.ok ? `${gpuTel.maxClockMHz} MHz @ ${gpuTel.voltageMv} mV` : store.dash?.gpu?.name || 'Primary GPU' }}</div>
-        <div class="bar-track"><div class="bar-fill copper" :style="{ width: gpuPowerPct + '%' }"></div></div>
-        <div class="hw-strip-sub">{{ gpuTel?.ok ? `VRAM ${gpuTel.vramMHz} MHz • Power ${gpuTel.powerPercent >= 0 ? '+' : ''}${gpuTel.powerPercent}% • Zero-RPM ${gpuTel.zeroRpm ? 'ON' : 'OFF'}` : 'Ready for High-Refresh Gaming' }}</div>
+        <div class="hw-strip-val">{{ gpuTel?.ok ? `Limit ${gpuTel.maxClockMHz} MHz @ ${gpuTel.voltageMv} mV` : store.dash?.gpu?.name || 'Primary GPU' }}</div>
+        <div class="hw-strip-sub">{{ gpuTel?.ok ? `VRAM ${gpuTel.vramMHz} MHz • Power ${gpuTel.powerPercent >= 0 ? '+' : ''}${gpuTel.powerPercent}% • Zero-RPM ${gpuTel.zeroRpm ? 'ON' : 'OFF'}` : 'No current tuning data' }}</div>
       </div>
 
       <div class="hw-strip-tile" style="border-left:3px solid var(--emerald);cursor:pointer;" @click="navigateToFeature({ tab: 'tab-manual', subTab: 'directory' })">
@@ -312,9 +299,8 @@ async function mediaAct(action) {
           <span>Library &amp; Native Engine</span>
           <span class="badge badge-emerald">Native C# Active</span>
         </div>
-        <div class="hw-strip-val">{{ store.games.length }} Games • {{ store.films.length }} Films</div>
-        <div class="bar-track"><div class="bar-fill emerald" style="width:100%;"></div></div>
-        <div class="hw-strip-sub">{{ store.musicOverview?.ostLibrary?.albumCount ?? 0 }} OST Albums • {{ TOOLS_CATALOG.length }} Built-In Tools (Click for Guide)</div>
+        <div class="hw-strip-val">{{ store.gameCatalogReady||store.games.length?store.games.length:'…' }} Games • {{ store.filmCatalogReady||store.films.length?store.films.length:'…' }} Films</div>
+        <div class="hw-strip-sub">{{ store.musicOverview?.ostLibrary?.albumCount ?? '…' }} OST Albums • {{ TOOLS_CATALOG.length }} Built-In Tools (Click for Guide)</div>
       </div>
     </div>
 
@@ -340,7 +326,7 @@ async function mediaAct(action) {
         </div>
         <div class="hero-card-desc">{{ o.description }}</div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;font-size:11px;color:var(--text-muted);">
-          <span>{{ (o.steps || []).filter(s => s.enabled).length }}/{{ (o.steps || []).length }} automated steps</span>
+          <span>{{ (o.steps || []).filter(s => s.enabled).length }}/{{ (o.steps || []).length }} enabled steps</span>
           <button class="btn btn-sm btn-cyan" style="padding:2px 8px;font-size:10.5px;" @click.stop="openOccCustomizer(o)">
             <BreezeIcon name="edit" :size="11" /> Edit Scene
           </button>
@@ -352,12 +338,12 @@ async function mediaAct(action) {
       <!-- GPU Silicon Deck + Local AI Copilot -->
       <div class="card accent-copper">
         <div class="card-title">
-          <span>{{ store.dash?.gpu?.name || 'Primary GPU' }} Silicon Deck</span>
+          <span>{{ store.dash?.gpu?.name || 'Primary GPU' }} settings</span>
           <span class="badge badge-copper">{{ gpuProfileLabel }}</span>
         </div>
         <div class="card-sub">
           <template v-if="gpuTel && gpuTel.ok">
-            Core: {{ gpuTel.minClockMHz }}–{{ gpuTel.maxClockMHz }} MHz @ {{ gpuTel.voltageMv }} mV • VRAM: {{ gpuTel.vramMHz }} MHz • Power: {{ gpuTel.powerPercent >= 0 ? '+' : '' }}{{ gpuTel.powerPercent }}% • Zero-RPM: {{ gpuTel.zeroRpm ? 'ON' : 'OFF' }}
+            Driver limits · {{ gpuTel.minClockMHz }}–{{ gpuTel.maxClockMHz }} MHz @ {{ gpuTel.voltageMv }} mV • VRAM: {{ gpuTel.vramMHz }} MHz • Power: {{ gpuTel.powerPercent >= 0 ? '+' : '' }}{{ gpuTel.powerPercent }}% • Zero-RPM: {{ gpuTel.zeroRpm ? 'ON' : 'OFF' }}
           </template>
           <template v-else>Live vendor GPU profile control (AMD ADL2 Overdrive8 &amp; NVIDIA nvidia-smi power envelopes).</template>
         </div>
@@ -376,16 +362,15 @@ async function mediaAct(action) {
             <button class="btn btn-sm btn-cyan" @click="approveCurrentGpuDriver">Approve Current Driver</button>
           </div>
         </div>
-        <div v-if="gpuTel?.fanCurve" style="font-size:12px;color:var(--text-muted);">Validated Quiet Fan Curve: {{ gpuTel.fanCurve }}</div>
+        <div v-if="gpuTel?.fanCurve" style="font-size:12px;color:var(--text-muted);">Reported fan curve {{ gpuTel.fanCurve }}</div>
         <div class="explain-box">
-          <strong class="pro">Pros:</strong> Tuned boosts higher &amp; cooler under load; Quiet reduces heat/fan noise while preserving ~95%+ frame pacing.
-          <strong class="con">Safety:</strong> Every profile is non-destructive and reversible with 1 click to Stock.
+          Driver limits describe the requested tuning range. Compare frame times and temperatures under load before choosing a profile.
         </div>
 
         <div style="border-top:1px solid var(--border);padding-top:12px;margin-top:12px;">
           <div class="card-title" style="margin-bottom:6px;">
             <span>AI Copilot — Local CUDA / Vulkan / OpenAI Concierge (:18080)</span>
-            <span class="badge badge-purple">0 MB Idle VRAM • {{ store.aiToolCount || 40 }} Tools</span>
+            <span class="badge badge-purple">{{ store.aiToolCount || '—' }} tools</span>
           </div>
           <div style="font-size:11.6px;color:var(--text-muted);margin-bottom:8px;">
             Unified AI brain grounded on your real games, movies, OSTs, duplicates &amp; live hardware telemetry — every change waits for your <strong>Accept &amp; Run</strong> click.
