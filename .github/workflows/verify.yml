@@ -1,0 +1,51 @@
+name: Verify Standard Edition
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: npm ci
+        working-directory: ui-src
+      - run: npm run lint
+        working-directory: ui-src
+      - run: npm run build
+        working-directory: ui-src
+      - run: npm ci
+        working-directory: cloud-relay
+      - run: npm test
+        working-directory: cloud-relay
+      - name: Run .NET tests
+        run: dotnet test --project tests/UltimateControlCenter.Tests -c Release --filter-not-method "*LiveHardware_*"
+      - name: Publish for Windows x64
+        run: dotnet publish src/UltimateControlCenter.csproj -c Release -r win-x64 --self-contained true -p:DebugType=none -p:DebugSymbols=false -o dist
+      - name: Check the published edition
+        run: ./scripts/Test-ReleasePurity.ps1 -PublishedDir ./dist
+      - name: Test the packaged interface in Edge
+        working-directory: ui-src
+        env:
+          PW_CHANNEL: msedge
+        run: |
+          $env:UCC_E2E_EXE_PATH = (Resolve-Path ../dist/UltimateControlCenter.exe).Path
+          npm run test:e2e
