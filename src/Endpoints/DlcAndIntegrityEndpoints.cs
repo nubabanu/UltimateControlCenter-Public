@@ -39,7 +39,9 @@ public static class DlcAndIntegrityEndpoints
             string appId = body.TryGetProperty("dlcAppId", out var d) ? (d.GetString() ?? "") : "";
             string store = body.TryGetProperty("store", out var s) ? (s.GetString() ?? "Steam") : "Steam";
             string url = body.TryGetProperty("storeUrl", out var u) ? (u.GetString() ?? "") : "";
-            return Results.Json(svc.ClaimOrInstallOfficialFreeDlc(appId, store, url));
+            bool reported = body.TryGetProperty("reportedOwned", out var a) && a.ValueKind == JsonValueKind.True;
+            string parent = body.TryGetProperty("parent", out var p) ? p.GetString() ?? "" : "";
+            return Results.Json(svc.ClaimOrInstallOfficialFreeDlc(appId, store, url, reported, parent));
         });
 
         app.MapPost("/api/dlc-integrity/claim-free-dlc-batch", (JsonElement body, DlcAndIntegrityService svc) =>
@@ -49,6 +51,17 @@ public static class DlcAndIntegrityEndpoints
                 foreach (var el in arr.EnumerateArray()) if (!string.IsNullOrWhiteSpace(el.ToString())) ids.Add(el.ToString());
             return Results.Json(svc.ClaimAllFreeSteamDlcs(ids));
         });
+
+        app.MapGet("/api/dlc-integrity/policy", (DlcAndIntegrityService svc) => Results.Json(svc.DlcPolicy(null)));
+        app.MapPost("/api/dlc-integrity/policy", (JsonElement body, DlcAndIntegrityService svc) =>
+            Results.Json(svc.DlcPolicy(body.GetProperty("storeOnly").GetBoolean())));
+        app.MapGet("/api/dlc-integrity/activity", (int? take, DlcAndIntegrityService svc) => Results.Json(svc.DlcActivity(take ?? 100)));
+        app.MapPost("/api/dlc-integrity/verify", (JsonElement body, DlcAndIntegrityService svc) =>
+            Results.Json(svc.CheckDelivery(body.GetProperty("parent").ToString(), body.GetProperty("id").ToString())));
+        app.MapPost("/api/dlc-integrity/undo", (JsonElement body, DlcAndIntegrityService svc) =>
+            Results.Json(svc.UndoDlc(body.GetProperty("id").ToString(),
+                body.TryGetProperty("preview", out var pv) && pv.ValueKind == JsonValueKind.True,
+                body.TryGetProperty("token", out var tok) ? tok.GetString() : null)));
 
         // 3. Per-Depot & Optional DLC Disk-Space Analyzer
         app.MapGet("/api/dlc-integrity/depots", (HttpRequest req, DlcAndIntegrityService svc) =>

@@ -355,13 +355,13 @@ const CHAPTERS = computed(() => {
       category: 'Gaming & Graphics',
       icon: 'shield',
       hue: 'indigo',
-      title: '8. Official Free DLC Claimer, Paradox/Local Addon Toggles & File Verifier',
+      title: '8. Official DLC requests, Paradox/Local Addon Toggles & File Verifier',
       subtitle: 'Uncapped DLC explorer across Steam/GOG/Epic, Paradox dlc_load.json checkboxes, local addon toggles, and integrity audit.',
       liveBadge: 'Authenticode & Hash Verifier Ready',
-      summary: 'Explore all expansions and free add-ons for any game, claim official Free Steam DLCs in 1 click, toggle installed Paradox `.dlc` descriptors (`dlc_load.json`) or local non-binary addon files (`.esp`, `.esm`, `.esl`, `.pak`, `.ba2`, `.bsa`), inspect depot bloat sizes, and verify game file integrity across all stores.',
+      summary: 'Explore all expansions and free add-ons for any game, request free Steam downloads with itemized receipts, toggle installed Paradox `.dlc` descriptors (`dlc_load.json`) or local non-binary addon files (`.esp`, `.esm`, `.esl`, `.pak`, `.ba2`, `.bsa`), inspect depot bloat sizes, and verify game file integrity across all stores.',
       highlights: [
         'Fixed Per-Game Paradox Checkboxes: `GameStudioModal` binds directly to `ownedDlcs` so Europa Universalis IV, Crusader Kings, Hearts of Iron, and Stellaris `.dlc` checkboxes toggle `dlc_load.json` live.',
-        'Local Addon Enable/Disable Toggle: Safely renames non-executable local addon packages (`.ucc_disabled` with UE5 `.utoc`/`.ucas` sibling sync) while strictly refusing store/DRM binaries or executables.',
+        'Review the paths and hashes before applying changes. Restore verified backups under DLC dashboard → Activity. UCC renames non-executable local addon packages (`.ucc_disabled` with UE5 `.utoc`/`.ucas` sibling sync) while strictly refusing store/DRM binaries or executables.',
         'Authenticode & Anti-Cheat Audit + Multi-Store File Verifier: Audits digital signatures on game DLLs and verifies file integrity on Steam, Epic, GOG, and DRM-free installs.'
       ],
       underTheHood: '`DlcIntegrityModal` and `DataCleanupView` sync seamlessly via `store.dlcModalGameId`, `store.dlcModalTab`, and `store.pendingNav`.',
@@ -375,7 +375,7 @@ const CHAPTERS = computed(() => {
         { label: 'Storage & Depot Bloat', target: { tab: 'tab-cleanup', subTab: 'depots' } },
         { label: 'Games Studio', target: { tab: 'tab-games' } }
       ],
-      aiPrompt: 'Scan my installed games for unclaimed official free DLCs or large unused language/video depots.'
+      aiPrompt: 'Scan my installed games for official free DLC candidates or large unused language/video depots.'
     },
     {
       id: 'achievements-trophies',

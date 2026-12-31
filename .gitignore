@@ -26,3 +26,7 @@ app-*/
 WebView2Data*/
 mpv-shader-cache/
 *.zip
+
+# Per-device DLC decisions, manifests and verified file backups
+/dlc-actions/
+/dlc-metadata-cache.json*

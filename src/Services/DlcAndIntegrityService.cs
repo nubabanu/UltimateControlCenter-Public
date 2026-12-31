@@ -31,7 +31,7 @@ public sealed class CachedSteamDlcMeta
     public long CachedAtUnix { get; set; }
 }
 
-public sealed class DlcAndIntegrityService
+public sealed partial class DlcAndIntegrityService
 {
     private readonly ProcessRunner _runner;
     private HydraAndSteamService? _hydraSteam;
@@ -135,17 +135,12 @@ public sealed class DlcAndIntegrityService
             foreach (var did in allDlcIds)
             {
                 metas.TryGetValue(did, out var m);
-                // Check exact AppID depot, +1 depot convention, shared/mounted depots, AND Steam local DLC folder/manifest hints!
+                // Number matches are weak evidence. Never infer ownership or assume adjacent IDs.
                 bool hasOwnDepot = installedDepots.TryGetValue(did, out var depInfo);
-                if (!hasOwnDepot && long.TryParse(did, out long didNum) && installedDepots.TryGetValue((didNum + 1).ToString(), out var depPlus1))
-                {
-                    hasOwnDepot = true;
-                    depInfo = depPlus1;
-                }
                 bool depotInstalled = hasOwnDepot || mountedOrShared.Contains(did);
                 long depotSizeBytes = hasOwnDepot ? depInfo.SizeBytes : 0;
                 bool isFree = m?.IsFree ?? false;
-                string status = depotInstalled ? "Installed"
+                string status = depotInstalled ? "Depot match · unverified"
                     : isFree ? "Official Free DLC"
                     : "Store Available";
 
@@ -159,12 +154,12 @@ public sealed class DlcAndIntegrityService
                     isFree,
                     releaseDate = m?.ReleaseDate ?? "",
                     headerImage = m?.HeaderImage ?? $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{did}/header.jpg",
-                    depotDetected = depotInstalled,
+                    depotDetected = depotInstalled, ownership = "Unknown", installation = "Unverified",
                     depotSizeBytes,
                     depotSizeMb = depotSizeBytes > 0 ? Math.Round(depotSizeBytes / (1024.0 * 1024.0), 1) : 0,
                     status,
                     storeUrl = $"https://store.steampowered.com/app/{did}/",
-                    steamInstallUri = isFree || depotInstalled ? $"steam://install/{did}" : $"steam://store/{did}",
+                    steamInstallUri = isFree ? $"steam://install/{did}" : $"steam://store/{did}",
                     steamDbUrl = $"https://steamdb.info/app/{did}/"
                 });
             }
@@ -190,7 +185,7 @@ public sealed class DlcAndIntegrityService
             summary = new
             {
                 totalSteamDlcs = totalSteamDlcCount,
-                installedSteamDlcs = installedDepots.Keys.Intersect(steamDlcs.Select(x => ((dynamic)x).appId as string ?? ""), StringComparer.OrdinalIgnoreCase).Count(),
+                installedSteamDlcs = steamDlcs.Count(x => ((dynamic)x).depotDetected),
                 freeClaimableSteamDlcs = steamDlcs.Count(x => ((dynamic)x).isFree && !((dynamic)x).depotDetected),
                 localGogDlcsInstalled = localGogDlcs.Count,
                 gogCatalogDlcs = storeGogDlcs.Count,
@@ -763,34 +758,31 @@ public sealed class DlcAndIntegrityService
         }
         catch { }
 
-        return packs;
-    }
-
-    public object ClaimOrInstallOfficialFreeDlc(string dlcAppId, string store = "Steam", string? storeUrl = null)
-    {
-        string cleanId = (dlcAppId ?? "").Trim();
-        if (store.Equals("GOG", StringComparison.OrdinalIgnoreCase) || (!string.IsNullOrWhiteSpace(storeUrl) && cleanId.StartsWith("gog-", StringComparison.OrdinalIgnoreCase)))
+        // Discover optional packs in conventional add-on locations only. A matching file is not a license.
+        try
         {
-            string url = !string.IsNullOrWhiteSpace(storeUrl) ? storeUrl! : "https://www.gog.com/en/games?priceRange=0,0&productType=dlc";
-            _runner.LaunchDetached(url);
-            return new { ok = true, store = "GOG", message = "Opened official GOG Free DLC page in your browser!" };
+            foreach (var sub in new[] { "DLC", "Addons", "Mods", "Data", "Content/Paks/~mods" })
+            {
+                string dir = Path.Combine(gameDir, sub);
+                if (!Directory.Exists(dir)) continue;
+                foreach (var path in Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly).Take(1500))
+                {
+                    bool disabled = path.EndsWith(".ucc_disabled", StringComparison.OrdinalIgnoreCase);
+                    string active = disabled ? path[..^".ucc_disabled".Length] : path;
+                    string leaf = Path.GetFileName(active);
+                    string ext = Path.GetExtension(leaf).ToLowerInvariant();
+                    if (!AllowedLocalDlcToggleExtensions.Contains(ext) || ext == ".dlc" ||
+                        sub == "Data" && ext is not (".esp" or ".esl") ||
+                        ProtectedCoreBasePackPrefixes.Any(x => leaf.StartsWith(x, StringComparison.OrdinalIgnoreCase)) ||
+                        ForbiddenDrmOrSystemNameTokens.Any(x => leaf.Contains(x, StringComparison.OrdinalIgnoreCase))) continue;
+                    string rel = Path.GetRelativePath(gameDir, active);
+                    if (seen.Add("pack:" + rel))
+                        packs.Add(new { ecosystem = "Optional file", id = rel, name = leaf, relativePath = rel, installed = true, disabled, enabled = !disabled, canToggle = true });
+                }
+            }
         }
-
-        if (!Regex.IsMatch(cleanId, @"^\d+$"))
-            return new { ok = false, message = "Valid numeric Steam DLC AppID is required." };
-
-        // Desktop Steam client ignores +app_install (a steamcmd-only flag); always trigger the official steam://install/<id> protocol URI!
-        _runner.LaunchDetached($"steam://install/{cleanId}");
-        _runner.Log("Free DLC Claimer", $"Triggered official Steam install URI (steam://install/{cleanId})");
-        LiveEventBus.Emit(
-            category: "download_started",
-            title: $"Official Free DLC Claimed (#{cleanId})",
-            summary: $"Triggered official Steam install for free add-on #{cleanId}.",
-            severity: "info",
-            refreshTargets: new[] { "games", "downloads" },
-            jumpTarget: new LiveEventJumpTarget { Tab = "tab-games", SubTab = "updates", Label = "Updates & DLCs" },
-            source: "Official DLC Claimer");
-        return new { ok = true, store = "Steam", dlcAppId = cleanId, silent = false, message = $"Triggered official Steam claim & download for free DLC #{cleanId}!" };
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return packs;
     }
 
     private async Task<List<object>> FetchGogCatalogDlcsAsync(string cleanTitle, HashSet<string> installedIds)
@@ -977,7 +969,7 @@ public sealed class DlcAndIntegrityService
             totalFreeDlcsFound = totalFreeFound,
             unclaimedFreeDlcsCount = unclaimedCount,
             items = ordered,
-            message = $"Scanned {steamInstalled.Count} Steam + {gogInstalled.Count} GOG installed games — found {totalFreeFound} official Free DLCs ({unclaimedCount} ready to claim/install in 1 click)!"
+            message = $"Scanned {steamInstalled.Count} Steam + {gogInstalled.Count} GOG installed games — found {totalFreeFound} official Free DLCs ({unclaimedCount} without a local match)!"
         };
     }
 
@@ -1863,29 +1855,6 @@ public sealed class DlcAndIntegrityService
         return new { ok = true, changed, state = GetParadoxGamesState(), message = $"{(enabled ? "Enabled" : "Disabled")} all {changed} {kind}(s) in {safeLeaf}!" };
     }
 
-    public object ClaimAllFreeSteamDlcs(List<string> dlcAppIds)
-    {
-        var ids = (dlcAppIds ?? new()).Select(x => x.Trim()).Where(x => Regex.IsMatch(x, @"^\d+$")).Distinct().Take(20).ToList();
-        if (ids.Count == 0) return new { ok = false, message = "No numeric Steam free DLC AppIDs provided." };
-        int triggered = 0;
-        foreach (var aid in ids)
-        {
-            _runner.LaunchDetached($"steam://install/{aid}");
-            triggered++;
-        }
-        _runner.Log("Free DLC Claimer", $"Batch-triggered official Steam install URI for {triggered} free DLC(s).");
-        LiveEventBus.Emit(
-            category: "download_started",
-            title: $"Claimed {triggered} Official Free DLC(s)",
-            summary: $"Triggered Steam downloads for {triggered} selected official free add-on(s).",
-            severity: "success",
-            details: ids.Select(id => $"steam://install/{id}").ToList(),
-            refreshTargets: new[] { "games", "downloads" },
-            jumpTarget: new LiveEventJumpTarget { Tab = "tab-games", SubTab = "updates", Label = "Updates & DLCs" },
-            source: "Official DLC Claimer");
-        return new { ok = true, triggered, message = $"Triggered official Steam free DLC install for {triggered} add-on(s)!" };
-    }
-
     public object RepairParadoxLauncher(string? specificFolderName = null)
     {
         string docsPdx = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Paradox Interactive");
@@ -2104,7 +2073,7 @@ public sealed class DlcAndIntegrityService
     public object ToggleInstalledLocalDlcFile(string gameId, string dlcIdOrPath, bool enabled)
         => ToggleInstalledLocalDlcFile(gameId, dlcIdOrPath, enabled, null);
 
-    public object ToggleInstalledLocalDlcFile(string gameId, string dlcIdOrPath, bool enabled, string? gameDirOverride)
+    public object ToggleInstalledLocalDlcFile(string gameId, string dlcIdOrPath, bool enabled, string? gameDirOverride, bool preview = false, string? approved = null)
     {
         const string DisabledSuffix = ".ucc_disabled";
         string rawTarget = (dlcIdOrPath ?? "").Trim();
@@ -2162,34 +2131,6 @@ public sealed class DlcAndIntegrityService
         }
 
         if (matchedFile == null)
-        {
-            // Search inside gameDir by filename or DLC stem
-            string searchStem = Path.GetFileNameWithoutExtension(probeLeaf);
-            try
-            {
-                foreach (var fp in Directory.EnumerateFiles(gameDir, "*", SearchOption.AllDirectories))
-                {
-                    string activeName = fp.EndsWith(DisabledSuffix, StringComparison.OrdinalIgnoreCase)
-                        ? fp[..^DisabledSuffix.Length]
-                        : fp;
-                    string ext = Path.GetExtension(activeName);
-                    if (!AllowedLocalDlcToggleExtensions.Contains(ext)) continue;
-
-                    string leaf = Path.GetFileName(activeName);
-                    string stem = Path.GetFileNameWithoutExtension(activeName);
-                    if (leaf.Equals(probeLeaf, StringComparison.OrdinalIgnoreCase)
-                        || stem.Equals(rawTarget, StringComparison.OrdinalIgnoreCase)
-                        || (!string.IsNullOrEmpty(searchStem) && stem.Equals(searchStem, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        matchedFile = fp;
-                        break;
-                    }
-                }
-            }
-            catch { }
-        }
-
-        if (matchedFile == null)
             return new { ok = false, message = $"Could not find installed local DLC/addon file matching '{dlcIdOrPath}' inside '{gameName}'." };
 
         string fullMatched = Path.GetFullPath(matchedFile);
@@ -2224,97 +2165,11 @@ public sealed class DlcAndIntegrityService
             };
         }
 
-        // Case A: Paradox Clausewitz .dlc descriptor -> prefer official Documents\Paradox Interactive\<Game>\dlc_load.json when applicable!
         if (activeExt.Equals(".dlc", StringComparison.OrdinalIgnoreCase) && !PcProfileManager.PortableIsolatedMode)
-        {
-            string docsPdx = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Paradox Interactive");
-            if (Directory.Exists(docsPdx))
-            {
-                string wantPdxKey = NormalizeParadoxMatchKey(gameName);
-                string? matchingDocsSub = Directory.EnumerateDirectories(docsPdx)
-                    .FirstOrDefault(d => ParadoxKeysMatch(NormalizeParadoxMatchKey(Path.GetFileName(d)), wantPdxKey));
-                if (!string.IsNullOrEmpty(matchingDocsSub))
-                {
-                    string pdxFolder = Path.GetFileName(matchingDocsSub);
-                    // Compute Clausewitz relative path (e.g. "dlc/dlc001/dlc001.dlc")
-                    string relFromGameSub = Directory.Exists(Path.Combine(gameDir, @"game\dlc")) && activePath.StartsWith(Path.Combine(gameDir, "game") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                        ? Path.GetRelativePath(Path.Combine(gameDir, "game"), activePath).Replace('\\', '/')
-                        : Path.GetRelativePath(gameDir, activePath).Replace('\\', '/');
-                    // Ensure file itself isn't left renamed if previously toggled via suffix
-                    if (enabled && File.Exists(disabledPath) && !File.Exists(activePath))
-                        File.Move(disabledPath, activePath);
-
-                    return ToggleParadoxOwnedDlcOrMod(pdxFolder, "dlc", relFromGameSub, enabled);
-                }
-            }
-        }
-
-        // Case B: Local optional addon / plugin / pack file suffix toggle (.ucc_disabled) + UE IoStore (.utoc/.ucas) sibling sync
-        var toggledFiles = new List<string>();
-        void ToggleSinglePath(string actP, string disP)
-        {
-            if (enabled)
-            {
-                if (File.Exists(disP) && !File.Exists(actP))
-                {
-                    File.Move(disP, actP);
-                    toggledFiles.Add(Path.GetRelativePath(gameDir, actP));
-                }
-            }
-            else
-            {
-                if (File.Exists(actP) && !File.Exists(disP))
-                {
-                    File.Move(actP, disP);
-                    toggledFiles.Add(Path.GetRelativePath(gameDir, disP));
-                }
-            }
-        }
-
-        ToggleSinglePath(activePath, disabledPath);
-
-        if (activeExt.Equals(".pak", StringComparison.OrdinalIgnoreCase))
-        {
-            foreach (var sibExt in new[] { ".utoc", ".ucas" })
-            {
-                string sibActive = Path.ChangeExtension(activePath, sibExt);
-                string sibDisabled = sibActive + DisabledSuffix;
-                if (File.Exists(sibActive) || File.Exists(sibDisabled))
-                    ToggleSinglePath(sibActive, sibDisabled);
-            }
-        }
-
-        bool isNowEnabled = File.Exists(activePath) && !File.Exists(disabledPath);
-        string relActive = Path.GetRelativePath(gameDir, activePath);
-        _runner.Log("Local DLC Toggle", $"{(enabled ? "Enabled" : "Disabled")} local addon '{relActive}' in '{gameName}' ({toggledFiles.Count} file(s)).");
-
-        if (toggledFiles.Count > 0)
-        {
-            LiveEventBus.Emit(
-                category: "action_applied",
-                title: $"Local Add-On {(enabled ? "Enabled" : "Disabled")}: {activeLeaf}",
-                summary: $"{(enabled ? "Restored" : "Disabled (.ucc_disabled)")} {relActive} in {gameName}",
-                severity: "success",
-                beforeValue: enabled ? "Disabled (.ucc_disabled)" : "Enabled",
-                afterValue: enabled ? "Enabled" : "Disabled (.ucc_disabled)",
-                details: toggledFiles,
-                refreshTargets: new[] { "games" },
-                source: "Local DLC Manager");
-        }
-
-        return new
-        {
-            ok = true,
-            gameId,
-            gameName,
-            dlcFile = relActive,
-            enabled = isNowEnabled,
-            changedCount = toggledFiles.Count,
-            toggledFiles,
-            message = toggledFiles.Count > 0
-                ? $"{(enabled ? "Enabled" : "Disabled")} local addon '{activeLeaf}' for {gameName}!"
-                : $"'{activeLeaf}' is already {(isNowEnabled ? "enabled" : "disabled")}."
-        };
+            return new { ok = false, message = "Manage descriptor files in the Paradox Interactive Studio tab." };
+        try { return ChangePack(gameDir, gameName, activePath, enabled, preview, approved); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { return new { ok = false, message = "Cannot safely open this path. Check file access and linked folders." }; }
     }
 
     private static string NormalizeKey(string s)

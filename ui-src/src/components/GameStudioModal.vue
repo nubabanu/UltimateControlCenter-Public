@@ -1,4 +1,5 @@
 <script setup>
+import { reviewFiles, requestDlc, requestBatch, settings as dlcOptions } from '../composables/dlcActions';
 import { ref, computed, watch, defineAsyncComponent } from 'vue';
 import {
   store, TOKEN, api, notify, gameCoverUrl, fallbackGameSvgUrl, setItemProgress,
@@ -148,19 +149,10 @@ async function toggleLocalDlcPack(pack, ecosystemHint = '') {
   localDlcBusyKey.value = key;
   try {
     const curEnabled = pack.enabled !== false && !pack.disabled;
-    const r = await api('/api/dlc-integrity/toggle-local-dlc', {
-      gameId: g.id,
-      gameName: g.name || '',
-      gameDir: g.dir || '',
-      dlcId: String(pack.id || pack.appName || ''),
-      dlcName: pack.name || pack.appName || '',
-      ecosystem: pack.ecosystem || ecosystemHint || 'Local',
-      relativePath: rel,
-      filePath: pack.fullPath || pack.filePath || '',
-      enabled: !curEnabled
+    const ok = await reviewFiles({
+      gameId: g.id, gameDir: g.dir || '', relativePath: rel, enabled: !curEnabled
     });
-    notify(r?.message || `${!curEnabled ? 'Enabled' : 'Disabled'} local DLC '${pack.name || rel}'.`, !r?.ok);
-    if (r?.ok) await loadStoreDlcs();
+    if (ok) await loadStoreDlcs();
   } finally {
     localDlcBusyKey.value = '';
   }
@@ -201,11 +193,9 @@ async function claimFreeDlcsBatch(ids) {
   if (!cleanIds.length || dlcBatchBusy.value) return;
   dlcBatchBusy.value = true;
   try {
-    const r = await api('/api/dlc-integrity/claim-free-dlc-batch', { dlcAppIds: cleanIds });
-    notify(r?.message || `Triggered official Steam install for ${cleanIds.length} free DLC(s).`, !r?.ok);
-    if (r?.ok) selectedFreeDlcIds.value = [];
+    await requestBatch(cleanIds);
   } catch (e) {
-    notify(`Could not claim free DLCs: ${e?.message || e}`, true);
+    notify(`Could not request free DLCs: ${e?.message || e}`, true);
   } finally {
     dlcBatchBusy.value = false;
   }
@@ -287,12 +277,7 @@ async function loadDealsForGame() {
 }
 
 async function claimFreeDlcFromModal(dlcAppId, uri, name) {
-  const r = await api('/api/dlc-integrity/claim-free-dlc', {
-    dlcAppId: String(dlcAppId || ''),
-    store: 'Steam',
-    storeUrl: uri || ''
-  });
-  notify(r?.message || `Installing official Free DLC: ${name}`, !r?.ok);
+  await requestDlc({ dlcAppId, parentSteamAppId: steamGameAppId.value, name, storeUrl: uri });
 }
 
 // Couple Co-Op Journal State
@@ -1608,7 +1593,7 @@ async function openDossierMediaBridge(kind) {
         </div>
 
         <div v-if="!dlcData" style="font-size:12px;color:var(--text-muted);">
-          Full uncapped official DLC &amp; expansion explorer across Steam, GOG &amp; Epic — with 1-click official Free DLC claiming, depot disk sizes, SteamDB deep links, and Anti-Cheat DLL Authenticode signature verification.
+          Full uncapped official DLC &amp; expansion explorer across Steam, GOG &amp; Epic — with official download requests, depot disk sizes, SteamDB deep links, and Anti-Cheat DLL Authenticode signature verification.
         </div>
         <div v-else-if="!(dlcData.steam?.items?.length) && !(dlcData.gog?.items?.length) && !(dlcData.gog?.installedLocal?.length) && !(dlcData.epic?.installedAddons?.length) && !(dlcData.epic?.catalogAddons?.length) && !(dlcData.localPacks?.length) && !((paradoxGameMatch?.ownedDlcs || paradoxGameMatch?.dlcs || []).length)" style="font-size:12px;color:var(--text-muted);">
           No DLC listings returned directly from Steam or GOG APIs — use the SteamDB, Epic, GOG, Steam, or PCGW buttons above to browse official add-ons.
@@ -1617,18 +1602,18 @@ async function openDossierMediaBridge(kind) {
           <div v-if="dlcData.steam?.items?.length" class="btn-row" style="gap:5px;flex-wrap:wrap;align-items:center;">
             <button class="chip" :class="{ active: dlcFilter === 'all' }" @click="dlcFilter = 'all'">All ({{ dlcData.steam.items.length }})</button>
             <button class="chip emerald" :class="{ active: dlcFilter === 'free' }" @click="dlcFilter = 'free'">Official Free ({{ dlcData.steam.items.filter(x => x.isFree).length }})</button>
-            <button class="chip teal" :class="{ active: dlcFilter === 'installed' }" @click="dlcFilter = 'installed'">Installed Depots ({{ dlcData.steam.items.filter(x => x.depotDetected).length }})</button>
+            <button class="chip teal" :class="{ active: dlcFilter === 'installed' }" @click="dlcFilter = 'installed'">Depot matches ({{ dlcData.steam.items.filter(x => x.depotDetected).length }})</button>
             <button class="chip amber" :class="{ active: dlcFilter === 'sale' }" @click="dlcFilter = 'sale'">On Sale ({{ dlcData.steam.items.filter(x => x.discountPct > 0).length }})</button>
-            <template v-if="claimableFreeSteamDlcs.length">
+            <template v-if="dlcOptions.destination !== 'Store only' && claimableFreeSteamDlcs.length">
               <span style="margin-left:auto;display:flex;gap:4px;flex-wrap:wrap;">
                 <button class="btn btn-sm btn-cyan" style="padding:2px 7px;font-size:10.5px;" @click="selectedFreeDlcIds.length === claimableFreeSteamDlcs.length ? clearFreeDlcSelection() : selectAllFreeDlcs()">
                   {{ selectedFreeDlcIds.length === claimableFreeSteamDlcs.length ? 'Clear Selection' : `Select All Free (${claimableFreeSteamDlcs.length})` }}
                 </button>
                 <button v-if="selectedFreeDlcIds.length" class="btn btn-sm btn-lime" style="padding:2px 8px;font-size:10.5px;" :disabled="dlcBatchBusy" @click="claimFreeDlcsBatch(selectedFreeDlcIds)">
-                  {{ dlcBatchBusy ? 'Claiming…' : `Claim Selected Free (${selectedFreeDlcIds.length})` }}
+                  {{ dlcBatchBusy ? 'Requesting…' : `Review selected (${selectedFreeDlcIds.length})` }}
                 </button>
                 <button class="btn btn-sm btn-emerald" style="padding:2px 8px;font-size:10.5px;" :disabled="dlcBatchBusy" @click="claimFreeDlcsBatch(claimableFreeSteamDlcs.map(x => x.appId))">
-                  {{ dlcBatchBusy ? 'Claiming…' : `Claim All Free (${claimableFreeSteamDlcs.length})` }}
+                  {{ dlcBatchBusy ? 'Requesting…' : `Review all free (${claimableFreeSteamDlcs.length})` }}
                 </button>
               </span>
             </template>
@@ -1638,10 +1623,10 @@ async function openDossierMediaBridge(kind) {
               <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:6px;">
                 <div v-for="d in filteredSteamDlcs" :key="'st-' + d.appId" style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:6px 8px;background:var(--surface-row);border:1px solid var(--border);border-radius:7px;">
                   <input
-                    v-if="d.isFree && !d.depotDetected"
+                    v-if="dlcOptions.destination !== 'Store only' && d.isFree && !d.depotDetected"
                     type="checkbox"
                     :checked="selectedFreeDlcIds.includes(String(d.appId))"
-                    title="Select this official Free DLC for batch claiming"
+                    title="Select this official Free DLC for batch requests"
                     @change="toggleFreeDlcSelect(d.appId)"
                   />
                   <div style="min-width:0;flex:1;">
@@ -1651,11 +1636,11 @@ async function openDossierMediaBridge(kind) {
                       <span v-else-if="d.price">{{ d.price }}</span>
                       <span v-if="d.discountPct > 0" class="badge badge-emerald" style="font-size:9.5px;">-{{ d.discountPct }}%</span>
                       <span v-if="d.releaseDate">• {{ d.releaseDate }}</span>
-                      <span v-if="d.depotDetected" style="color:var(--text-emerald);">• Installed{{ d.depotSizeMb > 0 ? ` (${d.depotSizeMb} MB)` : '' }}</span>
+                      <span v-if="d.depotDetected" style="color:var(--text-emerald);">• Depot match{{ d.depotSizeMb > 0 ? ` (${d.depotSizeMb} MB)` : '' }}</span>
                     </div>
                   </div>
                   <div class="btn-row" style="gap:3px;flex-shrink:0;">
-                    <button v-if="d.isFree && !d.depotDetected" class="btn btn-sm btn-emerald" style="padding:2px 6px;font-size:10px;" @click="claimFreeDlcFromModal(d.appId, d.steamInstallUri, d.name)">Claim Free</button>
+                    <button v-if="dlcOptions.destination !== 'Store only' && d.isFree && !d.depotDetected" class="btn btn-sm btn-emerald" style="padding:2px 6px;font-size:10px;" @click="claimFreeDlcFromModal(d.appId, d.steamInstallUri, d.name)">Request free</button>
                     <button v-else class="btn btn-sm btn-indigo" style="padding:2px 6px;font-size:10px;" @click="openExternalUrl(d.storeUrl)">Store</button>
                     <button class="btn btn-sm btn-indigo" style="padding:2px 5px;font-size:10px;" title="Open on SteamDB" @click="openExternalUrl(d.steamDbUrl)">DB</button>
                   </div>
@@ -1672,13 +1657,7 @@ async function openDossierMediaBridge(kind) {
                       {{ (lg.enabled === false || lg.disabled) ? '⏸ Disabled Locally' : '✓ Installed Locally' }} (GOG ID {{ lg.id }})
                     </div>
                   </div>
-                  <button
-                    class="btn btn-sm"
-                    :class="(lg.enabled === false || lg.disabled) ? 'btn-emerald' : 'btn-amber'"
-                    style="padding:2px 7px;font-size:10px;flex-shrink:0;"
-                    :disabled="!!localDlcBusyKey"
-                    @click="toggleLocalDlcPack(lg, 'GOG')"
-                  >{{ (lg.enabled === false || lg.disabled) ? 'Enable' : 'Disable' }}</button>
+                  <span class="badge">Manage in Galaxy</span>
                 </div>
               </div>
             </template>
@@ -1747,7 +1726,7 @@ async function openDossierMediaBridge(kind) {
                       {{ (lp.enabled === false || lp.disabled) ? '⏸ Disabled' : '✓' }} {{ lp.ecosystem }} ({{ lp.relativePath }})
                     </div>
                   </div>
-                  <button
+                  <button v-if="lp.canToggle"
                     class="btn btn-sm"
                     :class="(lp.enabled === false || lp.disabled) ? 'btn-emerald' : 'btn-amber'"
                     style="padding:2px 7px;font-size:10px;flex-shrink:0;"

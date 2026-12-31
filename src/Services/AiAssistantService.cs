@@ -223,7 +223,7 @@ public sealed class AiAssistantService : IDisposable
         ("manage_peacock_server", "Multiplayer", true, "Starts, stops, updates (preserving saves/contracts), or launches HITMAN World of Assassination with The Peacock Project local live-event & Elusive Target server.", "{\"action\":\"start|stop|update|launch_hitman\"}"),
         ("manage_dedicated_server", "Multiplayer", true, "Starts or stops a self-hosted DRM-Free or local Dedicated Game Server (e.g. Factorio, Barotrauma, BeamNG/BeamMP, UT2004, Blobby Volley 2, Assetto Corsa, Counter-Strike: Source) and broadcasts the live join banner to Friends & Party.", "{\"action\":\"start|stop\",\"game\":\"Factorio\",\"port\":0,\"password\":\"\"}"),
         ("join_friend_game_lobby", "Multiplayer", true, "Joins the active Multiplayer Game Server or Direct-IP Lobby currently hosted in your Friends & Party Room.", "{}"),
-        ("claim_official_free_dlcs", "Games", true, "Scans owned games (or a specific game title) for 100% official Free Steam/GOG DLCs and claims/installs free Steam add-ons silently in the background.", "{\"title\":\"\"}"),
+        ("claim_official_free_dlcs", "Games", true, "Scans owned games (or a specific game title) for 100% official Free Steam/GOG DLCs and requests eligible free add-ons from Steam. Installation requires separate verification.", "{\"title\":\"\"}"),
         ("update_all_games", "Games", true, "Runs the unified Multi-Launcher + Headless Epic Legendary + RenoDX HDR Shaders + DRM-Free & GOG upstream update runner.", "{}"),
         ("launch_media", "Library", true, "Launches an installed local game, opens a movie in SmartCinema, plays the next TV episode, or plays a local music track/album (requires Accept & Run).", "{\"domain\":\"game|film|tv|music\",\"title\":\"...\",\"startFromZero\":false}"),
         ("install_game", "Games", true, "Triggers 1-click store/Playnite installer for an owned uninstalled game (Steam/Playnite/GOG/Epic/Ubisoft).", "{\"title\":\"...\"}"),
@@ -4179,10 +4179,10 @@ public sealed class AiAssistantService : IDisposable
             "Fingerprints installed DRM-Free, GOG, Epic (Legendary), and Steam game versions, checks upstream patches (GOG Content-System, Hydra 24-source feeds, GitHub Releases, Steam news), and runs Safe Save+HDR Shield in-place patching or 1-click Update All.",
             "tab-games", "updates", "", "",
             new[] { "update drm", "uptade drm", "drm free", "drm-free", "update games", "uptade games", "game update", "patcher", "patch drm", "gog update", "update all games" }),
-        new("free-dlcs", "Official Free DLC Claimer, Anti-Cheat Audit & Paradox Playsets", "Games → Updates & DLC → Free DLCs & Anti-Cheat",
-            "Scans your library for official free DLCs you haven't claimed, verifies WinVerifyTrust digital signatures on DLLs for anti-cheat safety, and manages Paradox mod playsets.",
+        new("free-dlcs", "Official DLC requests, Anti-Cheat Audit & Paradox Playsets", "Games → Updates & DLC → DLC dashboard",
+            "Scans your library for official free DLC candidates, verifies WinVerifyTrust digital signatures on DLLs for anti-cheat safety, and manages Paradox mod playsets.",
             "tab-games", "updates", "", "",
-            new[] { "free dlc", "claim dlc", "dlc unlocker", "cream", "anti-cheat", "anticheat", "paradox" }),
+            new[] { "free dlc", "claim dlc", "anti-cheat", "anticheat", "paradox" }),
         new("watch-together", "Synchronized Cinema & TV Watch Party (DRM-Free & Local Files)", "Friends & Party → Watch Movies & TV Together (or 'Watch Together' on any Movie/TV card)",
             "Watch any local or DRM-free Movie/TV Episode together over encrypted Tailscale/LAN: choose Mode A (Zero-Download Host-Stream) or Mode B (Dual-Local 4K HDR mpv IPC Sync <40ms) with independent Audio & Subtitle track selection per viewer and optional Host-Only lock.",
             "tab-friends", "watch", "", "",
@@ -6742,7 +6742,7 @@ public sealed class AiAssistantService : IDisposable
                         var g = exactG ?? closeG.FirstOrDefault();
                         var ov = await _dlcIntegrity.GetComprehensiveGameDlcsAsync(g?.Name ?? qTitle, g?.SteamAppId ?? "", g?.Dir ?? "", true);
                         using var od = JsonDocument.Parse(JsonSerializer.Serialize(ov, CamelOpts));
-                        int claimed = 0;
+                        int claimed = 0, rejected = 0;
                         if (od.RootElement.TryGetProperty("steam", out var st) && st.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var it in items.EnumerateArray())
@@ -6752,16 +6752,17 @@ public sealed class AiAssistantService : IDisposable
                                 string dlcId = GetStr(it, "appId");
                                 if (isFree && !inst && !string.IsNullOrEmpty(dlcId))
                                 {
-                                    _dlcIntegrity.ClaimOrInstallOfficialFreeDlc(dlcId, "Steam");
-                                    claimed++;
+                                    if (claimed + rejected >= 12) break;
+                                    if (_dlcIntegrity.DispatchDlc(dlcId).State == "Requested") claimed++;
+                                    else rejected++;
                                 }
                             }
                         }
-                        return (true, claimed > 0 ? $"Claimed & queued {claimed} official free Steam DLC(s) for {g?.Name ?? qTitle}!" : $"Checked {g?.Name ?? qTitle} — no unclaimed free Steam DLCs pending.", "tab-games");
+                        return (rejected == 0, $"Sent {claimed} Steam request(s), {rejected} failed. Limit 12. Ownership and installation unverified. Review Games → Updates & DLC.", "tab-games");
                     }
                     var scan = await _dlcIntegrity.ScanLibraryFreeDlcsAsync(50);
                     using var scd = JsonDocument.Parse(JsonSerializer.Serialize(scan, CamelOpts));
-                    int totalClaimed = 0;
+                    int totalClaimed = 0, libraryRejected = 0;
                     // ScanLibraryFreeDlcsAsync returns the array as "items" (not "freeDlcs"); also filter !alreadyInstalled!
                     JsonElement arr = default;
                     bool hasArr = (scd.RootElement.TryGetProperty("items", out arr) && arr.ValueKind == JsonValueKind.Array)
@@ -6770,18 +6771,18 @@ public sealed class AiAssistantService : IDisposable
                     {
                         foreach (var it in arr.EnumerateArray())
                         {
-                            if (totalClaimed >= 12) break;
+                            if (totalClaimed + libraryRejected >= 12) break;
                             bool already = it.TryGetProperty("alreadyInstalled", out var aEl) && aEl.ValueKind == JsonValueKind.True;
                             string store = GetStr(it, "store");
                             string dlcId = GetStr(it, "dlcAppId");
                             if (!already && store.Equals("Steam", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dlcId))
                             {
-                                _dlcIntegrity.ClaimOrInstallOfficialFreeDlc(dlcId, "Steam");
-                                totalClaimed++;
+                                if (_dlcIntegrity.DispatchDlc(dlcId).State == "Requested") totalClaimed++;
+                                else libraryRejected++;
                             }
                         }
                     }
-                    return (true, totalClaimed > 0 ? $"Silently claimed & queued {totalClaimed} official free Steam DLC(s) across your library!" : GetStr(scd.RootElement, "message"), "tab-games");
+                    return (libraryRejected == 0, $"Sent {totalClaimed} Steam request(s), {libraryRejected} failed. Limit 12. Ownership and installation unverified. Review Games → Updates & DLC.", "tab-games");
                 }
                 case "start_watch_party":
                 {

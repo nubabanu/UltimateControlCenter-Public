@@ -684,7 +684,9 @@ public static class HardwareAndAudioEndpoints
                                : (body.TryGetProperty("relativePath", out var rp) ? (rp.GetString() ?? "") : "");
             bool enabled = !body.TryGetProperty("enabled", out var en) || en.ValueKind != JsonValueKind.False;
             string? gameDir = body.TryGetProperty("gameDir", out var gd) ? gd.GetString() : null;
-            return Results.Json(dlcSvc.ToggleInstalledLocalDlcFile(gameId, dlcIdOrPath, enabled, gameDir));
+            bool preview = body.TryGetProperty("preview", out var pv) && pv.ValueKind == JsonValueKind.True;
+            string approval = body.TryGetProperty("token", out var tok) ? tok.GetString() ?? "" : "";
+            return Results.Json(dlcSvc.ToggleInstalledLocalDlcFile(gameId, dlcIdOrPath, enabled, gameDir, preview, approval));
         });
     }
 }

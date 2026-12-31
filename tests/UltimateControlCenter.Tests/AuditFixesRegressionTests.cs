@@ -161,7 +161,11 @@ public sealed class AuditFixesRegressionTests
         Assert.Contains("ownedDlcs", studioVue);
         Assert.Contains("'anticheat'", studioVue);
         Assert.Contains("/api/games/optiscaler-advanced", studioVue);
-        Assert.Contains("/api/dlc-integrity/toggle-local-dlc", studioVue);
+        Assert.Contains("await reviewFiles(", studioVue);
+        string dlcActions = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "composables", "dlcActions.js"));
+        Assert.Contains("/api/dlc-integrity/toggle-local-dlc", dlcActions);
+        Assert.Contains("preview: true", dlcActions);
+        Assert.Contains("token: plan.token", dlcActions);
 
         // 4) Jukebox + Karaoke live instrumental switcher & filePath preservation
         string jukeboxJs = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "composables", "useJukebox.js"));

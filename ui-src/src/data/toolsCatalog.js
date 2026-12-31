@@ -35,7 +35,7 @@ const DIRECT_CATALOG_RUNNERS = {
   'dual-mode-layout-wizard': { label: 'Run Wizard', run: async () => { store.firstRunWizardOpen = true; } },
   'gpu-game-recording': { label: 'Open Recorder', run: async () => { openSteamParityModal('recording'); } },
   'pinned-ingame-notes-timer': { label: 'Open Notes', run: async () => { openSteamParityModal('notes'); } },
-  'free-dlc-anticheat': { label: 'Claim Free DLC', run: async () => { openDlcModal('free-dlcs'); } },
+  'free-dlc-anticheat': { label: 'Find free DLC', run: async () => { openDlcModal('free-dlcs'); } },
   'vrr-caps': {
     label: 'Sync VRR Cap',
     run: async () => {
@@ -595,13 +595,13 @@ export const TOOLS_CATALOG = [
   {
     id: 'free-dlc-anticheat',
     category: 'Gaming & Graphics',
-    title: 'Official Free DLC Claimer, Anti-Cheat Signature Audit & Paradox Studio',
+    title: 'Official DLC requests, Anti-Cheat Signature Audit & Paradox Studio',
     tab: 'tab-games',
     subTab: 'updates',
     location: 'Games > Updates & DLC',
-    whatItDoes: 'Finds unclaimed official Free DLCs on Steam, verifies WinVerifyTrust Authenticode DLL signatures before launching EAC/BattlEye games, and manages Paradox Interactive mod playsets.',
+    whatItDoes: 'Finds official free DLC candidates on Steam, verifies WinVerifyTrust Authenticode DLL signatures before launching EAC/BattlEye games, and manages Paradox Interactive mod playsets.',
     howToUse: 'Open Games > Updates & DLC and scroll to Official Free DLCs, Anti-Cheat & Paradox.',
-    keywords: 'free dlc claim dlc cream anticheat winverifytrust signature paradox playset'
+    keywords: 'free dlc request dlc anticheat winverifytrust signature paradox playset'
   },
   {
     id: 'watch-together-party',

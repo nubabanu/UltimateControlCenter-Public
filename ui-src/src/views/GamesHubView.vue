@@ -94,7 +94,7 @@ const isStreamlined = computed(() => store.uiMode === 'streamlined');
         <BreezeIcon name="users" :size="13" /> Co-Op, Multiplayer &amp; Live Events
         <span class="hub-pill">{{ coopCount }}</span>
       </button>
-      <button class="btn btn-sm btn-teal" :class="section === 'updates' ? 'tab-active' : 'tab-idle'" @click="section = 'updates'" title="Universal DRM-Free, GOG, Epic &amp; Steam Game Updater + Official Free DLC Claimer, Anti-Cheat Audit &amp; Paradox Studio">
+      <button class="btn btn-sm btn-teal" :class="section === 'updates' ? 'tab-active' : 'tab-idle'" @click="section = 'updates'" title="Universal DRM-Free, GOG, Epic &amp; Steam Game Updater + Official DLC requests, Anti-Cheat Audit &amp; Paradox Studio">
         <BreezeIcon name="refresh" :size="13" /> Updates &amp; DLC
         <span class="hub-pill">{{ installedCount }}</span>
       </button>
