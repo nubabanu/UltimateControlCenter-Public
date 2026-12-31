@@ -20,13 +20,13 @@ const popoverFriendExeBusy = ref(false);
 async function buildQuickFriendExeFromPopover() {
   if (popoverFriendExeBusy.value) return;
   popoverFriendExeBusy.value = true;
-  notify('Building 1-File All-in-One Friend .EXE (zero personal history, pre-configured room & Friend Pack)...');
+  notify('Building Friend .EXE without room access…');
   try {
     const r = await api('/api/customization/portable-exe/build', {
       friendName: '',
       preferredUiLang: '',
       includeFriendPack: true,
-      mintScopedToken: true
+      mintScopedToken: false
     });
     notify(r?.message || 'Built 1-File Friend .EXE!', !r?.ok);
   } catch (err) {
@@ -202,7 +202,7 @@ async function exportFriendPack() {
     includeTweaks: true,
     includeLinksAndIndexers: true,
     includeAutomationRules: true,
-    includePartyInvite: true
+    includePartyInvite: false
   });
   if (!r?.ok || !r.pack) { notify('Could not export Friend Pack.', true); return; }
   const blob = new Blob([JSON.stringify(r.pack, null, 2)], { type: 'application/json' });
@@ -211,7 +211,7 @@ async function exportFriendPack() {
   a.download = `UCC-FriendPack-${r.pack.sharedBy || 'Host'}.ucc-friendpack.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-  notify(`Exported unified v${store.dash?.appVersion || '10.17.2'} Friend Pack (Scenes, Tweaks, Links/Indexers, Rules & Room Invite — zero private paths or keys)!`);
+  notify('Friend Pack exported without a room invitation. Use Friends & Party to share room access.');
 }
 
 async function importFriendPack(ev) {
@@ -426,10 +426,10 @@ onMounted(syncThemeAndMode);
             <button class="btn btn-sm btn-purple" title="Personalize Friend Name, language, scoped room token, or build a Clean Friend .EXE / .ZIP" @click="openFullButtonStudio('portability')">Friend .EXE &amp; .ZIP Studio →</button>
           </div>
           <div class="card-sub">
-            Bundles your Scenes, Reversible Custom Optimizations, Dossier Links, Media Indexers, Automation Rules &amp; revocable Cloud Room Invite — with <strong>zero private local paths, zero API keys, and zero personal history</strong>.
+            Includes scenes, links, settings and automation rules. Review the export before sharing. Add optional room access in Friends &amp; Party.
           </div>
           <div class="btn-row" style="margin-top:8px;flex-wrap:wrap;">
-            <button class="btn btn-sm btn-emerald" :disabled="popoverFriendExeBusy" title="Compile a single self-extracting Friend .EXE with revocable room token &amp; Friend Pack" @click="buildQuickFriendExeFromPopover">
+            <button class="btn btn-sm btn-emerald" :disabled="popoverFriendExeBusy" title="Build a Friend .EXE without room access" @click="buildQuickFriendExeFromPopover">
               <BreezeIcon name="sparkles" :size="12" /> {{ popoverFriendExeBusy ? 'Building .EXE…' : 'Build 1-File Friend .EXE' }}
             </button>
             <button class="btn btn-sm btn-teal" title="Download sanitized .ucc-friendpack.json file" @click="exportFriendPack">Export My Friend Pack</button>

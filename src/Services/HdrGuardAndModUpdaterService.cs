@@ -11,11 +11,12 @@ namespace UltimateControlCenter.Services;
 
 public sealed class HdrNitsConfig
 {
-    public bool AutoSyncOnDisplaySwitch { get; set; } = true;
+    public int StartupChoicesVersion { get; set; }
+    public bool AutoSyncOnDisplaySwitch { get; set; }
     public int Desk32PeakNits { get; set; } = 1200;
     public int Desk480PeakNits { get; set; } = 500;
     public int Tv48PeakNits { get; set; } = 800;
-    public bool AutoHdrGuardOnBoot { get; set; } = true;
+    public bool AutoHdrGuardOnBoot { get; set; }
     public string LastSyncedTarget { get; set; } = "";
     public string LastSyncedAt { get; set; } = "";
     public int LastSyncedFileCount { get; set; }
@@ -257,6 +258,7 @@ public sealed class HdrGuardAndModUpdaterService
                 else if (!restoreAutoHdr && File.Exists(full))
                 {
                     dxKey.SetValue(full, "AutoHDREnable=2096;", RegistryValueKind.String);
+                    fixedGames.Add(game);
                 }
             }
         }
@@ -290,7 +292,9 @@ public sealed class HdrGuardAndModUpdaterService
         {
             if (File.Exists(NitsConfigPath))
             {
-                var c = JsonSerializer.Deserialize<HdrNitsConfig>(File.ReadAllText(NitsConfigPath));
+                var c = JsonSerializer.Deserialize<HdrNitsConfig>(File.ReadAllText(NitsConfigPath),UccJson.Web);
+                if(c!=null && c.StartupChoicesVersion<11)
+                    c.AutoSyncOnDisplaySwitch=c.AutoHdrGuardOnBoot=false;
                 if (c != null) return c;
             }
         }
@@ -300,11 +304,12 @@ public sealed class HdrGuardAndModUpdaterService
 
     public HdrNitsConfig SaveNitsConfig(HdrNitsConfig cfg)
     {
+        cfg.StartupChoicesVersion=11;
         cfg.Desk32PeakNits = Math.Clamp(cfg.Desk32PeakNits, 400, 2000);
         cfg.Desk480PeakNits = Math.Clamp(cfg.Desk480PeakNits, 400, 2000);
         cfg.Tv48PeakNits = Math.Clamp(cfg.Tv48PeakNits, 400, 1500);
         Directory.CreateDirectory(ProcessRunner.GameToolsDir);
-        File.WriteAllText(NitsConfigPath, JsonSerializer.Serialize(cfg, UccJson.Indented), new UTF8Encoding(false));
+        AtomicJsonStore.WriteJson(NitsConfigPath,cfg,UccJson.Indented);
         // Keep PcProfile peak nits in lockstep with canonical hdr-nits-config.json!
         try
         {
@@ -334,12 +339,12 @@ public sealed class HdrGuardAndModUpdaterService
             ? Math.Clamp(overrideNits.Value, 400, 2000)
             : (is480 ? cfg.Desk480PeakNits : (isTv ? cfg.Tv48PeakNits : deskDefaultNits));
         string label = is480
-            ? "32\" XG32UCWMG 1080p 480Hz (True Black 400)"
+            ? "High refresh display"
             : (isTv
-                ? (string.IsNullOrWhiteSpace(PcProfileManager.Current.TvDisplayLabel) ? "48\" LG C1 TV (HGiG)" : PcProfileManager.Current.TvDisplayLabel)
+                ? (string.IsNullOrWhiteSpace(PcProfileManager.Current.TvDisplayLabel) ? "TV display" : PcProfileManager.Current.TvDisplayLabel)
                 : (tierInfo.PresetPeakNits.HasValue
                     ? $"{(string.IsNullOrWhiteSpace(PcProfileManager.Current.DeskDisplayLabel) ? "Desk Display" : PcProfileManager.Current.DeskDisplayLabel)} ({tierInfo.Label})"
-                    : "32\" ASUS XG32UCWMG 4K 240Hz OLED"));
+                    : "Desk display"));
 
         var updatedFiles = new List<string>();
         var skippedRunning = new List<string>();

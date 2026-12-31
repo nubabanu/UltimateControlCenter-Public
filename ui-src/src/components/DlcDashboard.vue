@@ -29,7 +29,7 @@ const products = computed(() => {
   const d = props.data;
   if (!d) return [];
   return [
-    ...(d.steam?.items || []).map(x => ({ ...x, store: 'Steam', key: 'Steam/' + x.appId, parentSteamAppId: d.steamAppId, hint: x.depotDetected ? 'Depot number match' : 'No depot match' })),
+    ...(d.steam?.items || []).map(x => ({ ...x, store: 'Steam', key: 'Steam/' + x.appId, parentSteamAppId: d.steamAppId, gameDir: props.game?.dir || '', hint: x.depotDetected ? 'Depot match · unverified' : 'No depot match' })),
     ...(d.gog?.items || []).map(x => ({ ...x, store: 'GOG', key: 'GOG/' + x.id, hint: x.installed ? 'Local manifest' : 'No manifest match' })),
     ...(d.epic?.catalogAddons || []).map(x => ({ ...x, store: 'Epic', key: 'Epic/' + x.appName, name: x.name || x.appName, hint: x.installed ? 'Local manifest' : 'Catalog only' }))
   ];
@@ -87,6 +87,12 @@ async function undo(row) {
     <p v-if="policy.saving" role="status">Saving request preference… Steam requests paused.</p>
     <p v-else-if="policy.error" role="alert">Could not verify the saved preference. Dashboard requests paused. <button class="btn btn-sm" @click="run(() => syncPolicy())">Reload preference</button></p>
     <template v-if="section === 'Catalog'">
+      <p v-if="data?.ok && !data.verifiedFolder" role="status" style="color:var(--text-amber)">Catalog lookup only. No Steam manifest matched this game folder. Confirm the game and edition in your launcher.</p>
+      <p v-if="data?.summary?.steamCoverage">Steam · {{ data.summary.steamCoverage }} · {{ data.summary.metadataCount }}/{{ data.summary.totalSteamDlcs }} details · {{ data.summary.cachedCount }} cached. GOG · {{ data.summary.gogCoverage }}. Cross-store results may belong to another edition.</p>
+      <details v-if="data?.localEvidence?.length" style="margin-bottom:8px">
+        <summary>{{ data.localEvidence.length }} Steam depot numbers match cached add-on names</summary>
+        <div v-for="match in data.localEvidence" :key="match.id">{{ match.name }} · {{ match.id }}</div>
+      </details>
       <p>Ownership is unknown until checked in your store. Your reports are local notes. Depot numbers and files are separate evidence.</p>
       <div v-if="products.length" class="btn-row flow">
         <input v-model="filter" class="input" placeholder="Find an add-on or ID" aria-label="Filter add-ons" />
@@ -111,8 +117,8 @@ async function undo(row) {
                 <option>Unverified</option><option>Installed</option><option>Missing</option>
               </select>
             </label>
-            <button v-if="p.store === 'Steam'" class="btn btn-sm" :disabled="busy" @click="run(() => inspectReceipt(p.parentSteamAppId,p.appId))">Check manifest</button>
-            <button v-if="p.store === 'Steam' && settings.destination !== 'Store only' && (p.isFree || notes[p.key]?.ownership === 'Owned')" class="btn btn-sm btn-emerald" :disabled="busy" @click="run(() => requestDlc({ ...p, reportedOwned: !p.isFree }))">Request download</button>
+            <button v-if="p.store === 'Steam' && data?.verifiedFolder" class="btn btn-sm" :disabled="busy" @click="run(() => inspectReceipt(p.parentSteamAppId,p.appId,p.gameDir))">Check manifest</button>
+            <button v-if="p.store === 'Steam' && data?.verifiedFolder && settings.destination !== 'Store only' && (p.isFree || notes[p.key]?.ownership === 'Owned')" class="btn btn-sm btn-emerald" :disabled="busy" @click="run(() => requestDlc({ ...p, reportedOwned: !p.isFree }))">Request download</button>
             <button class="btn btn-sm btn-indigo" :disabled="busy" @click="run(() => visit(p.store === 'GOG' && notes[p.key]?.ownership === 'Owned' ? routes.GOG[0] : p.storeUrl || routes[p.store][0],p.name))">{{ p.store === 'GOG' && notes[p.key]?.ownership === 'Owned' ? 'Library downloads' : 'Store' }}</button>
           </div>
         </article>
@@ -150,11 +156,11 @@ async function undo(row) {
           <div class="description">
             <strong>{{ row.title || row.name || row.store || 'Local note' }} {{ row.state || '' }}</strong>
             <p>{{ new Date(row.at).toLocaleString() }} · {{ row.detail }}</p>
-            <small v-if="settings.details">{{ row.target || row.root }} {{ row.id }}</small>
+            <small v-if="settings.details">{{ row.target || row.root }} {{ row.id }} {{ row.gameDir || '' }}</small>
             <div v-if="row.files && settings.details" class="files"><div v-for="f in row.files" :key="f.from">{{ f.from }} → {{ f.to }} · {{ f.bytes }} bytes · SHA-256 {{ f.sha256 }}</div></div>
           </div>
           <button v-if="row.files && ['Applied','Interrupted'].includes(row.state)" class="btn btn-sm btn-amber" :disabled="busy" @click="run(() => undo(row))">Review restore</button>
-          <button v-if="row.parent" class="btn btn-sm" :disabled="busy" @click="run(() => inspectReceipt(row.parent,row.id))">Check again</button>
+          <button v-if="row.parent && row.gameDir" class="btn btn-sm" :disabled="busy" @click="run(() => inspectReceipt(row.parent,row.id,row.gameDir))">Check again</button>
         </article>
       </div>
     </template>

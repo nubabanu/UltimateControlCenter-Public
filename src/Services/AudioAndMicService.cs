@@ -10,7 +10,7 @@ using NAudio.Wave;
 
 namespace UltimateControlCenter.Services;
 
-public sealed class AudioAndMicService : IDisposable
+public sealed partial class AudioAndMicService : IDisposable
 {
     private readonly ProcessRunner _runner;
     private static string ApoConfigDir => UniversalPlatformResolver.ResolveEqualizerApoConfigDir();
@@ -130,7 +130,8 @@ public sealed class AudioAndMicService : IDisposable
         _isUccForegroundGetter = isUccForegroundGetter;
         // Bind CoreAudio default-endpoint volume listener on an MTA ThreadPool thread (never the WinForms STA thread!)
         _ = Task.Run(() => EnsureDefaultVolumeSubscription());
-        _ = Task.Run(EnsureKeyboardDriverHealthyIfConfigured);
+        if (!PcProfileManager.LocalOnly && _watchers.GetKeyboardMediaConfigSnapshot().StartKeyboardHelper)
+            _ = Task.Run(EnsureKeyboardDriverHealthyIfConfigured);
     }
 
     private static string BuildUniqueShortLabel(string devName, string roleLabel, bool hasOwnerMmxEq)
@@ -149,7 +150,7 @@ public sealed class AudioAndMicService : IDisposable
 
     public object GetFullAudioAndMicState()
     {
-        bool realtekMultiStream = EnsureRealtekMultiStreamEnabled(force: false);
+        bool realtekMultiStream = EnsureRealtekMultiStreamEnabled(force: false, inspectOnly: true);
         using var enumerator = new MMDeviceEnumerator();
         string defaultRenderId = "";
         string defaultRenderCommsId = "";
@@ -350,14 +351,7 @@ public sealed class AudioAndMicService : IDisposable
         string apoCfgFile = Path.Combine(ApoConfigDir, "config.txt");
         string apoCfgRaw = hasEqApo && File.Exists(apoCfgFile) ? SafeReadText(apoCfgFile) : "";
 
-        // Sync active HRIR & mode from native HeSuVi\hesuvi.txt (HeSuVi.exe GUI) or UCC hesuvi-cinematic.txt,
-        // and ensure config.txt never runs double binaural 7.1 convolution simultaneously!
-        if (hasEqApo && !PcProfileManager.PortableIsolatedMode)
-        {
-            if (TryAutoDeduplicateHeSuViConfigOnDisk(preferUccCinematic: false))
-                apoCfgRaw = File.Exists(apoCfgFile) ? SafeReadText(apoCfgFile) : "";
-        }
-
+        // Read-only, including on desktop. Configuration changes belong to explicit audio actions.
         var hesuviSync = ResolveEffectiveHeSuViStatus(apoCfgRaw);
         string curHrir = hesuviSync.ActiveHrir;
         string hesuviMode = hesuviSync.Mode;
@@ -515,35 +509,63 @@ public sealed class AudioAndMicService : IDisposable
         return m.Success ? m.Value : "";
     }
 
+    internal NativeAudioRouterService MovieRouter=>_router;
+
+    private void SelectVerifiedDefault(MMDeviceEnumerator en,MMDevice device,int[] roles)
+    {
+        if(device.State!=DeviceState.Active)throw new IOException("That device is unavailable.");
+        string Current(int role)
+        {
+            using var active=en.GetDefaultAudioEndpoint(device.DataFlow,(Role)role);
+            return active.ID;
+        }
+        var previous=roles.ToDictionary(r=>r,Current);
+        var policy=(IPolicyConfigNative)new PolicyConfigClientNative();
+        _intentionalSwitchNotifier?.Invoke(6);
+        try
+        {
+            foreach(var role in roles)
+                if(!previous[role].Equals(device.ID,StringComparison.OrdinalIgnoreCase))
+                    Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(device.ID,role));
+            if(!roles.All(r=>Current(r).Equals(device.ID,StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("Windows did not confirm the requested default device.");
+        }
+        catch
+        {
+            foreach(var (role,id) in previous)
+                try
+                {
+                    if(!device.ID.Equals(id,StringComparison.OrdinalIgnoreCase) && Current(role).Equals(device.ID,StringComparison.OrdinalIgnoreCase))
+                        policy.SetDefaultEndpoint(id,role);
+                }
+                catch { }
+            throw;
+        }
+    }
+
+    private void RequireDefault(string deviceId,string scope)
+    {
+        var result=JsonSerializer.SerializeToElement(SetDefaultAudioDeviceByRole(deviceId,scope));
+        if(!result.GetProperty("ok").GetBoolean())throw new IOException(result.GetProperty("message").GetString());
+    }
+
     public object SetDefaultAudioDeviceByRole(string deviceId, string scope = "all")
     {
         if (string.IsNullOrWhiteSpace(deviceId))
             return new { ok = false, message = "Device ID is required." };
         try
         {
-            _intentionalSwitchNotifier?.Invoke(6);
-            EnsureRealtekMultiStreamEnabled(force: false);
-            var policy = (IPolicyConfigNative)new PolicyConfigClientNative();
+            using var en = new MMDeviceEnumerator();
+            using var target = en.GetDevice(deviceId);
             int[] roles = scope.ToLowerInvariant() switch
             {
                 "multimedia" => new[] { 0, 1 },
                 "communications" => new[] { 2 },
-                _ => new[] { 0, 1, 2 }
+                "all" => new[] { 0, 1, 2 },
+                _ => throw new ArgumentOutOfRangeException(nameof(scope))
             };
-            foreach (int r in roles)
-                policy.SetDefaultEndpoint(deviceId, r);
-
-            string friendly = deviceId;
-            try
-            {
-                using var en = new MMDeviceEnumerator();
-                var d = en.GetDevice(deviceId);
-                friendly = GetCachedFriendlyName(d);
-                if (d.DataFlow == DataFlow.Render && d.AudioEndpointVolume.Mute)
-                    d.AudioEndpointVolume.Mute = false;
-            }
-            catch { }
-
+            SelectVerifiedDefault(en,target,roles);
+            string friendly=GetCachedFriendlyName(target);
             string lbl = scope.Equals("communications", StringComparison.OrdinalIgnoreCase) ? "Voice / Communications"
                 : scope.Equals("multimedia", StringComparison.OrdinalIgnoreCase) ? "Main Media / Games"
                 : "Default (All Roles)";
@@ -580,21 +602,18 @@ public sealed class AudioAndMicService : IDisposable
             foreach (var pat in patterns)
             {
                 if (string.IsNullOrWhiteSpace(pat)) continue;
-                var hit = devices.FirstOrDefault(d =>
+                var matches = devices.Where(d =>
                 {
                     string nm = GetCachedFriendlyName(d);
                     if (!string.IsNullOrWhiteSpace(excludeSubstring) && nm.Contains(excludeSubstring, StringComparison.OrdinalIgnoreCase))
                         return false;
                     return nm.Contains(pat, StringComparison.OrdinalIgnoreCase);
-                });
-                if (hit != null)
+                }).Take(2).ToArray();
+                if (matches.Length==1)
                 {
-                    _intentionalSwitchNotifier?.Invoke(6);
-                    var policy = (IPolicyConfigNative)new PolicyConfigClientNative();
-                    for (int r = 0; r <= 2; r++) policy.SetDefaultEndpoint(hit.ID, r);
-                    string friendly = GetCachedFriendlyName(hit);
-                    if (flow == DataFlow.Render && hit.AudioEndpointVolume.Mute)
-                        hit.AudioEndpointVolume.Mute = false;
+                    var hit=matches[0];
+                    SelectVerifiedDefault(en,hit,[0,1,2]);
+                    string friendly=GetCachedFriendlyName(hit);
                     EnsureDefaultVolumeSubscription(forceRebind: true);
                     return (true, friendly);
                 }
@@ -633,7 +652,6 @@ public sealed class AudioAndMicService : IDisposable
     {
         try
         {
-            EnsureRealtekMultiStreamEnabled(force: true);
             _mixFormatCache.Clear();
 
             using var en = new MMDeviceEnumerator();
@@ -641,24 +659,35 @@ public sealed class AudioAndMicService : IDisposable
 
             string primaryName = primaryDeviceId;
             var primaryDev = activeRender.FirstOrDefault(d => d.ID.Equals(primaryDeviceId, StringComparison.OrdinalIgnoreCase));
+            bool Missing(string? id) => !string.IsNullOrWhiteSpace(id) && !activeRender.Any(d=>d.ID.Equals(id,StringComparison.OrdinalIgnoreCase));
+            if(primaryDev==null || Missing(commsDeviceId) || Missing(sourceDeviceId) ||
+                mirrorDeviceIds.Any(Missing) || (outputTargets?.Any(t=>Missing(t.DeviceId))??false))
+                return Task.FromResult<object>(new {ok=false,message="A selected playback device is offline. Refresh outputs."});
+            if(!string.IsNullOrWhiteSpace(micDeviceId) || !string.IsNullOrWhiteSpace(commsMicDeviceId))
+            {
+                var recording=en.EnumerateAudioEndPoints(DataFlow.Capture,DeviceState.Active).Select(d=>d.ID).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if(new[]{micDeviceId,commsMicDeviceId}.Any(id=>!string.IsNullOrWhiteSpace(id) && !recording.Contains(id)))
+                    return Task.FromResult<object>(new {ok=false,message="A selected microphone is offline. Refresh inputs."});
+            }
+            if (_router.HasMirror && (mirrorDeviceIds.Count>0 || outputTargets is {Count:>0}))
+                return Task.FromResult<object>(new {ok=false,message="Stop the existing mirror before starting another group."});
             if (primaryDev != null)
             {
                 primaryName = GetCachedFriendlyName(primaryDev);
-                try { primaryDev.AudioEndpointVolume.Mute = false; } catch { }
                 bool separateComms = !string.IsNullOrWhiteSpace(commsDeviceId) && !commsDeviceId.Equals(primaryDeviceId, StringComparison.OrdinalIgnoreCase);
-                SetDefaultAudioDeviceByRole(primaryDev.ID, separateComms ? "multimedia" : "all");
+                RequireDefault(primaryDev.ID, separateComms ? "multimedia" : "all");
             }
 
             if (!string.IsNullOrWhiteSpace(commsDeviceId))
-                SetDefaultAudioDeviceByRole(commsDeviceId, "communications");
+                RequireDefault(commsDeviceId, "communications");
 
             if (!string.IsNullOrWhiteSpace(micDeviceId))
             {
                 bool separateCommsMic = !string.IsNullOrWhiteSpace(commsMicDeviceId) && !commsMicDeviceId.Equals(micDeviceId, StringComparison.OrdinalIgnoreCase);
-                SetDefaultAudioDeviceByRole(micDeviceId, separateCommsMic ? "multimedia" : "all");
+                RequireDefault(micDeviceId, separateCommsMic ? "multimedia" : "all");
             }
             if (!string.IsNullOrWhiteSpace(commsMicDeviceId))
-                SetDefaultAudioDeviceByRole(commsMicDeviceId, "communications");
+                RequireDefault(commsMicDeviceId, "communications");
 
             var targets = outputTargets != null && outputTargets.Count > 0
                 ? outputTargets.Where(t => !string.Equals(t.DeviceId, sourceDeviceId ?? primaryDeviceId, StringComparison.OrdinalIgnoreCase)).ToList()
@@ -977,7 +1006,6 @@ public sealed class AudioAndMicService : IDisposable
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"Audio Matrix -> {mode}"); } catch { }
         }
-        EnsureRealtekMultiStreamEnabled(force: true);
         _mixFormatCache.Clear();
 
         try
@@ -985,43 +1013,22 @@ public sealed class AudioAndMicService : IDisposable
             using var en = new MMDeviceEnumerator();
             var allActive = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
             var physical = allActive.Where(d => !NativeAudioRouterService.IsAnyVirtualDeviceName(GetCachedFriendlyName(d))).ToList();
-            if (physical.Count == 0) physical = allActive;
-            if (physical.Count == 0)
-                return Task.FromResult<object>(new { ok = false, message = "No active playback devices detected." });
-
-            MMDevice? FindBy(params string[] pats) => physical.FirstOrDefault(d =>
-                pats.Any(p => GetCachedFriendlyName(d).Contains(p, StringComparison.OrdinalIgnoreCase)));
-
-            // Owner rig routes rear Realtek Speakers jack -> MMX 330 PRO Headset; on standard English/Friend PCs,
-            // map Headphones/Headset/USB/Wireless -> Primary Headset (hp1) and Speakers/Lautsprecher -> Speakers (spk)!
-            bool isOwnerAudioLayout = UserCustomizationAndRulesService.DetectIsOwnerRigFast();
-            MMDevice hp1;
-            MMDevice? spk;
-            MMDevice? hp2;
-            if (isOwnerAudioLayout)
+            var roles=_cinema?.LoadCinemaUserState().OutputRoles??new CinemaDevices();
+            var plan=CinemaAndSystemService.MatchSceneOutputs(roles,CinemaAndSystemService.Outputs(),
+                UserCustomizationAndRulesService.DetectIsOwnerRigFast(),PcProfileManager.Current.CouchTvDisplayMatch);
+            MMDevice? Device(AvOutput? selected)=>allActive.FirstOrDefault(d=>d.ID==selected?.Id);
+            MMDevice? hp1=Device(plan.Headphones),hp2=Device(plan.SecondHeadphones),spk=Device(plan.Speakers),tv=Device(plan.Tv);
+            if(mode=="AllTogether")
             {
-                hp1 = FindBy("Lautsprecher (Realtek", "Speakers (Realtek") ?? physical[0];
-                spk = FindBy("Kopfhörer (Realtek", "Headphones (Realtek", "2nd output", "Logitech");
-                hp2 = FindBy("Razer USB", "USB", "Wireless", "Bluetooth", "Headset");
+                using var current=en.GetDefaultAudioEndpoint(DataFlow.Render,Role.Multimedia);
+                hp1=physical.FirstOrDefault(d=>d.ID==current.ID);
             }
-            else
-            {
-                hp1 = FindBy("Headset", "Headphones", "Kopfhörer", "USB Audio", "Wireless", "Bluetooth") ?? physical[0];
-                spk = FindBy("Speakers", "Lautsprecher", "2nd output", "Logitech", "Realtek");
-                if (spk != null && spk.ID == hp1.ID)
-                    spk = physical.FirstOrDefault(d => d.ID != hp1.ID && (GetCachedFriendlyName(d).Contains("Speaker", StringComparison.OrdinalIgnoreCase) || GetCachedFriendlyName(d).Contains("Lautsprecher", StringComparison.OrdinalIgnoreCase)));
-                hp2 = physical.FirstOrDefault(d => d.ID != hp1.ID && (spk == null || d.ID != spk.ID) &&
-                    (GetCachedFriendlyName(d).Contains("Headset", StringComparison.OrdinalIgnoreCase)
-                     || GetCachedFriendlyName(d).Contains("Headphone", StringComparison.OrdinalIgnoreCase)
-                     || GetCachedFriendlyName(d).Contains("USB", StringComparison.OrdinalIgnoreCase)
-                     || GetCachedFriendlyName(d).Contains("Bluetooth", StringComparison.OrdinalIgnoreCase)));
-            }
-            if (hp2 != null && hp2.ID == hp1.ID) hp2 = null;
-            if (hp2 != null && spk != null && hp2.ID == spk.ID) hp2 = null;
-            var tv = FindBy("LG TV", "SSCR2", "SONY TV", "SAMSUNG");
-            // Generic fallback for any 2nd physical output on a friend's PC
-            var anySecond = physical.FirstOrDefault(d => d.ID != hp1.ID);
-            var anySpeakers = spk ?? physical.FirstOrDefault(d => d.ID != hp1.ID && !GetCachedFriendlyName(d).Contains("XG32", StringComparison.OrdinalIgnoreCase));
+            if(mode is not ("SoloSpeakers" or "TvPlusSpeakers") && hp1==null)
+                return Task.FromResult<object>(new {ok=false,message="Assign a connected primary headset in Movies → Playback preferences, or choose outputs manually."});
+            if(mode is "SoloSpeakers" or "SpeakersPlusHeadphones" or "TvPlusSpeakers" && spk==null)
+                return Task.FromResult<object>(new {ok=false,message="Assign a connected room speaker in Movies → Playback preferences."});
+            if(_router.HasMirror && mode is not ("SoloHeadphone1" or "SoloSpeakers"))
+                return Task.FromResult<object>(new {ok=false,message="Stop the existing mirror first."});
 
             List<OutputMirrorTargetConfig> ToTargets(params MMDevice?[] devs) => devs
                 .Where(d => d != null)
@@ -1034,36 +1041,32 @@ public sealed class AudioAndMicService : IDisposable
             {
                 case "SoloHeadphone1":
                     _router.StopOutputGroup();
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    return Task.FromResult<object>(new { ok = true, message = $"Solo Primary Output: {GetCachedFriendlyName(hp1)} (Mirroring OFF)." });
+                    RequireDefault(hp1!.ID, "all");
+                    return Task.FromResult<object>(new { ok = true, message = $"Solo Primary Output: {GetCachedFriendlyName(hp1!)} (Mirroring OFF)." });
 
                 case "SoloSpeakers":
                     _router.StopOutputGroup();
-                    if (anySpeakers == null)
-                        return Task.FromResult<object>(new { ok = false, message = "No separate speakers output is connected. Check the front/secondary jack or plug in speakers." });
-                    SetDefaultAudioDeviceByRole(anySpeakers.ID, "all");
-                    return Task.FromResult<object>(new { ok = true, message = $"Solo Speakers Output: {GetCachedFriendlyName(anySpeakers)} (Mirroring OFF)." });
+                    RequireDefault(spk!.ID, "all");
+                    return Task.FromResult<object>(new { ok = true, message = $"Solo Speakers Output: {GetCachedFriendlyName(spk!)} (Mirroring OFF)." });
 
                 case "DualHeadphonesSame":
                 {
-                    var second = hp2 ?? anySecond;
+                    var second = hp2;
                     if (second == null)
-                        return Task.FromResult<object>(new { ok = false, message = "Only 1 physical output device is connected right now — connect a second headset or speaker to mirror." });
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    SetNucleusPerPlayerAudio(hp1.ID, second.ID);
-                    var res = _router.StartOutputGroup(hp1.ID, ToTargets(second), pauseOnNucleus: true);
+                        return Task.FromResult<object>(new { ok = false, message = "Connect two distinct headphones and assign both in Movies → Playback preferences." });
+                    RequireDefault(hp1!.ID, "all");
+                    var res = _router.StartOutputGroup(hp1!.ID, ToTargets(second), pauseOnNucleus: true);
                     return Task.FromResult<object>(new { ok = res.Ok, message = res.Message, errors = res.Errors });
                 }
 
                 case "DualHeadphonesSplit":
                 {
-                    var second = hp2 ?? anySecond;
+                    var second = hp2;
                     if (second == null)
                         return Task.FromResult<object>(new { ok = false, message = "Connect a second headset/output to configure split audio." });
                     _router.StopOutputGroup();
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    var nuc = SetNucleusPerPlayerAudio(hp1.ID, second.ID);
-                    return Task.FromResult<object>(new { ok = true, message = $"Split Audio Configured: P1 -> {GetCachedFriendlyName(hp1)}, P2 -> {GetCachedFriendlyName(second)}. (Nucleus Settings updated when installed.)", nucleus = nuc });
+                    RequireDefault(hp1!.ID, "all");
+                    return Task.FromResult(SetNucleusPerPlayerAudio(hp1!.ID,second.ID));
                 }
 
                 case "NucleusDeskAndTv":
@@ -1071,19 +1074,16 @@ public sealed class AudioAndMicService : IDisposable
                     if (tv == null)
                         return Task.FromResult<object>(new { ok = false, message = "No TV HDMI audio output is active right now — wake the TV or switch display mode to Extended/TV." });
                     _router.StopOutputGroup();
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    SetNucleusPerPlayerAudio(hp1.ID, tv.ID);
-                    return Task.FromResult<object>(new { ok = true, message = $"Nucleus Split Configured: P1 -> {GetCachedFriendlyName(hp1)}, P2 -> {GetCachedFriendlyName(tv)}." });
+                    RequireDefault(hp1!.ID, "all");
+                    return Task.FromResult(SetNucleusPerPlayerAudio(hp1!.ID,tv.ID));
                 }
 
                 case "SpeakersPlusHeadphones":
                 {
-                    var tgts = ToTargets(hp2, spk);
-                    if (tgts.Count == 0) tgts = ToTargets(anySecond);
-                    if (tgts.Count == 0)
-                        return Task.FromResult<object>(new { ok = false, message = "Only 1 physical output device is connected." });
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    var res = _router.StartOutputGroup(hp1.ID, tgts, pauseOnNucleus: true);
+                    var tgts = ToTargets(spk);
+                    if (spk!.ID==hp1!.ID)return Task.FromResult<object>(new {ok=false,message="Choose separate speakers and headphones."});
+                    RequireDefault(hp1!.ID, "all");
+                    var res = _router.StartOutputGroup(hp1!.ID, tgts, pauseOnNucleus: true);
                     return Task.FromResult<object>(new { ok = res.Ok, message = res.Message, errors = res.Errors });
                 }
 
@@ -1091,19 +1091,20 @@ public sealed class AudioAndMicService : IDisposable
                 {
                     if (tv == null)
                         return Task.FromResult<object>(new { ok = false, message = "No TV HDMI audio device is active right now (TV is off or in single-monitor Desk mode)." });
-                    var secondary = spk ?? hp1;
-                    SetDefaultAudioDeviceByRole(tv.ID, "all");
+                    var secondary = spk!;
+                    if (secondary.ID==tv.ID)return Task.FromResult<object>(new {ok=false,message="Choose separate TV and room speakers."});
+                    RequireDefault(tv.ID, "all");
                     var res = _router.StartOutputGroup(tv.ID, ToTargets(secondary), pauseOnNucleus: true);
                     return Task.FromResult<object>(new { ok = res.Ok, message = res.Message, errors = res.Errors });
                 }
 
                 case "AllTogether":
                 {
-                    var others = physical.Where(d => d.ID != hp1.ID).ToArray();
+                    var others = physical.Where(d => d.ID != hp1!.ID).ToArray();
                     if (others.Length == 0)
                         return Task.FromResult<object>(new { ok = false, message = "Only 1 physical output device is connected right now." });
-                    SetDefaultAudioDeviceByRole(hp1.ID, "all");
-                    var res = _router.StartOutputGroup(hp1.ID, ToTargets(others), pauseOnNucleus: true);
+                    RequireDefault(hp1!.ID, "all");
+                    var res = _router.StartOutputGroup(hp1!.ID, ToTargets(others), pauseOnNucleus: true);
                     return Task.FromResult<object>(new { ok = res.Ok, message = res.Message, errors = res.Errors });
                 }
 
@@ -3155,7 +3156,7 @@ public sealed class AudioAndMicService : IDisposable
                 string cfgRaw = File.Exists(cfgFile) ? SafeReadText(cfgFile) : "";
                 bool wiredEq = Regex.IsMatch(cfgRaw, @"(?im)^\s*Include:\s*" + Regex.Escape(Path.GetFileName(ActiveEqPath)));
                 bool wiredMic = Regex.IsMatch(cfgRaw, @"(?im)^\s*Include:\s*" + Regex.Escape(Path.GetFileName(MicTxtPath)));
-                bool compat16Active = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "audio-compat16-active.flag"));
+                bool compat16Active = File.Exists(FormatRecoveryFile);
 
                 using var en = new MMDeviceEnumerator();
                 var pc = (IPolicyConfigFormat)new PolicyConfigClientNative();
@@ -3529,7 +3530,7 @@ public sealed class AudioAndMicService : IDisposable
     private static string DescribeWfx(IntPtr p)
     {
         if (p == IntPtr.Zero) return "unknown";
-        var w = Marshal.PtrToStructure<WFX>(p);
+        var w = ReadFormat(p);
         string kind = w.tag == 0xFFFE ? (w.sub == new Guid("00000003-0000-0010-8000-00aa00389b71") ? "float" : "PCM") : (w.tag == 3 ? "float" : "PCM");
         int effBits = w.tag == 0xFFFE ? w.valid : w.bits;
         return $"{w.ch}ch {w.rate}Hz {effBits}-bit {kind}";
@@ -3594,11 +3595,10 @@ public sealed class AudioAndMicService : IDisposable
         try
         {
             using var en = new MMDeviceEnumerator();
-            MMDevice? dev = null;
-            if (!string.IsNullOrWhiteSpace(deviceId))
-                try { dev = en.GetDevice(deviceId); } catch { }
-            if (dev == null)
-                dev = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            using var dev = !string.IsNullOrWhiteSpace(deviceId)
+                ? en.GetDevice(deviceId) : en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            if (dev == null || dev.State != DeviceState.Active)
+                return new { ok = false, message = "Selected audio device is offline." };
 
             string devName = GetCachedFriendlyName(dev);
             bool cappedStereo = normMode != "stereo" && ShouldCapRealtekToStereoToProtectRearPink(InspectRealtekJackHealth(forceRefresh: false), devName);
@@ -3783,17 +3783,16 @@ public sealed class AudioAndMicService : IDisposable
         try
         {
             using var en = new MMDeviceEnumerator();
-            MMDevice? dev = null;
-            if (!string.IsNullOrWhiteSpace(deviceId))
-                try { dev = en.GetDevice(deviceId); } catch { }
-            if (dev == null)
-                dev = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            using var dev = !string.IsNullOrWhiteSpace(deviceId)
+                ? en.GetDevice(deviceId) : en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            if (dev == null || dev.State != DeviceState.Active)
+                return new { ok = false, message = "Selected audio device is offline." };
 
             string devName = GetCachedFriendlyName(dev);
             var p = (IPolicyConfigFormat)new PolicyConfigClientNative();
             p.GetDeviceFormat(dev.ID, 0, out IntPtr curPtr);
             string before = DescribeWfx(curPtr);
-            var cur = curPtr != IntPtr.Zero ? Marshal.PtrToStructure<WFX>(curPtr) : default;
+            var cur = ReadFormat(curPtr);
             if (curPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(curPtr);
 
             int reqCh = channels > 0 ? channels : (cur.ch > 0 ? cur.ch : 2);
@@ -3816,7 +3815,11 @@ public sealed class AudioAndMicService : IDisposable
 
             p.GetDeviceFormat(dev.ID, 0, out IntPtr afterPtr);
             string after = DescribeWfx(afterPtr);
+            var measured = ReadFormat(afterPtr);
             if (afterPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(afterPtr);
+            if (hr == 0 && (measured.ch != reqCh || measured.rate != useRate ||
+                (measured.tag == 0xFFFE ? measured.valid : measured.bits) != useBits))
+                return new { ok = false, deviceName = devName, before, after, message = $"Requested format not verified. Windows reports {after}." };
 
             if (hr != 0)
             {
@@ -5087,7 +5090,7 @@ public sealed class AudioAndMicService : IDisposable
         return Marshal.GetDelegateForFunctionPointer<T>(fn);
     }
 
-    public bool EnsureRealtekMultiStreamEnabled(bool force = false)
+    public bool EnsureRealtekMultiStreamEnabled(bool force = false, bool inspectOnly = false)
     {
         if (PcProfileManager.PortableIsolatedMode || !File.Exists(OwnerMicTxtPath))
             return false;
@@ -5144,26 +5147,14 @@ public sealed class AudioAndMicService : IDisposable
                         return true;
                     }
 
+                    _lastMultiStreamActive = false;
+                    if (inspectOnly) return false;
+
                     // Self-heal: turn on PBMultistream = 1 so Front Case Logitech Speakers immediately appear as an independent endpoint!
                     if (GetComVtableSlot<RtSetPBMultistreamDel>(p20179, 8)(p20179, 1) == 0)
                     {
                         _lastMultiStreamActive = true;
-                        Thread.Sleep(1100);
-                        using var en = new MMDeviceEnumerator();
-                        foreach (var d in en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-                        {
-                            if (d.FriendlyName.Contains("Lautsprecher (Realtek", StringComparison.OrdinalIgnoreCase) &&
-                                d.AudioEndpointVolume.MasterVolumeLevelScalar > 0.50f)
-                            {
-                                d.AudioEndpointVolume.MasterVolumeLevelScalar = 0.40f;
-                            }
-                            if ((d.FriendlyName.Contains("Kopfhörer (Realtek", StringComparison.OrdinalIgnoreCase) ||
-                                 d.FriendlyName.Contains("2nd", StringComparison.OrdinalIgnoreCase)) &&
-                                d.AudioEndpointVolume.Mute)
-                            {
-                                d.AudioEndpointVolume.Mute = false;
-                            }
-                        }
+                        // Preserve the user's volume and mute choices on every endpoint.
                         _runner.Log("Realtek MultiStream", "Auto-healed Realtek PBMultistream=1 (Front Logitech Speakers unlocked independently from Rear MMX 330 PRO)");
                         return true;
                     }
@@ -5196,7 +5187,21 @@ public sealed class AudioAndMicService : IDisposable
     private volatile bool _jukeboxPlaying;
     private volatile bool _uccOnMusicTab;
     private string _jukeboxTrackTitle = "";
-    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _pendingJukeboxCommands = new();
+    private sealed record MediaControl(string Id,string Action,string Owner,long Sent);
+    private readonly Lock _mediaQueueGate=new();
+    private readonly List<MediaControl> _pendingJukeboxCommands = [];
+    private string _musicOwner="";
+    private void QueueMusicCommand(string action)
+    {
+        lock(_mediaQueueGate)
+        {
+            if (_pendingJukeboxCommands.Count>=12)_pendingJukeboxCommands.RemoveAt(0);
+            _pendingJukeboxCommands.Add(new(Guid.NewGuid().ToString("N"),action,_musicOwner,Environment.TickCount64));
+        }
+        // The WebView notification only wakes the reader. A repeated response is
+        // recognizable by ID until the player acknowledges it on the next poll.
+        try { _jukeboxWebViewDispatcher?.Invoke(action); } catch { }
+    }
 
     private string _lastMediaKey = "";
     private string _lastMediaSource = "";
@@ -5241,22 +5246,20 @@ public sealed class AudioAndMicService : IDisposable
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
-    public object UpdateJukeboxLiveState(bool active, bool playing, string? trackTitle, bool onMusicTab)
+    public object UpdateJukeboxLiveState(bool active,bool playing,string? trackTitle,bool onMusicTab,
+        string owner="",string[]? receipt=null)
     {
-        _jukeboxActive = active;
-        _jukeboxPlaying = playing;
-        _jukeboxTrackTitle = trackTitle ?? "";
-        _uccOnMusicTab = onMusicTab;
-        var cmds = new List<string>();
-        while (_pendingJukeboxCommands.TryDequeue(out var c)) cmds.Add(c);
-        return new { ok = true, pendingCommands = cmds };
-    }
-
-    public List<string> DrainPendingJukeboxCommands()
-    {
-        var cmds = new List<string>();
-        while (_pendingJukeboxCommands.TryDequeue(out var c)) cmds.Add(c);
-        return cmds;
+        lock(_mediaQueueGate)
+        {
+            _jukeboxActive=active;
+            _jukeboxPlaying=active && playing;
+            _jukeboxTrackTitle=trackTitle??"";
+            _uccOnMusicTab=onMusicTab;
+            _musicOwner=owner;
+            _pendingJukeboxCommands.RemoveAll(c=>c.Owner!=owner || Environment.TickCount64-c.Sent>5000 ||
+                receipt!=null && receipt.Contains(c.Id));
+            return new {ok=true,pendingCommands=_pendingJukeboxCommands.ToArray(),music=CinemaAndSystemService.MusicState()};
+        }
     }
 
     private volatile bool _audioDisposed;
@@ -5762,9 +5765,7 @@ public sealed class AudioAndMicService : IDisposable
             "MediaStop" => "stop",
             _ => "playPause"
         };
-        _pendingJukeboxCommands.Enqueue(jsAction);
-        while (_pendingJukeboxCommands.Count > 8) _pendingJukeboxCommands.TryDequeue(out _);
-        try { _jukeboxWebViewDispatcher?.Invoke(jsAction); } catch { }
+        QueueMusicCommand(jsAction);
         string tgt = string.IsNullOrWhiteSpace(_jukeboxTrackTitle) ? "UCC Music Jukebox" : $"UCC Jukebox ({_jukeboxTrackTitle})";
         RecordKeyEventLog(rawKey, source, mappedAct, tgt);
     }
@@ -5842,15 +5843,13 @@ public sealed class AudioAndMicService : IDisposable
         bool cinemaOpen = IsAnyCinemaPlayerRunning();
         string? activeExternalApp = DetectActiveExternalMediaAudioSession();
 
-        bool routeToJukebox = _jukeboxPlaying
+        bool routeToJukebox = CinemaAndSystemService.MusicActive || _jukeboxPlaying
             || (uccFg && (_jukeboxActive || (_uccOnMusicTab && jsAction == "playPause")))
             || (_jukeboxActive && !cinemaOpen && string.IsNullOrEmpty(activeExternalApp));
 
         if (routeToJukebox)
         {
-            _pendingJukeboxCommands.Enqueue(jsAction);
-            while (_pendingJukeboxCommands.Count > 8) _pendingJukeboxCommands.TryDequeue(out _);
-            try { _jukeboxWebViewDispatcher?.Invoke(jsAction); } catch { }
+            QueueMusicCommand(jsAction);
             string tgt = string.IsNullOrWhiteSpace(_jukeboxTrackTitle)
                 ? "UCC Music Jukebox"
                 : $"UCC Jukebox ({_jukeboxTrackTitle})";
@@ -5889,7 +5888,9 @@ public sealed class AudioAndMicService : IDisposable
 
     private static bool IsAnyCinemaPlayerRunning()
     {
-        return ActiveProcessSnapshotService.AnyProcessRunning(1200, "mpv", "mpc-hc64", "mpc-hc", "mpc-be64", "vlc");
+        var snapshot=ActiveProcessSnapshotService.Shared.GetSnapshot(1200);
+        return (snapshot.PidsByStem.TryGetValue("mpv",out var mpv) && mpv.Any(pid=>!CinemaAndSystemService.IsMusicPlayer(pid))) ||
+            ActiveProcessSnapshotService.AnyProcessRunning(1200,"mpc-hc64","mpc-hc","mpc-be64","vlc");
     }
 
     private string? DetectActiveExternalMediaAudioSession()
@@ -5999,36 +6000,29 @@ public sealed class AudioAndMicService : IDisposable
 
     public object EnsureKeyboardDriverHealthyIfConfigured()
     {
+        if (PcProfileManager.LocalOnly)
+            return new {ok=false,healed=false,message="Razer launch is unavailable in a local preview."};
         try
         {
             RefreshDetectedMediaKeyboards(force: true);
             if (!_cachedHasRazerKeyboard)
                 return new { ok = true, healed = false, message = "No Razer Synapse keyboard helper required." };
 
-            // Ensure RazerAppEngine.exe is NEVER throttled to GpuPreference=1 (which stalls Synapse 4's hidden Chromium media wheel process)
+            // Do not change the user's Windows GPU allocation or lighting settings.
             string razerExe = UniversalPlatformResolver.ResolveToolExe("razer-engine");
-            try
-            {
-                using var gp = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", writable: true);
-                if (gp != null)
-                {
-                    foreach (var valName in gp.GetValueNames().Where(v => v.Contains("RazerAppEngine.exe", StringComparison.OrdinalIgnoreCase)).ToList())
-                        gp.DeleteValue(valName, throwOnMissingValue: false);
-                }
-            }
-            catch { }
-
             int count = ActiveProcessSnapshotService.CountRunningProcesses("RazerAppEngine", maxAgeMs: 0);
             if (count > 0)
-                return new { ok = true, healed = false, razerProcesses = count, message = $"Razer Synapse 4 media & volume wheel driver is healthy ({count} processes active)." };
+                return new { ok = true, healed = false, razerProcesses = count, message = $"Razer AppEngine is running ({count} processes). Test the media keys to verify operation." };
 
-            var cfg = _watchers.GetKeyboardMediaConfigSnapshot();
-            if (!cfg.AutoHealKeyboardDriver || !File.Exists(razerExe))
+            if (!File.Exists(razerExe))
                 return new { ok = false, healed = false, razerProcesses = 0, message = "RazerAppEngine.exe is not running." };
 
             _runner.LaunchDetached(razerExe, "--url-params=apps=synapse,chroma-app --launch-force-hidden=synapse,chroma-app --autoStart=1");
-            _runner.Log("Keyboard Media", "Auto-healed Razer Synapse 4 background service for BlackWidow V4 volume wheel & media keys");
-            return new { ok = true, healed = true, message = "Razer Synapse 4 restarted cleanly in hidden tray mode — BlackWidow V4 volume wheel & 4 media keys active!" };
+            bool detected = SpinWait.SpinUntil(() => ActiveProcessSnapshotService.CountRunningProcesses("RazerAppEngine",maxAgeMs:100)>0,2200);
+            _runner.Log("Keyboard Media",detected?"Razer AppEngine started":"Razer AppEngine launch not confirmed");
+            return new {ok=detected,healed=detected,message=detected?
+                "Razer AppEngine started. Test the media keys on your keyboard.":
+                "Startup was requested but Razer AppEngine has not been detected."};
         }
         catch (Exception ex)
         {

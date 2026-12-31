@@ -65,6 +65,7 @@ public sealed class UpdateCheckResult
     public string DownloadUrl { get; set; } = "";
     public string LocalZipPath { get; set; } = "";
     public string ExpectedSha256 { get; set; } = "";
+    public string OfferId => ReviewedFiles.Digest(new { CurrentVersion, LatestVersion, SourceUsed, LocalZipPath, DownloadUrl, ExpectedSha256, PublishedAt });
     public string ReleaseNotes { get; set; } = "";
     public string PublishedAt { get; set; } = "";
     public bool UsedFallbackSource { get; set; }
@@ -113,6 +114,7 @@ public sealed class SentryTelemetryAndUpdaterService
     private long _sentryFailCount;
     private string _lastSentryStatus = "Opt-in disabled (local offline trace log active)";
     private volatile UpdateCheckResult? _lastUpdateCheck;
+    private long _checkGeneration;
     private readonly SemaphoreSlim _stageGate = new(1, 1);
     private sealed record Transfer(string Phase, long Received = 0, long? Total = null, string? Message = null);
     private volatile Transfer _transfer = new("idle");
@@ -591,7 +593,8 @@ public sealed class SentryTelemetryAndUpdaterService
         {
             ok = true,
             currentVersion = GetCurrentAppVersion(),
-            hasRollbackBackup = Directory.Exists(rollbackDir),
+            hasRollbackBackup = File.Exists(Path.Combine(rollbackDir, "UltimateControlCenter.exe")),
+            lastRestart = AppUpdatePackage.LastReport(Path.GetDirectoryName(rollbackDir)!),
             rollbackDir,
             lastCheck = _lastUpdateCheck,
             transfer = _transfer,
@@ -617,6 +620,10 @@ public sealed class SentryTelemetryAndUpdaterService
     {
         lock (_lock)
         {
+            if (_stageGate.CurrentCount == 0) return new { ok = false, message = "Wait for the current transfer before changing sources." };
+            _checkGeneration++;
+            _lastUpdateCheck = null;
+            _transfer = new("idle");
             if (body.TryGetProperty("enabled", out var en) && en.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _updaterCfg.Enabled = en.GetBoolean();
             if (body.TryGetProperty("autoCheckOnStartup", out var ac) && ac.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -670,13 +677,31 @@ public sealed class SentryTelemetryAndUpdaterService
     {
         string cur = GetCurrentAppVersion();
         SelfUpdaterConfig cfg;
-        lock (_lock) cfg = _updaterCfg;
+        long generation;
+        lock (_lock)
+        {
+            generation = ++_checkGeneration;
+            _lastUpdateCheck = null;
+            cfg = JsonSerializer.SerializeToElement(_updaterCfg).Deserialize<SelfUpdaterConfig>()!;
+        }
+        UpdateCheckResult Store(UpdateCheckResult result)
+        {
+            lock (_lock)
+            {
+                if (generation != _checkGeneration) return new UpdateCheckResult
+                {
+                    Ok = false, CurrentVersion = cur, DirectDownloadAvailable = false,
+                    Message = "This result was superseded. Check the selected source again."
+                };
+                _lastUpdateCheck = result;
+                return result;
+            }
+        }
 
         if (!cfg.Enabled)
         {
             var dis = new UpdateCheckResult { Ok = true, CurrentVersion = cur, LatestVersion = cur, UpdateAvailable = false, DirectDownloadAvailable = false, SourceUsed = "disabled", Message = "Self-updater is toggled OFF." };
-            _lastUpdateCheck = dis;
-            return dis;
+            return Store(dis);
         }
 
         const string PrivateZipDistributionMsg =
@@ -740,8 +765,7 @@ public sealed class SentryTelemetryAndUpdaterService
                             res.Message = PrivateZipDistributionMsg;
                         }
                     }
-                    _lastUpdateCheck = res;
-                    return res;
+                    return Store(res);
                 }
                 if (res != null && !string.IsNullOrWhiteSpace(res.Message)) errors.Add($"{src}: {res.Message}");
             }
@@ -761,8 +785,7 @@ public sealed class SentryTelemetryAndUpdaterService
             SourceUsed = "none",
             Message = $"No update source reachable ({string.Join(" | ", errors)}). App continues running 100% locally."
         };
-        _lastUpdateCheck = fail;
-        return fail;
+        return Store(fail);
     }
 
     private static async Task<UpdateCheckResult> CheckCloudflarePortalAsync(SelfUpdaterConfig cfg, string cur, CancellationToken ct)
@@ -913,11 +936,12 @@ public sealed class SentryTelemetryAndUpdaterService
             DirectDownloadAvailable = true,
             SourceUsed = "local_folder",
             LocalZipPath = best.Path,
+            ExpectedSha256 = newer ? ComputeFileSha256(best.Path) : "",
             Message = newer ? $"Local update archive v{best.Version} ready in {dir}!" : $"Local folder latest is v{best.Version} (installed: v{cur})."
         };
     }
 
-    public async Task<object> ApplyStagedUpdateAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly = false, CancellationToken ct = default)
+    public async Task<object> ApplyStagedUpdateAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly = false, CancellationToken ct = default, string? offerId = null)
     {
         if (!await _stageGate.WaitAsync(0, ct))
             return new { ok = false, message = "Another update is already in progress." };
@@ -925,7 +949,7 @@ public sealed class SentryTelemetryAndUpdaterService
         try
         {
             _transfer = new("preparing");
-            var result = await StageCoreAsync(zipPathOverride, downloadUrlOverride, expectedSha256, dryRunOnly, ct);
+            var result = await StageCoreAsync(zipPathOverride, downloadUrlOverride, expectedSha256, dryRunOnly, ct, offerId);
             var info = JsonSerializer.SerializeToElement(result);
             restarting = info.TryGetProperty("restarting", out var r) && r.GetBoolean();
             bool success = info.TryGetProperty("ok", out var ok) && ok.GetBoolean();
@@ -941,10 +965,23 @@ public sealed class SentryTelemetryAndUpdaterService
         finally { EndTransfer(restarting); }
     }
 
-    private async Task<object> StageCoreAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly = false, CancellationToken ct = default)
+    private async Task<object> StageCoreAsync(string? zipPathOverride, string? downloadUrlOverride, string? expectedSha256, bool dryRunOnly, CancellationToken ct, string? offerId)
     {
         SelfUpdaterConfig cfg;
-        lock (_lock) cfg = _updaterCfg;
+        UpdateCheckResult? reviewed;
+        bool localTest;
+        lock (_lock)
+        {
+            cfg = _updaterCfg;
+            reviewed = _lastUpdateCheck;
+            localTest = offerId == null && dryRunOnly && !string.IsNullOrWhiteSpace(zipPathOverride) && string.IsNullOrWhiteSpace(downloadUrlOverride) && reviewed?.LocalZipPath != zipPathOverride;
+            if (!localTest && (reviewed == null || !reviewed.Ok || !reviewed.DirectDownloadAvailable ||
+                (offerId != null && reviewed.OfferId != offerId) ||
+                (!dryRunOnly && !reviewed.UpdateAvailable) ||
+                reviewed.LocalZipPath != (zipPathOverride ?? "") || reviewed.DownloadUrl != (downloadUrlOverride ?? "") ||
+                !string.Equals(reviewed.ExpectedSha256, expectedSha256 ?? "", StringComparison.OrdinalIgnoreCase)))
+                return new { ok = false, message = "The selected source or release changed. Check for updates again." };
+        }
 
         if (UpdateOverlapsSettings(AppContext.BaseDirectory, ProcessRunner.GameToolsDir))
             return new { ok = false, message = SharedFolderMessage };
@@ -1050,7 +1087,7 @@ public sealed class SentryTelemetryAndUpdaterService
 
         _transfer = new("verifying");
         string actualSha = ComputeFileSha256(targetZip);
-        if (cfg.VerifySha256 && !string.IsNullOrWhiteSpace(expectedSha256)
+        if (!string.IsNullOrWhiteSpace(expectedSha256)
             && !actualSha.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             try { File.Delete(targetZip); } catch { }
@@ -1062,11 +1099,24 @@ public sealed class SentryTelemetryAndUpdaterService
         _transfer = new("extracting");
         ZipFile.ExtractToDirectory(targetZip, extractDir, true);
 
-        string? foundExe = Directory.EnumerateFiles(extractDir, "UltimateControlCenter.exe", SearchOption.AllDirectories).FirstOrDefault();
+        string? foundExe = Directory.EnumerateFiles(extractDir, "UltimateControlCenter.exe", SearchOption.AllDirectories).SingleOrDefault();
         if (string.IsNullOrEmpty(foundExe))
             return new { ok = false, message = "Archive does not contain UltimateControlCenter.exe — aborted safely." };
 
         string stagedAppDir = Path.GetDirectoryName(foundExe)!;
+        if (localTest)
+            return new { ok = true, dryRun = true, verified = false, sha256 = actualSha, stagedAppDir, message = "Archive readable. Check a release before installing." };
+        AppUpdatePackage.Validate(stagedAppDir, reviewed!.LatestVersion);
+        lock (_lock)
+        {
+            if (reviewed.OfferId != _lastUpdateCheck?.OfferId)
+                return new { ok = false, message = "Release changed during staging. Check again." };
+            if (string.IsNullOrEmpty(reviewed.ExpectedSha256))
+            {
+                reviewed.ExpectedSha256 = actualSha;
+                return new { ok = dryRunOnly, dryRun = true, sha256 = actualSha, message = "No published checksum. Review the downloaded SHA-256 before installing." };
+            }
+        }
         if (dryRunOnly)
         {
             return new { ok = true, dryRun = true, sha256 = actualSha, stagedAppDir, message = $"Verified update archive (SHA-256 {actualSha[..12]}...) — ready to apply." };
@@ -1079,13 +1129,7 @@ public sealed class SentryTelemetryAndUpdaterService
         string liveAppDir = AppContext.BaseDirectory.TrimEnd('\\');
         string rollbackDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "app_prev_rollback");
 
-        var psi = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -ParentPid {Environment.ProcessId} -StagedAppDir \"{stagedAppDir}\" -LiveAppDir \"{liveAppDir}\" -RollbackDir \"{rollbackDir}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
+        var psi = AppUpdatePackage.Installer(scriptPath, stagedAppDir, liveAppDir, rollbackDir);
         _installer = Process.Start(psi) ?? throw new InvalidOperationException("Installer did not start.");
         _runner.Log("Self-Updater", $"Launched atomic update swapper (SHA-256 {actualSha[..12]}...). Waiting for graceful shutdown.");
         return new { ok = true, sha256 = actualSha, restarting = true, message = "The update is ready. UCC will restart after closing." };
@@ -1125,13 +1169,8 @@ public sealed class SentryTelemetryAndUpdaterService
         {
             if (Directory.Exists(swapStage)) Directory.Delete(swapStage, true);
             CopyDirectoryRecursive(rollbackDir, swapStage);
-            var psi = new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" -ParentPid {Environment.ProcessId} -StagedAppDir \"{swapStage}\" -LiveAppDir \"{liveAppDir}\" -RollbackDir \"{rollbackDir}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            AppUpdatePackage.Validate(swapStage, null);
+            var psi = AppUpdatePackage.Installer(scriptPath, swapStage, liveAppDir, rollbackDir);
             _installer = Process.Start(psi) ?? throw new InvalidOperationException("Installer did not start.");
             _runner.Log("Self-Updater", "Started 1-click rollback to previous Ultimate Control Center build.");
             return new { ok = true, restarting = true, message = "Restoring previous build — Ultimate Control Center will restart in 2 seconds with all settings intact." };

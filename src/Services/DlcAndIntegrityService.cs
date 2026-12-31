@@ -107,30 +107,39 @@ public sealed partial class DlcAndIntegrityService
     // =========================================================================
     // 1. UNCAPPED MULTI-STORE OFFICIAL DLC & EXPANSION MANAGER (STEAM + GOG + EPIC)
     // =========================================================================
-    public async Task<object> GetComprehensiveGameDlcsAsync(string title, string? steamAppId = null, string? gameDir = null, bool forceRefresh = false)
+    public async Task<object> GetComprehensiveGameDlcsAsync(string title, string? steamAppId = null, string? gameDir = null, bool forceRefresh = false, int offset = 0)
     {
+        offset = Math.Clamp(offset, 0, int.MaxValue - 120);
         string rawTitle = (title ?? "").Trim();
         string cleanTitle = CleanTitleForStoreLookup(rawTitle, gameDir);
         string cleanSteamId = (steamAppId ?? "").Trim();
         if (string.IsNullOrEmpty(cleanTitle) && !Regex.IsMatch(cleanSteamId, @"^\d+$"))
             return new { ok = false, message = "Provide a game title or Steam AppID." };
 
+        bool suppliedId = Regex.IsMatch(cleanSteamId, @"^\d+$");
         // Resolve Steam AppID by store search if non-Steam
         if (!Regex.IsMatch(cleanSteamId, @"^\d+$") && !string.IsNullOrEmpty(cleanTitle))
             cleanSteamId = await ResolveSteamAppIdByTitleAsync(cleanTitle);
 
         // Parse local Steam appmanifest InstalledDepots (with exact byte sizes!)
-        var (acfPath, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(cleanSteamId);
+        var (acfPath, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(cleanSteamId, suppliedId ? gameDir ?? "" : "");
+        bool verifiedFolder = !string.IsNullOrEmpty(acfPath);
         var mountedOrShared = new HashSet<string>(sharedDepots, StringComparer.OrdinalIgnoreCase);
 
         // Fetch UNCAPPED official Steam Store DLC list
         var steamDlcs = new List<object>();
-        int totalSteamDlcCount = 0;
+        int totalSteamDlcCount = 0, metadataCount = 0, cachedCount = 0;
+        bool catalogRead = false;
+        var localEvidence = ReadOfflineDlcMatches(Path.Combine(_ccDir, "steam-offline-appinfo-cache.json"), installedDepots.Keys);
+        var localNames = localEvidence.ToDictionary(x => x.Id, x => x.Name);
         if (!string.IsNullOrEmpty(cleanSteamId))
         {
-            var allDlcIds = await FetchAllSteamDlcIdsForAppAsync(cleanSteamId);
+            var (allDlcIds, available) = await FetchAllSteamDlcIdsForAppAsync(cleanSteamId);
+            catalogRead = available;
             totalSteamDlcCount = allDlcIds.Count;
-            var metas = await HydrateSteamDlcMetadataBatchAsync(allDlcIds, forceRefresh);
+            var (metas, cached) = await HydrateSteamDlcMetadataBatchAsync(allDlcIds, forceRefresh, offset);
+            cachedCount = cached;
+            metadataCount = metas.Count;
 
             foreach (var did in allDlcIds)
             {
@@ -147,7 +156,8 @@ public sealed partial class DlcAndIntegrityService
                 steamDlcs.Add(new
                 {
                     appId = did,
-                    name = m?.Name ?? $"Steam DLC #{did}",
+                    name = m?.Name ?? localNames.GetValueOrDefault(did) ?? $"Steam DLC #{did}",
+                    metadataAvailable = m != null,
                     price = isFree ? "Free" : (m?.PriceFormatted ?? ""),
                     initialPrice = m?.InitialPriceFormatted ?? "",
                     discountPct = m?.DiscountPercent ?? 0,
@@ -167,7 +177,7 @@ public sealed partial class DlcAndIntegrityService
 
         // Local GOG goggame-*.info DLC manifests + Public GOG Store DLC catalog
         var localGogDlcs = ScanLocalGogDlcManifests(gameDir);
-        var storeGogDlcs = await FetchGogCatalogDlcsAsync(cleanTitle, localGogDlcs.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        var (storeGogDlcs, gogRead) = await FetchGogCatalogDlcsAsync(cleanTitle, localGogDlcs.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
         // Local Epic (.item + .egstore + Headless Legendary/Heroic installed & metadata catalog)
         var (localEpicAddons, legendaryCatalogAddons) = ScanLocalEpicAndLegendaryAddons(gameDir, cleanTitle);
@@ -182,8 +192,14 @@ public sealed partial class DlcAndIntegrityService
             title = cleanTitle,
             steamAppId = cleanSteamId,
             acfPath,
+            verifiedFolder,
+            catalogMatch = verifiedFolder ? "installation" : suppliedId ? "catalog-id" : "title",
+            localEvidence,
             summary = new
             {
+                steamCoverage = !catalogRead ? "unavailable" : metadataCount < totalSteamDlcCount ? "partial" : "complete",
+                gogCoverage = !gogRead ? "unavailable" : "title search",
+                metadataCount, cachedCount, localDepotMatches = localEvidence.Count, verifiedFolder,
                 totalSteamDlcs = totalSteamDlcCount,
                 installedSteamDlcs = steamDlcs.Count(x => ((dynamic)x).depotDetected),
                 freeClaimableSteamDlcs = steamDlcs.Count(x => ((dynamic)x).isFree && !((dynamic)x).depotDetected),
@@ -196,6 +212,7 @@ public sealed partial class DlcAndIntegrityService
             steam = new
             {
                 appId = cleanSteamId,
+                offset, nextOffset = offset + 120 < totalSteamDlcCount ? offset + 120 : (int?)null,
                 totalDlcCount = totalSteamDlcCount,
                 shownCount = steamDlcs.Count,
                 items = steamDlcs,
@@ -237,7 +254,7 @@ public sealed partial class DlcAndIntegrityService
             {
                 string normTarget = NormalizeKey(cleanTitle);
                 bool queryIsDlcSubItem = Regex.IsMatch(cleanTitle, @"(?i)\b(upgrade|soundtrack|ost|artbook|season\s+pass)\b");
-                string? fallbackBaseId = null;
+                var exact = new HashSet<long>();
 
                 foreach (var it in arr.EnumerateArray())
                 {
@@ -245,64 +262,87 @@ public sealed partial class DlcAndIntegrityService
                     if (!it.TryGetProperty("id", out var idEl) || !idEl.TryGetInt64(out long sid)) continue;
                     bool isSubItem = !queryIsDlcSubItem && Regex.IsMatch(nm, @"(?i)\b(deluxe\s+upgrade|edition\s+upgrade|upgrade\s+pack|soundtrack|\bost\b|artbook|bonus\s+content|season\s+pass|demo|playtest)\b");
                     string normNm = NormalizeKey(CleanTitleForStoreLookup(nm));
-                    if (!isSubItem && normNm == normTarget)
-                        return sid.ToString();
-                    if (!isSubItem && fallbackBaseId == null && (normNm.StartsWith(normTarget, StringComparison.Ordinal) || normTarget.StartsWith(normNm, StringComparison.Ordinal)))
-                        fallbackBaseId = sid.ToString();
+                    if (!isSubItem && normNm == normTarget && normTarget.Length > 0) exact.Add(sid);
                 }
-                if (!string.IsNullOrEmpty(fallbackBaseId))
-                    return fallbackBaseId;
-                if (arr[0].TryGetProperty("id", out var fId) && fId.TryGetInt64(out long firstSid))
-                    return firstSid.ToString();
+                if (exact.Count == 1) return exact.Single().ToString();
             }
         }
         catch { }
         return "";
     }
 
-    private async Task<List<string>> FetchAllSteamDlcIdsForAppAsync(string appId)
+    internal sealed record LocalDlcEvidence(string Id, string Name);
+
+    internal static List<LocalDlcEvidence> ReadOfflineDlcMatches(string cache, IEnumerable<string> depots)
+    {
+        HashSet<string> ids = new(depots);
+        if (ids.Count == 0 || !File.Exists(cache)) return [];
+        try
+        {
+            using var stream = File.OpenRead(cache);
+            using var data = JsonDocument.Parse(stream);
+            var results = new List<LocalDlcEvidence>();
+            foreach (var item in data.RootElement.GetProperty("Apps").EnumerateArray())
+            {
+                if (!item.TryGetProperty("AppId", out var id) || !ids.Contains(id.ToString()) ||
+                    !item.TryGetProperty("Type", out var kind) || !kind.ToString().Equals("dlc", StringComparison.OrdinalIgnoreCase)) continue;
+                results.Add(new(id.ToString(), item.TryGetProperty("Name", out var name) ? name.ToString() : id.ToString()));
+                ids.Remove(id.ToString());
+            }
+            return results;
+        }
+        catch { return []; }
+    }
+
+    private async Task<(List<string> Ids, bool Available)> FetchAllSteamDlcIdsForAppAsync(string appId)
     {
         var ids = new List<string>();
         try
         {
             string json = await Http.GetStringAsync($"https://store.steampowered.com/api/appdetails?appids={appId}&l=english");
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty(appId, out var appObj) &&
-                appObj.TryGetProperty("success", out var okEl) && okEl.GetBoolean() &&
-                appObj.TryGetProperty("data", out var data) &&
-                data.TryGetProperty("dlc", out var dlcArr) && dlcArr.ValueKind == JsonValueKind.Array)
+            if (!doc.RootElement.TryGetProperty(appId, out var app) || !app.TryGetProperty("success", out var success) ||
+                !success.GetBoolean() || !app.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+                return (ids, false);
+            if (data.TryGetProperty("dlc", out var array))
             {
-                foreach (var el in dlcArr.EnumerateArray())
+                if (array.ValueKind != JsonValueKind.Array) return (ids, false);
+                foreach (var el in array.EnumerateArray())
                     if (el.TryGetInt64(out long did)) ids.Add(did.ToString());
             }
+            return (ids.Distinct().ToList(), true);
         }
-        catch { }
-        return ids;
+        catch { return (ids, false); }
     }
 
-    private async Task<Dictionary<string, CachedSteamDlcMeta>> HydrateSteamDlcMetadataBatchAsync(List<string> dlcIds, bool forceRefresh)
+    private static readonly SemaphoreSlim MetadataSlots = new(6, 6);
+    internal static List<string> MetadataPage(List<string> ids,int offset,int size) =>
+        ids.Skip(Math.Max(0,offset)).Take(size).ToList();
+
+    private async Task<(Dictionary<string, CachedSteamDlcMeta> Items, int Cached)> HydrateSteamDlcMetadataBatchAsync(List<string> dlcIds, bool forceRefresh, int offset = 0)
     {
         var result = new Dictionary<string, CachedSteamDlcMeta>(StringComparer.OrdinalIgnoreCase);
-        if (dlcIds.Count == 0) return result;
+        if (dlcIds.Count == 0) return (result, 0);
 
         long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var toFetch = new List<string>();
-
+        var page = MetadataPage(dlcIds,offset,120).ToHashSet(StringComparer.OrdinalIgnoreCase);
         lock (_lock)
         {
             foreach (var id in dlcIds)
             {
-                if (!forceRefresh && _dlcMetaCache.TryGetValue(id, out var hit) && (nowUnix - hit.CachedAtUnix) < 86400 * 3)
+                if ((!forceRefresh || !page.Contains(id)) && _dlcMetaCache.TryGetValue(id, out var hit) && (nowUnix - hit.CachedAtUnix) is >= 0 and < 259200)
                     result[id] = hit;
-                else
+                else if (page.Contains(id))
                     toFetch.Add(id);
             }
         }
 
+        int cached = result.Count;
         if (toFetch.Count > 0)
         {
             // Hydrate up to 120 uncached DLCs per call in polite parallel workers (6 concurrent)
-            using var sem = new SemaphoreSlim(6, 6);
+            var sem = MetadataSlots;
             var tasks = toFetch.Take(120).Select(async did =>
             {
                 await sem.WaitAsync();
@@ -350,7 +390,7 @@ public sealed partial class DlcAndIntegrityService
             SaveDlcMetaCache();
         }
 
-        return result;
+        return (result, cached);
     }
 
     private static string CleanTitleForStoreLookup(string rawTitle, string? gameDir = null)
@@ -386,12 +426,13 @@ public sealed partial class DlcAndIntegrityService
         return Regex.Replace(s, @"\s{2,}", " ").Trim(' ', '-', '_', ':');
     }
 
-    private static List<LocalGogDlcItem> ScanLocalGogDlcManifests(string? gameDir)
+    internal static List<LocalGogDlcItem> ScanLocalGogDlcManifests(string? gameDir)
     {
         var list = new List<LocalGogDlcItem>();
         if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir)) return list;
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string rootGameId = "";
+        string rootGameId = UniversalGameUpdaterService.ReadStandaloneGogDiskMetadata(gameDir).ProductId;
+        if (rootGameId.Length == 0) return list;
 
         try
         {
@@ -421,20 +462,8 @@ public sealed partial class DlcAndIntegrityService
                 {
                     var j = JsonNode.Parse(File.ReadAllText(infoPath));
                     string gid = j?["gameId"]?.ToString() ?? "";
-                    string rid = j?["rootGameId"]?.ToString() ?? gid;
-                    if (!string.IsNullOrEmpty(gid) && gid.Equals(rid, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(rootGameId))
-                        rootGameId = rid;
-                }
-                catch { }
-            }
-
-            foreach (var infoPath in infoFiles)
-            {
-                try
-                {
-                    var j = JsonNode.Parse(File.ReadAllText(infoPath));
-                    string gid = j?["gameId"]?.ToString() ?? "";
-                    string rid = j?["rootGameId"]?.ToString() ?? rootGameId;
+                    string rid = j?["rootGameId"]?.ToString() ?? "";
+                    if (rid != rootGameId || !Path.GetFileName(infoPath).Equals($"goggame-{gid}.info", StringComparison.OrdinalIgnoreCase)) continue;
                     string name = j?["name"]?.ToString() ?? Path.GetFileNameWithoutExtension(infoPath);
                     if (!string.IsNullOrEmpty(gid) && !gid.Equals(rid, StringComparison.OrdinalIgnoreCase) && seenIds.Add(gid))
                     {
@@ -785,16 +814,16 @@ public sealed partial class DlcAndIntegrityService
         return packs;
     }
 
-    private async Task<List<object>> FetchGogCatalogDlcsAsync(string cleanTitle, HashSet<string> installedIds)
+    private async Task<(List<object> Items, bool Available)> FetchGogCatalogDlcsAsync(string cleanTitle, HashSet<string> installedIds)
     {
         var gogItems = new List<object>();
-        if (string.IsNullOrWhiteSpace(cleanTitle)) return gogItems;
+        if (string.IsNullOrWhiteSpace(cleanTitle)) return (gogItems, false);
         try
         {
             string encTitle = Uri.EscapeDataString(cleanTitle);
             string gogJson = await Http.GetStringAsync($"https://catalog.gog.com/v1/catalog?productType=in:dlc&query=like:{encTitle}&limit=48");
             using var doc = JsonDocument.Parse(gogJson);
-            if (!doc.RootElement.TryGetProperty("products", out var prods) || prods.ValueKind != JsonValueKind.Array) return gogItems;
+            if (!doc.RootElement.TryGetProperty("products", out var prods) || prods.ValueKind != JsonValueKind.Array) return (gogItems, false);
 
             string normTarget = NormalizeKey(cleanTitle);
             var tokens = normTarget.Split(' ', StringSplitOptions.RemoveEmptyEntries)
@@ -839,15 +868,17 @@ public sealed partial class DlcAndIntegrityService
                 });
             }
         }
-        catch { }
-        return gogItems;
+        catch { return (gogItems, false); }
+        return (gogItems, true);
     }
 
     // =========================================================================
     // 2. LIBRARY-WIDE "1-CLICK OFFICIAL FREE DLC & ADD-ON CLAIMER" (STEAM + GOG)
     // =========================================================================
-    public async Task<object> ScanLibraryFreeDlcsAsync(int maxGames = 60)
+    public async Task<object> ScanLibraryFreeDlcsAsync(int maxGames = 60, int offset = 0)
     {
+        offset = Math.Clamp(offset,0,int.MaxValue-40);
+        int hasMore = 0;
         int cap = Math.Clamp(maxGames, 5, 500);
         var allGames = _tasteSpace?.GetEnrichedGames(false) ?? new List<JsonObject>();
         var installedAll = allGames
@@ -868,11 +899,11 @@ public sealed partial class DlcAndIntegrityService
                 if (src.Contains("GOG", StringComparison.OrdinalIgnoreCase)) return true;
                 return !string.IsNullOrEmpty(dir) && Directory.Exists(dir) && Directory.EnumerateFiles(dir, "goggame-*.info", SearchOption.TopDirectoryOnly).Any();
             })
-            .Take(Math.Min(cap, 100))
+            .Take(Math.Max(0, cap - steamInstalled.Count))
             .ToList();
 
         var claimable = new ConcurrentBag<object>();
-        int totalFreeFound = 0;
+        int totalFreeFound = 0, completedSteam = 0, completedGog = 0, partial = 0, unavailable = 0, fromCache = 0;
 
         using var sem = new SemaphoreSlim(6, 6);
         var steamTasks = steamInstalled.Select(async g =>
@@ -884,11 +915,15 @@ public sealed partial class DlcAndIntegrityService
                 string gName = g["name"]?.ToString() ?? "";
                 string appId = g["steamAppId"]!.ToString();
 
-                var (_, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(appId);
-                var dlcIds = await FetchAllSteamDlcIdsForAppAsync(appId);
-                if (dlcIds.Count == 0) return;
-
-                var metas = await HydrateSteamDlcMetadataBatchAsync(dlcIds.Take(40).ToList(), false);
+                var (acf, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(appId, g["dir"]?.ToString() ?? "");
+                if (acf.Length == 0) { Interlocked.Increment(ref unavailable); return; }
+                var (dlcIds, reached) = await FetchAllSteamDlcIdsForAppAsync(appId);
+                if (!reached) { Interlocked.Increment(ref unavailable); return; }
+                if (dlcIds.Count > offset+40) Interlocked.Exchange(ref hasMore,1);
+                var (metas, hits) = await HydrateSteamDlcMetadataBatchAsync(MetadataPage(dlcIds,offset,40), false);
+                Interlocked.Add(ref fromCache, hits);
+                if (metas.Count < dlcIds.Count) Interlocked.Increment(ref partial);
+                else Interlocked.Increment(ref completedSteam);
                 foreach (var kv in metas)
                 {
                     if (!kv.Value.IsFree) continue;
@@ -900,6 +935,8 @@ public sealed partial class DlcAndIntegrityService
                         parentGameId = gid,
                         parentGameName = gName,
                         parentSteamAppId = appId,
+                        gameDir = g["dir"]?.ToString() ?? "",
+                        depotDetected = already, installation = "Unverified", ownership = "Unknown",
                         dlcAppId = kv.Key,
                         dlcName = kv.Value.Name,
                         releaseDate = kv.Value.ReleaseDate,
@@ -909,7 +946,7 @@ public sealed partial class DlcAndIntegrityService
                     });
                 }
             }
-            catch { }
+            catch { Interlocked.Increment(ref unavailable); }
             finally { sem.Release(); }
         });
 
@@ -924,7 +961,9 @@ public sealed partial class DlcAndIntegrityService
                 var localDlcs = ScanLocalGogDlcManifests(gDir);
                 var localIds = localDlcs.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 string lookupTitle = CleanTitleForStoreLookup(gName, gDir);
-                var catalogDlcs = await FetchGogCatalogDlcsAsync(lookupTitle, localIds);
+                var (catalogDlcs, reached) = await FetchGogCatalogDlcsAsync(lookupTitle, localIds);
+                if (!reached) { Interlocked.Increment(ref unavailable); return; }
+                Interlocked.Increment(ref completedGog);
                 foreach (dynamic item in catalogDlcs)
                 {
                     if (!(bool)item.isFree) continue;
@@ -946,7 +985,7 @@ public sealed partial class DlcAndIntegrityService
                     });
                 }
             }
-            catch { }
+            catch { Interlocked.Increment(ref unavailable); }
             finally { sem.Release(); }
         });
 
@@ -963,13 +1002,14 @@ public sealed partial class DlcAndIntegrityService
         return new
         {
             ok = true,
-            scannedGamesCount = totalScanned,
-            scannedSteamCount = steamInstalled.Count,
-            scannedGogCount = gogInstalled.Count,
+            offset, nextOffset = hasMore==1 ? offset+40 : (int?)null, maxGames=cap,
+            attempted = totalScanned, partial, unavailable, fromCache,
+            scannedGamesCount = completedSteam + completedGog,
+            scannedSteamCount = completedSteam, scannedGogCount = completedGog,
             totalFreeDlcsFound = totalFreeFound,
             unclaimedFreeDlcsCount = unclaimedCount,
             items = ordered,
-            message = $"Scanned {steamInstalled.Count} Steam + {gogInstalled.Count} GOG installed games — found {totalFreeFound} official Free DLCs ({unclaimedCount} without a local match)!"
+            message = $"{totalScanned} attempted · {completedSteam + completedGog} source responses · {partial} partial · {unavailable} unavailable · {fromCache} cached items · {totalFreeFound} free listings."
         };
     }
 
@@ -978,7 +1018,7 @@ public sealed partial class DlcAndIntegrityService
     // =========================================================================
     public object AnalyzeGameDepotsAndDiskBloat(string? steamAppId, string? gameDir, string? gameName = null)
     {
-        var (acfPath, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(steamAppId ?? "");
+        var (acfPath, installedDepots, sharedDepots) = ReadSteamAppManifestDepots(steamAppId ?? "", gameDir ?? "");
 
         Dictionary<string, CachedSteamDlcMeta> metaSnap;
         lock (_lock) metaSnap = new Dictionary<string, CachedSteamDlcMeta>(_dlcMetaCache, StringComparer.OrdinalIgnoreCase);
@@ -1075,7 +1115,7 @@ public sealed partial class DlcAndIntegrityService
         };
     }
 
-    private static (string AcfPath, Dictionary<string, (string ManifestId, long SizeBytes)> InstalledDepots, List<string> SharedDepots) ReadSteamAppManifestDepots(string appId)
+    private static (string AcfPath, Dictionary<string, (string ManifestId, long SizeBytes)> InstalledDepots, List<string> SharedDepots) ReadSteamAppManifestDepots(string appId, string? expectedDirectory = null)
     {
         var installed = new Dictionary<string, (string ManifestId, long SizeBytes)>(StringComparer.OrdinalIgnoreCase);
         var shared = new List<string>();
@@ -1089,6 +1129,7 @@ public sealed partial class DlcAndIntegrityService
             try
             {
                 string txt = File.ReadAllText(acf);
+                if (expectedDirectory != null && !MatchesSteamManifest(root, txt, appId, expectedDirectory)) continue;
                 var instBlock = ExtractVdfBlock(txt, "InstalledDepots");
                 if (!string.IsNullOrEmpty(instBlock))
                 {
@@ -1112,6 +1153,16 @@ public sealed partial class DlcAndIntegrityService
             catch { }
         }
         return ("", installed, shared);
+    }
+
+    internal static bool MatchesSteamManifest(string library, string content, string appId, string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory)) return false;
+        string folder = Regex.Match(content, @"(?i)""installdir""\s+""([^""]+)""").Groups[1].Value;
+        string id = Regex.Match(content, @"(?i)""appid""\s+""(\d+)""").Groups[1].Value;
+        if (folder.Length == 0 || id != appId || folder != Path.GetFileName(folder) || folder is "." or "..") return false;
+        string current = Path.GetFullPath(Path.Combine(library, "steamapps", "common", folder));
+        return string.Equals(current, Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ExtractVdfBlock(string vdf, string key)

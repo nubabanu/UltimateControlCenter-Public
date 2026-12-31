@@ -265,7 +265,9 @@ public sealed class GamesCoopAndOverlaysService
         }
 
         var rtssByExe = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
-        string rtssPath = Path.Combine(ProcessRunner.GameToolsDir, "rtss-caps.json");
+        string rtssPath = GameCapProfiles.Table;
+        string capsStamp = "";
+        try { capsStamp = GameCapProfiles.Stamp(rtssPath); } catch { }
         if (File.Exists(rtssPath))
         {
             try
@@ -297,7 +299,7 @@ public sealed class GamesCoopAndOverlaysService
         var pnSnapBySteamId = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
         var pnSnapByDir = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
         string migratedSnapPath = Path.Combine(ProcessRunner.GameToolsDir, @"ControlCenter\ucc-migrated-library-snapshot.json");
-        string pnSnapPath = File.Exists(migratedSnapPath)
+        string pnSnapPath = PcProfileManager.PortableIsolatedMode || File.Exists(migratedSnapPath)
             ? migratedSnapPath
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Playnite\ExtensionsData\ultimate_library_snapshot.json");
         if (File.Exists(pnSnapPath))
@@ -376,7 +378,7 @@ public sealed class GamesCoopAndOverlaysService
 
                     string steamAppId = p["store"]?["steamAppId"]?.ToString() ?? "";
                     SteamAppStats? stStats = null;
-                    if (!string.IsNullOrWhiteSpace(steamAppId) && steamByApp.TryGetValue(steamAppId, out var s1))
+                    if (!string.IsNullOrWhiteSpace(steamAppId) && steamByApp.TryGetValue(steamAppId, out var s1) && UniversalGameUpdaterService.SteamMatches(s1,steamAppId,normDir))
                         stStats = s1;
                     else if (steamByDir.TryGetValue(normDir, out var s2))
                     {
@@ -549,7 +551,7 @@ public sealed class GamesCoopAndOverlaysService
                         ["fpsCapFHD480"] = rtssEntry?["limits"]?["FHD480"]?.GetValue<int>() ?? 460,
                         ["fpsCapTV120"] = rtssEntry?["limits"]?["TV120"]?.GetValue<int>() ?? 116,
                         ["hasCustomRtss"] = rtssEntry != null,
-                        ["rtssHookEnabled"] = GameMetricsOverlayService.ReadRtssProfileHookEnabled(exeName) ?? true,
+                        ["rtssHookEnabled"] = GameMetricsOverlayService.ReadRtssProfileHookEnabled(exeName),
                         ["isCoop"] = flagCoop,
                         ["coopTier"] = coupleMeta?.Tier ?? (nucHandler != null ? "Dual-OLED Star" : (flagCoop ? "Co-Op Ready" : "")),
                         ["coopMode"] = coupleMeta?.Mode ?? (nucHandler != null ? "Dual-Screen (Nucleus)" : (flagCoop ? "Co-Op / Multiplayer" : "")),
@@ -935,6 +937,8 @@ public sealed class GamesCoopAndOverlaysService
             string gName = g["name"]?.GetValue<string>() ?? "";
             string gDir = g["dir"]?.GetValue<string>() ?? "";
             string gAppId = g["steamAppId"]?.GetValue<string>() ?? "";
+            g["verifiedSteamInstall"]=steamByApp.TryGetValue(gAppId,out var installed) &&
+                Directory.Exists(gDir) && UniversalGameUpdaterService.SteamMatches(installed,gAppId,gDir);
             string gPnId = g["playniteId"]?.GetValue<string>() ?? "";
             bool gInst = g["isInstalled"]?.GetValue<bool>() ?? true;
 
@@ -1052,13 +1056,40 @@ public sealed class GamesCoopAndOverlaysService
         // Keep separate library identities and play history. Share evidence only for identical executable paths.
         var appGroups = games.Where(x => x["isInstalled"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true
                 && Path.IsPathFullyQualified(x["exe"]?.ToString()??""))
-            .GroupBy(x=>x["exe"]!.ToString(),StringComparer.OrdinalIgnoreCase);
+            .GroupBy(x=>x["exe"]!.ToString(),StringComparer.OrdinalIgnoreCase).ToList();
+        GameCapProfiles.Publish(appGroups.Select(g=>g.Key));
         var installs=hdrList.Concat(skList).Concat(optiList).Where(m=>m["installed"]?.GetValue<bool>()==true)
             .Concat(dxvkList.Where(m=>m["installed"]?.GetValue<bool>() ?? m["files_added"] is JsonArray)).ToArray();
         foreach(var group in appGroups)
         {
             var primary=group.OrderByDescending(g=>g["hasCustomRtss"]?.GetValue<bool>()==true)
                 .ThenByDescending(g=>!string.IsNullOrEmpty(g["profileFile"]?.ToString())).First();
+            // Keep each store identity. Treat a disagreement as a reason to avoid
+            // aggressive automatic choices on the shared executable.
+            if(group.Count()>1)
+            {
+                var origins=new JsonArray();
+                foreach(var source in group)
+                {
+                    var fields=new JsonObject();
+                    foreach(var name in new[]{"id","name","api","isEsports480","fpsCap4K240","fpsCapFHD480","fpsCapTV120","steamAppId","platform"})
+                        fields[name]=source[name]?.DeepClone();
+                    origins.Add(fields);
+                }
+                bool Legacy(JsonObject x)=>x["api"]?.ToString().ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9";
+                bool legacy=group.Any(Legacy);
+                bool competitive=group.All(x=>x["isEsports480"]?.GetValue<bool>()==true);
+                bool conflict=group.Any(x=>Legacy(x)!=legacy || (x["isEsports480"]?.GetValue<bool>()==true)!=competitive)
+                    || new[]{"fpsCap4K240","fpsCapFHD480","fpsCapTV120"}.Any(k=>group.Select(x=>x[k]?.ToString()).Distinct().Count()>1);
+                foreach(var rec in group)
+                {
+                    rec["avOrigins"]=origins.DeepClone();
+                    rec["avConflict"]=conflict;
+                    rec["avLegacy"]=legacy;
+                    rec["avCompetitive"]=competitive;
+                    rec["avPrimary"]=rec==primary;
+                }
+            }
             string exeName=Path.GetFileName(group.Key);
             var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(exeName);
             var evidence=new JsonArray();
@@ -1111,7 +1142,19 @@ public sealed class GamesCoopAndOverlaysService
                     rec[id]=provider[id]?.DeepClone();
                     if(flag is "hasRenoOrLuma" or "hasSpecialK")rec["hdrStatus"]=provider["hdrStatus"]?.DeepClone();
                 }
-                if(hook.HasValue)rec["rtssHookEnabled"]=hook.Value;
+                int identities=GameCapProfiles.Count(group.Key);
+                rec["rtssIdentityCount"]=identities;
+                rec["rtssTableStamp"]=capsStamp;
+                rec["rtssHookEnabled"]=hook;
+                rec["rtssHookKnown"]=hook.HasValue;
+                if(rtssByExe.TryGetValue(exeName,out var existing))
+                {
+                    rec["fpsCap4K240"]=existing["limits"]?["4K240"]?.DeepClone();
+                    rec["fpsCapFHD480"]=existing["limits"]?["FHD480"]?.DeepClone();
+                    rec["fpsCapTV120"]=existing["limits"]?["TV120"]?.DeepClone();
+                    rec["hasCustomRtss"]=true;
+                    rec["rtssCanUndo"]=GameCapProfiles.CanUndo(existing);
+                }
                 rec["avHookOverride"]=hook;
                 rec["avEvidence"]=evidence.DeepClone();
             }
@@ -1175,7 +1218,11 @@ public sealed class GamesCoopAndOverlaysService
     }
 
     // --- PER-GAME ACTIONS & 1-CLICK OFFLINE MOD INJECTION / REMOVAL (STRICTLY ZERO FRAME GEN!) ---
-    public async Task<object> ExecuteGameActionAsync(string action, JsonElement payload)
+    public Task<object> ExecuteGameActionAsync(string action,JsonElement payload) =>
+        ExecuteGameActionAsync(action,payload,null,null);
+
+    internal async Task<object> ExecuteGameActionAsync(string action, JsonElement payload,
+        Func<string,Task<string?>>? prepare,Func<GameImage,Task>? confirmed)
     {
         string gameName = payload.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
         string exePath = payload.TryGetProperty("exe", out var e) ? (e.GetString() ?? "") : "";
@@ -1184,6 +1231,8 @@ public sealed class GamesCoopAndOverlaysService
 
         switch (action)
         {
+            case "launchCrt480":
+            case "launchVulkan":
             case "launch":
             {
                 string gameId = payload.TryGetProperty("id", out var gi) ? (gi.GetString() ?? "") : "";
@@ -1196,9 +1245,8 @@ public sealed class GamesCoopAndOverlaysService
 
                 if (isRom && _playniteParity != null)
                 {
-                    await _playniteParity.RunPreLaunchScriptsAsync(gameId, gameName, gameDir, exePath);
-                    _cachedGames = null;
-                    return _playniteParity.LaunchEmulatorRom(gameId);
+                    if(prepare!=null || action!="launch")return new {ok=false,message="Use the normal emulator action. This recipe requires an individual game executable."};
+                    return await _playniteParity.LaunchEmulatorRomAsync(gameId);
                 }
 
                 var ov = _playniteParity?.FindOverride(gameId, playniteId, steamAppId);
@@ -1220,163 +1268,148 @@ public sealed class GamesCoopAndOverlaysService
                 GameAffinityLaunchOutcome LaunchDirectExe(string targetExe, string argsToUse, string? dirToUse) =>
                     _optEngine.LaunchDirectGameWithPreInstructionAffinity(targetExe, GameSessionOptimizer.LaunchOptions(targetExe,gameName,argsToUse), dirToUse, gameName, explicitAffinity, explicitPriority);
 
-                if (_playniteParity != null)
-                    await _playniteParity.RunPreLaunchScriptsAsync(gameId, gameName, gameDir, exePath);
-
-                // Pre-launch 16-bit 48 kHz audio compatibility guard for RAGE engine (Red Dead Redemption 1) even on normal Play click!
-                if (_audioMic != null && gameName.Contains("Red Dead Redemption", StringComparison.OrdinalIgnoreCase) && !gameName.Contains("2", StringComparison.OrdinalIgnoreCase))
+                // Resolve the final route before any optional hooks. Opening a store view is never playtime.
+                bool vulkan=action=="launchVulkan";
+                if(vulkan)
                 {
-                    try
-                    {
-                        string cFlag = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "audio-compat16-active.flag");
-                        Directory.CreateDirectory(Path.GetDirectoryName(cFlag)!);
-                        File.WriteAllText(cFlag, $"Pre-launch 16-bit 48kHz for {gameName} at {DateTime.Now:s}", Encoding.UTF8);
-                        _audioMic.ApplyBestFormatForActiveChain("compat", 48000);
-                    }
-                    catch { }
+                    bool beam=gameName.Contains("BeamNG",StringComparison.OrdinalIgnoreCase);
+                    if(beam && string.IsNullOrWhiteSpace(ov?.CustomExe))exePath=Path.Combine(gameDir,@"Bin64\BeamNG.drive.x64.exe");
+                    customArgs=(customArgs+" "+(beam?"-gfx vk":"-vulkan")).Trim();
+                    if(string.IsNullOrWhiteSpace(ov?.WorkingDir))workingDir=Path.GetDirectoryName(exePath)??"";
                 }
-
-                _optEngine.EnsureGameHdrNitsBeforeLaunch(gameName, gameDir, Path.GetFileName(exePath));
-                // The optimizer owns GPU preferences and records the existing value before merging flags.
-                _universalAutoOpt?.RunPreLaunchGameSelfHeal(gameName, gameDir, exePath, source);
-                _achJournal.RecordGameLaunched(gameId, gameName, gameDir, steamAppId);
-                _playniteParity?.RegisterLaunchedSession(gameId, gameName, source, exePath, gameDir, playniteId);
-                _cachedGames = null;
-
-                if (launchKind.Equals("uwp", StringComparison.OrdinalIgnoreCase))
+                string target=GameStart.Target(exePath);
+                bool hasTarget=target.Length>0 && File.Exists(target);
+                string link="", via="", linkArgs="";
+                bool direct=false;
+                bool custom=!string.IsNullOrWhiteSpace(ov?.CustomExe);
+                if ((custom || vulkan) && !hasTarget)
+                    return new {ok=false,state="failed",message="The custom executable is missing. Review this game's launch settings."};
+                if (custom || vulkan)
                 {
-                    string aumid = exePath.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase)
-                        ? exePath : $@"shell:AppsFolder\{exePath}";
-                    _runner.LaunchDetached("explorer.exe", aumid);
-                    return new { ok = true, message = $"Launched Microsoft Store / UWP app {gameName}!" };
+                    direct=true;
+                    via=vulkan?"Vulkan launch argument":"custom executable";
+                    if(string.IsNullOrWhiteSpace(ov?.WorkingDir))workingDir=Path.GetDirectoryName(target)!;
                 }
-                if (launchKind.Equals("url", StringComparison.OrdinalIgnoreCase) ||
-                    exePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                    exePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                    exePath.Contains("://", StringComparison.Ordinal))
+                else if (launchKind.Equals("uwp",StringComparison.OrdinalIgnoreCase))
                 {
-                    _runner.LaunchDetached(exePath);
-                    return new { ok = true, message = $"Launched {gameName}!" };
+                    const string prefix=@"shell:AppsFolder\";
+                    string app=exePath.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)?exePath[prefix.Length..]:exePath;
+                    if(!GameStart.ValidApp(app))return new {ok=false,state="failed",message="Invalid Microsoft Store app identity."};
+                    link="explorer.exe"; linkArgs=prefix+app; via="Microsoft Store";
                 }
-
-                // Respect user custom executable override first if explicitly set
-                if (!string.IsNullOrWhiteSpace(ov?.CustomExe) && File.Exists(ov.CustomExe))
+                else if (launchKind.Equals("url",StringComparison.OrdinalIgnoreCase) || exePath.Contains("://",StringComparison.Ordinal))
                 {
-                    _ = LaunchDirectExe(ov.CustomExe, customArgs, Directory.Exists(workingDir) ? workingDir : Path.GetDirectoryName(ov.CustomExe));
-                    return new { ok = true, message = $"Launched {gameName} (Custom Override)!" };
+                    if(!Uri.TryCreate(exePath,UriKind.Absolute,out var uri) || uri.IsFile ||
+                       !(uri.Scheme is "https" or "http" || DownloadsTrackerService.IsProtocolHandlerRegistered(uri.Scheme)))
+                        return new {ok=false,state="failed",message="This game link has no registered handler."};
+                    link=exePath; via="link";
                 }
-
-                // Respect Playnite custom modded PlayAction overrides!
-                if (gameName.Contains("Skyrim", StringComparison.OrdinalIgnoreCase))
+                else if(source.Equals("Steam",StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(customArgs)
+                    && steamAppId.Length>0 && steamAppId.All(char.IsAsciiDigit) && DownloadsTrackerService.IsProtocolHandlerRegistered("steam"))
                 {
-                    string skse = Path.Combine(gameDir, "skse64_loader.exe");
-                    if (File.Exists(skse)) { _ = LaunchDirectExe(skse, customArgs, gameDir); return new { ok = true, message = "Launched Skyrim Special Edition via SKSE64 Loader + RenoDX 16-bit HDR!" }; }
+                    link=$"steam://rungameid/{steamAppId}"; via="Steam";
                 }
-                if (gameName.Contains("ELDEN RING", StringComparison.OrdinalIgnoreCase))
+                else if(hasTarget)
                 {
-                    string er = Path.Combine(gameDir, @"Game\eldenring.exe");
-                    if (!File.Exists(er)) er = Path.Combine(gameDir, "eldenring.exe");
-                    if (File.Exists(er)) { _ = LaunchDirectExe(er, customArgs, Path.GetDirectoryName(er)); return new { ok = true, message = "Launched ELDEN RING (230 FPS Direct Mode)!" }; }
+                    direct=true;
+                    via="executable";
                 }
-                if (gameName.Contains("Left 4 Dead 2", StringComparison.OrdinalIgnoreCase) && File.Exists(exePath))
+                else if(source.Contains("Epic",StringComparison.OrdinalIgnoreCase) && GameStart.ValidId(storeGameId)
+                    && DownloadsTrackerService.IsProtocolHandlerRegistered("com.epicgames.launcher"))
                 {
-                    string l4dArgs = string.IsNullOrWhiteSpace(customArgs) ? "-novid +exec coop2p" : customArgs;
-                    _ = LaunchDirectExe(exePath, l4dArgs, exeDir);
-                    return new { ok = true, message = "Launched Left 4 Dead 2 (2-Player Split-Screen Ready)!" };
+                    link=$"com.epicgames.launcher://apps/{Uri.EscapeDataString(storeGameId)}?action=launch&silent=true";
+                    via="Epic Games";
                 }
-                if (gameName.Contains("BeamNG", StringComparison.OrdinalIgnoreCase))
-                {
-                    string bng = Path.Combine(gameDir, @"Bin64\BeamNG.drive.x64.exe");
-                    if (File.Exists(bng)) { _ = LaunchDirectExe(bng, customArgs, gameDir); return new { ok = true, message = "Launched BeamNG.drive (D3D12 Native HDR)!" }; }
-                }
-                if (gameName.Contains("Black Myth", StringComparison.OrdinalIgnoreCase))
-                {
-                    string bmw = Path.Combine(gameDir, @"b1\Binaries\Win64\b1-Win64-Shipping.exe");
-                    if (File.Exists(bmw)) { _ = LaunchDirectExe(bmw, customArgs, Path.GetDirectoryName(bmw)); return new { ok = true, message = "Launched Black Myth: Wukong (4K HDR / FSR 4)!" }; }
-                }
-                if (gameName.Contains("Sonic Adventure 2", StringComparison.OrdinalIgnoreCase))
-                {
-                    string sa2 = Path.Combine(gameDir, "sonic2app.exe");
-                    if (File.Exists(sa2)) { _ = LaunchDirectExe(sa2, customArgs, gameDir); return new { ok = true, message = "Launched Sonic Adventure 2 (Direct Bypassing Launcher)!" }; }
-                }
-
-                if (source.Equals("Steam", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(steamAppId)
-                    && string.IsNullOrWhiteSpace(customArgs)
-                    && !gameDir.StartsWith(PcProfileManager.Current.PrimaryGameVault, StringComparison.OrdinalIgnoreCase))
-                {
-                    _runner.LaunchDetached($"steam://rungameid/{steamAppId}");
-                    return new { ok = true, message = $"Launched {gameName} via Steam (AppID {steamAppId})!" };
-                }
-                if (File.Exists(exePath))
-                {
-                    _ = LaunchDirectExe(exePath, customArgs, Directory.Exists(workingDir) ? workingDir : exeDir);
-                    return new { ok = true, message = $"Launched {gameName}!" };
-                }
-                // Standalone non-Playnite Store Protocol launchers (guarded by protocol availability so missing store apps never pop broken URI errors!)
-                if (source.Contains("Epic", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(storeGameId))
-                {
-                    if (DownloadsTrackerService.IsProtocolHandlerRegistered("com.epicgames.launcher"))
-                    {
-                        _runner.LaunchDetached($"com.epicgames.launcher://apps/{storeGameId}?action=launch&silent=true");
-                        return new { ok = true, message = $"Launched {gameName} via Epic Games!" };
-                    }
-                    if (DownloadsTrackerService.IsProtocolHandlerRegistered("heroic"))
-                    {
-                        string runner = ResolveHeroicRunnerForSource(source, gameId);
-                        _runner.LaunchDetached($"heroic://launch/{runner}/{storeGameId}");
-                        return new { ok = true, message = $"Launched {gameName} via Heroic ({runner})!" };
-                    }
-                }
-                if (source.Contains("Ubisoft", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(storeGameId)
+                else if(source.Contains("Ubisoft",StringComparison.OrdinalIgnoreCase) && GameStart.ValidId(storeGameId)
                     && DownloadsTrackerService.IsProtocolHandlerRegistered("uplay"))
                 {
-                    _runner.LaunchDetached($"uplay://launch/{storeGameId}/0");
-                    return new { ok = true, message = $"Launched {gameName} via Ubisoft Connect!" };
+                    link=$"uplay://launch/{storeGameId}/0"; via="Ubisoft Connect";
                 }
-                if (source.Contains("GOG", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(storeGameId))
+                else if(source.Contains("GOG",StringComparison.OrdinalIgnoreCase) && GameStart.ValidId(storeGameId)
+                    && DownloadsTrackerService.IsProtocolHandlerRegistered("goggalaxy"))
                 {
-                    if (DownloadsTrackerService.IsProtocolHandlerRegistered("goggalaxy"))
+                    if(prepare!=null || action!="launch")return new {ok=false,message="This entry opens a store page. Choose a game executable before applying system changes."};
+                    _runner.LaunchDetached($"goggalaxy://openGameView/{storeGameId}");
+                    return new {ok=true,state="store",message=$"Opened the GOG Galaxy page for {gameName}. Start it in Galaxy."};
+                }
+                else if(new[] {"Epic","GOG","Amazon","Nile","Heroic"}.Any(store=>source.Contains(store,StringComparison.OrdinalIgnoreCase))
+                    && GameStart.ValidId(storeGameId) && DownloadsTrackerService.IsProtocolHandlerRegistered("heroic"))
+                {
+                    string runner=ResolveHeroicRunnerForSource(source, gameId);
+                    link=$"heroic://launch/{runner}/{Uri.EscapeDataString(storeGameId)}"; via="Heroic";
+                }
+                else if(Guid.TryParse(playniteId,out var guid) && !File.Exists(Path.Combine(ProcessRunner.GameToolsDir, @"ControlCenter\playnite-retired.flag"))
+                    && DownloadsTrackerService.IsProtocolHandlerRegistered("playnite"))
+                {
+                    link=$"playnite://playnite/start/{guid:D}"; via="Playnite";
+                }
+                else return new {ok=false,state="failed",message=$"No valid game executable or launcher for {gameName}. Check the launch path."};
+
+                if(!hasTarget && (prepare!=null || action=="launchCrt480"))
+                    return new {ok=false,message="A verified local game is required before changing system settings."};
+                using var hold=GameStart.Reserve(hasTarget?target:link+"|"+linkArgs);
+                if(hold==null || hasTarget && (_playniteParity?.IsTrackingTarget(target)==true || GameStart.Find(target,default)!=null))
+                    return new {ok=false,state="already-running",message=$"{gameName} is already running or starting. A second session was not started."};
+                if(hasTarget && GameIncident.Block(target) is string review)
+                    return new {ok=false,state="review",message=review};
+                if(hasTarget && !PcProfileManager.LocalOnly)
+                {
+                    var screen=CinemaAndSystemService.ScreenNow();
+                    var health=HardwareAndTvService.DisplayHealth(screen.Hz,HardwareAndTvService.DisplayDrivers());
+                    if(health is "driver fault" or "fallback driver")
+                        return new {ok=false,state="driver",message="Windows reports a graphics device problem. Check Display adapters before starting the game."};
+                }
+                bool existed=PlayniteParityService.LauncherActive(source);
+                string crt=Path.Combine(ProcessRunner.GameToolsDir,"Start-CrtClarity.ps1");
+                if(action=="launchCrt480" && !File.Exists(crt))return new {ok=false,message="CRT setup script is missing. Nothing was launched."};
+                if(prepare!=null && await prepare(target) is string failure)return new {ok=false,message=failure};
+                if(action=="launchCrt480")
+                {
+                    var setup=await _runner.RunPsScriptAsync(crt,null,15000,true,$"CRT setup · {gameName}");
+                    if(setup.ExitCode!=0)return new {ok=false,message="CRT setup failed. The game was not started. Check the display and activity log."};
+                }
+                if(hasTarget && _playniteParity!=null)
+                    await _playniteParity.RunPreLaunchScriptsAsync(gameId,gameName,gameDir,target);
+
+                var requestUtc=DateTime.UtcNow;
+                int pid=0;
+                try
+                {
+                    if(direct)
                     {
-                        _runner.LaunchDetached($"goggalaxy://openGameView/{storeGameId}");
-                        return new { ok = true, message = $"Opened {gameName} in GOG Galaxy!" };
+                        var launched=LaunchDirectExe(target,customArgs,Directory.Exists(workingDir)?workingDir:Path.GetDirectoryName(target));
+                        pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(launched);
+                        if(pid<=0)return new {ok=false,state="failed",message="Windows returned no game process. Check launch options."};
                     }
-                    if (DownloadsTrackerService.IsProtocolHandlerRegistered("heroic"))
-                    {
-                        string runner = ResolveHeroicRunnerForSource(source, gameId);
-                        _runner.LaunchDetached($"heroic://launch/{runner}/{storeGameId}");
-                        return new { ok = true, message = $"Launched {gameName} via Heroic ({runner})!" };
-                    }
+                    else _runner.LaunchDetached(link,linkArgs);
                 }
-                if ((source.Contains("Amazon", StringComparison.OrdinalIgnoreCase)
-                    || source.Contains("Nile", StringComparison.OrdinalIgnoreCase)
-                    || source.Contains("Heroic", StringComparison.OrdinalIgnoreCase))
-                    && !string.IsNullOrWhiteSpace(storeGameId)
-                    && DownloadsTrackerService.IsProtocolHandlerRegistered("heroic"))
+                catch(Exception ex) when(ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
                 {
-                    string runner = ResolveHeroicRunnerForSource(source, gameId);
-                    _runner.LaunchDetached($"heroic://launch/{runner}/{storeGameId}");
-                    return new { ok = true, message = $"Launched {gameName} via Heroic ({runner})!" };
+                    return new {ok=false,state="failed",message="Game launch failed. "+ex.Message};
                 }
-                bool pnRetired = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, @"ControlCenter\playnite-retired.flag"));
-                if (!pnRetired && !string.IsNullOrWhiteSpace(playniteId) && DownloadsTrackerService.IsProtocolHandlerRegistered("playnite"))
-                {
-                    _runner.LaunchDetached($"playnite://playnite/start/{playniteId}");
-                    return new { ok = true, message = $"Launched {gameName} via Playnite Pipeline!" };
-                }
-                return new { ok = false, message = $"Executable not found: {exePath}" };
+                int request=payload.TryGetProperty("sessionLimit",out var code) && code.ValueKind==JsonValueKind.Number &&
+                    code.TryGetInt32(out int limit) && limit is >=1 and <=1000?limit:0;
+                bool watching=hasTarget && _playniteParity?.RegisterLaunchedSession(gameId,gameName,source,target,gameDir,
+                    playniteId,requestUtc,pid,steamAppId,requestedLimit:request,launcherActive:existed,onConfirmed:confirmed)==true;
+                return new {ok=true,state="requested",watching,pid,message=$"Requested {gameName} via {via}. "+
+                    (watching?"Waiting for the game process.":"Game process has not been verified.")};
             }
             case "launchPlaynite":
             {
-                string gameId = payload.TryGetProperty("id", out var gi) ? (gi.GetString() ?? "") : "";
-                string pnSteamAppId = payload.TryGetProperty("steamAppId", out var sa2) ? (sa2.GetString() ?? "") : "";
-                _achJournal.RecordGameLaunched(gameId, gameName, gameDir, pnSteamAppId);
-                _cachedGames = null;
-                string playniteId = payload.TryGetProperty("playniteId", out var pn) ? (pn.GetString() ?? "") : "";
-                if (string.IsNullOrWhiteSpace(playniteId)) return new { ok = false, message = "Game does not have a linked Playnite GUID." };
-                if (!DownloadsTrackerService.IsProtocolHandlerRegistered("playnite"))
-                    return new { ok = false, message = "Playnite is not installed on this PC — use Play / Install directly inside Ultimate Control Center." };
-                _runner.LaunchDetached($"playnite://playnite/start/{playniteId}");
-                return new { ok = true, message = $"Started {gameName} via Playnite Full PreScript/PostScript Hook!" };
+                string gameId=payload.TryGetProperty("id",out var gi)?gi.GetString()??"":"";
+                string steamId=payload.TryGetProperty("steamAppId",out var sa)?sa.GetString()??"":"";
+                string pnId=payload.TryGetProperty("playniteId",out var pn)?pn.GetString()??"":"";
+                if(!Guid.TryParse(pnId,out var guid) || !DownloadsTrackerService.IsProtocolHandlerRegistered("playnite"))
+                    return new {ok=false,state="failed",message="Check the Playnite installation and linked game ID."};
+                string target=GameStart.Target(exePath);
+                using var hold=GameStart.Reserve(target.Length>0?target:pnId);
+                if(hold==null || target.Length>0 && (_playniteParity?.IsTrackingTarget(target)==true || GameStart.Find(target,default)!=null))
+                    return new {ok=false,state="already-running",message="A session is already running or starting."};
+                if(GameIncident.Block(target) is string review)return new {ok=false,state="review",message=review};
+                var requestUtc=DateTime.UtcNow;
+                _runner.LaunchDetached($"playnite://playnite/start/{guid:D}");
+                bool watching=target.Length>0 && _playniteParity?.RegisterLaunchedSession(gameId,gameName,"Playnite",target,gameDir,pnId,requestUtc,0,steamId)==true;
+                return new {ok=true,state="requested",watching,message=$"Requested {gameName} via Playnite. Game start is not yet confirmed."};
             }
             case "installGame":
             {
@@ -1394,17 +1427,23 @@ public sealed class GamesCoopAndOverlaysService
                 {
                     _runner.LaunchDetached($"steam://install/{steamAppId}");
                     _runner.Log("Game Install", $"Triggered Steam install for {gameName} (AppID {steamAppId})");
-                    LiveEventBus.Emit("download_started", $"Steam Install Started: {gameName}", $"Triggered official Steam installer (AppID {steamAppId}).", "info", source: "Steam");
-                    return new { ok = true, message = $"Opened Steam 1-Click Installer for {gameName} (AppID {steamAppId})!" };
+                    LiveEventBus.Emit("installer_requested", $"Steam request sent for {gameName}", $"Triggered official Steam installer (AppID {steamAppId}).", "info", source: "Steam");
+                    return new { ok = true, message = $"Requested Steam installation options for {gameName} (AppID {steamAppId})!" };
                 }
                 if (source.Contains("Epic", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(storeGameId))
                 {
                     if (DownloadsTrackerService.IsProtocolHandlerRegistered("com.epicgames.launcher"))
                     {
-                        _runner.LaunchDetached($"com.epicgames.launcher://apps/{storeGameId}?action=install");
+                        var ids=storeGameId.Split(':');
+                        if(ids.Length!=3 || ids.Any(id=>string.IsNullOrWhiteSpace(id) || id.Any(ch=>!char.IsAsciiLetterOrDigit(ch)&&ch!='-'&&ch!='_')))
+                        {
+                            _runner.LaunchDetached("com.epicgames.launcher://store/library");
+                            return new {ok=true,message="Requested the Epic library. Select the game in Library to review installation. Product identifiers were incomplete."};
+                        }
+                        _runner.LaunchDetached($"com.epicgames.launcher://apps/{Uri.EscapeDataString(storeGameId)}?action=installer");
                         _runner.Log("Game Install", $"Triggered Epic Games install for {gameName} ({storeGameId})");
-                        LiveEventBus.Emit("download_started", $"Epic Install Started: {gameName}", $"Triggered official Epic Games installer ({storeGameId}).", "info", source: "Epic");
-                        return new { ok = true, message = $"Opened Epic Games Installer for {gameName}!" };
+                        LiveEventBus.Emit("installer_requested", $"Epic request sent for {gameName}", $"Triggered official Epic Games installer ({storeGameId}).", "info", source: "Epic");
+                        return new { ok = true, message = $"Requested Epic installation options for {gameName}!" };
                     }
                     string legExe = PlayniteParityService.ResolveLegendaryCliPath();
                     string legUserJson = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".config\legendary\user.json");
@@ -1439,7 +1478,7 @@ public sealed class GamesCoopAndOverlaysService
                 {
                     _runner.LaunchDetached($"uplay://install/{storeGameId}");
                     _runner.Log("Game Install", $"Triggered Ubisoft Connect install for {gameName} ({storeGameId})");
-                    LiveEventBus.Emit("download_started", $"Ubisoft Install Started: {gameName}", $"Triggered Ubisoft Connect installer ({storeGameId}).", "info", source: "Ubisoft Connect");
+                    LiveEventBus.Emit("installer_requested", $"Ubisoft request sent for {gameName}", $"Triggered Ubisoft Connect installer ({storeGameId}).", "info", source: "Ubisoft Connect");
                     return new { ok = true, message = $"Triggered Ubisoft Connect Installer for {gameName}!" };
                 }
                 if (source.Contains("GOG", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(storeGameId))
@@ -1448,8 +1487,8 @@ public sealed class GamesCoopAndOverlaysService
                     {
                         _runner.LaunchDetached($"goggalaxy://openGameView/{storeGameId}");
                         _runner.Log("Game Install", $"Triggered GOG Galaxy install for {gameName} ({storeGameId})");
-                        LiveEventBus.Emit("download_started", $"GOG Install Started: {gameName}", $"Opened GOG Galaxy installer ({storeGameId}).", "info", source: "GOG");
-                        return new { ok = true, message = $"Opened GOG Galaxy Installer for {gameName}!" };
+                        LiveEventBus.Emit("installer_requested", $"GOG request sent for {gameName}", $"Opened GOG Galaxy installer ({storeGameId}).", "info", source: "GOG");
+                        return new { ok = true, message = $"Requested the GOG Galaxy library page for {gameName}!" };
                     }
                     if (DownloadsTrackerService.IsProtocolHandlerRegistered("heroic"))
                     {
@@ -1461,7 +1500,7 @@ public sealed class GamesCoopAndOverlaysService
                     && DownloadsTrackerService.IsProtocolHandlerRegistered("ms-windows-store"))
                 {
                     _runner.LaunchDetached($"ms-windows-store://pdp/?ProductId={storeGameId}");
-                    return new { ok = true, message = $"Opened Xbox / Microsoft Store Installer for {gameName}!" };
+                    return new { ok = true, message = $"Requested the Microsoft Store product page for {gameName}!" };
                 }
                 if (source.Contains("Amazon", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1478,14 +1517,8 @@ public sealed class GamesCoopAndOverlaysService
                         return new { ok = true, message = $"Triggered Amazon Games Installer for {gameName}!" };
                     }
                 }
-                if (source.Contains("EA", StringComparison.OrdinalIgnoreCase) || source.Contains("Origin", StringComparison.OrdinalIgnoreCase))
+                if (source.Equals("EA", StringComparison.OrdinalIgnoreCase) || source.StartsWith("EA ", StringComparison.OrdinalIgnoreCase) || source.Contains("Origin", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.IsNullOrWhiteSpace(storeGameId) && DownloadsTrackerService.IsProtocolHandlerRegistered("origin2"))
-                    {
-                        _runner.LaunchDetached($"origin2://game/launch?offerIds={Uri.EscapeDataString(storeGameId)}&autoDownload=1");
-                        _runner.Log("Game Install", $"Triggered EA App install for {gameName} ({storeGameId})");
-                        return new { ok = true, message = $"Triggered official EA App Installer for {gameName}!" };
-                    }
                     string eaExe = UniversalPlatformResolver.ResolveToolExe("ea-launcher");
                     if (File.Exists(eaExe))
                     {
@@ -1527,21 +1560,6 @@ public sealed class GamesCoopAndOverlaysService
                     fallbackQuery = gameName,
                     message = $"{source} launcher is not installed on this PC — opened Built-In 24-Source Downloader for {gameName} (no extra launcher needed)!"
                 };
-            }
-            case "launchCrt480":
-            {
-                await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Start-CrtClarity.ps1"), null, 15000, true, $"480Hz CRT ShaderBeam -> {gameName}");
-                return await ExecuteGameActionAsync("launch", payload);
-            }
-            case "launchVulkan":
-            {
-                string arg = gameName.Contains("BeamNG", StringComparison.OrdinalIgnoreCase) ? "-gfx vk" : "-vulkan";
-                string targetExe = gameName.Contains("BeamNG", StringComparison.OrdinalIgnoreCase)
-                    ? Path.Combine(gameDir, @"Bin64\BeamNG.drive.x64.exe")
-                    : exePath;
-                if (!File.Exists(targetExe)) return new { ok = false, message = $"Executable not found: {targetExe}" };
-                _ = _optEngine.LaunchDirectGameWithPreInstructionAffinity(targetExe, arg, Path.GetDirectoryName(targetExe), gameName);
-                return new { ok = true, message = $"Launched {gameName} in High-FPS Vulkan Mode ({arg})!" };
             }
             case "toggleFavorite":
             {
@@ -1697,19 +1715,9 @@ public sealed class GamesCoopAndOverlaysService
                 return new { ok = true, message = $"{gameName} ({proc}) {(add ? "will now auto-switch to 1080p @ 480 Hz!" : "removed from 480 Hz auto-switch list.")}" };
             }
             case "setRtssCaps":
-            {
-                string exeName = payload.TryGetProperty("exeName", out var en) ? (en.GetString() ?? Path.GetFileName(exePath)) : Path.GetFileName(exePath);
-                int cap240 = payload.TryGetProperty("cap240", out var c1) ? Math.Clamp(c1.GetInt32(), 0, 1000) : 230;
-                int cap480 = payload.TryGetProperty("cap480", out var c2) ? Math.Clamp(c2.GetInt32(), 0, 1000) : 460;
-                int cap120 = payload.TryGetProperty("cap120", out var c3) ? Math.Clamp(c3.GetInt32(), 0, 1000) : 116;
-                return await UpdateGameRtssCapAsync(gameName, exeName, cap240, cap480, cap120);
-            }
+            case "undoRtssCaps":
             case "setRtssHook":
-            {
-                string exeName = payload.TryGetProperty("exeName", out var en) ? (en.GetString() ?? Path.GetFileName(exePath)) : Path.GetFileName(exePath);
-                bool enabled = !payload.TryGetProperty("enabled", out var ev) || ev.GetBoolean();
-                return await UpdateGameRtssHookAsync(gameName, exeName, enabled);
-            }
+                return ReviewGameRtssChange(action,payload,exePath);
             case "scanAndOptimizeFolder":
             {
                 string folder = payload.TryGetProperty("folder", out var f) ? (f.GetString() ?? gameDir) : gameDir;
@@ -2389,131 +2397,49 @@ public sealed class GamesCoopAndOverlaysService
         return new { ok = true, message = $"Installed DXVK 3.2 Vulkan translation + Async Shader Config into {gameName}!" };
     }
 
-    public async Task<object> UpdateGameRtssCapAsync(string gameName, string exeName, int cap240, int cap480, int cap120)
+    private object ReviewGameRtssChange(string action,JsonElement payload,string exePath)
     {
-        if (string.IsNullOrWhiteSpace(exeName)) return new { ok = false, message = "Missing executable name." };
-        string cfgName = exeName.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ? exeName : (exeName + ".cfg");
-        string rtssFile = Path.Combine(ProcessRunner.GameToolsDir, "rtss-caps.json");
-
-        JsonObject root = File.Exists(rtssFile)
-            ? (JsonNode.Parse(File.ReadAllText(rtssFile))?.AsObject() ?? new JsonObject { ["caps"] = new JsonArray() })
-            : new JsonObject { ["caps"] = new JsonArray() };
-        if (root["caps"] is not JsonArray caps)
+        if(!payload.TryGetProperty("reviewed",out var consent) || consent.ValueKind!=JsonValueKind.True)
+            return new {ok=false,message="Review the selected RTSS change first."};
+        string target=GameStart.Target(exePath);
+        string id=payload.TryGetProperty("id",out var item)?item.ToString():"";
+        var game=GetAllGames(false).FirstOrDefault(x=>x["id"]?.ToString()==id && x["isInstalled"]?.GetValue<bool>()==true &&
+            string.Equals(GameStart.Target(x["exe"]?.ToString()),target,StringComparison.OrdinalIgnoreCase));
+        if(game==null || !GameCapProfiles.Unique(target) || !File.Exists(target))
+            return new {ok=false,message="This RTSS filename is shared or the installation changed. Check the executable and use the in-game limiter."};
+        string name=Path.GetFileName(target);
+        if(action=="setRtssHook")
         {
-            caps = new JsonArray();
-            root["caps"] = caps;
+            if(PcProfileManager.LocalOnly)return new {ok=false,message="RTSS changes are disabled in this session."};
+            bool? hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(name);
+            if(hook==null || !payload.TryGetProperty("currentHook",out var expected) ||
+                expected.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || hook!=expected.GetBoolean() ||
+                !payload.TryGetProperty("enabled",out var ev) || ev.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return new {ok=false,message="A known per-game hook setting is required. Review this profile inside RTSS."};
+            var processes=ActiveProcessSnapshotService.Shared.GetSnapshot(0);
+            if(processes.IsRunning(name) || !processes.IsRunning("RTSS") ||
+                UniversalPlatformResolver.HasActiveKernelAntiCheat(processes.Stems.ToHashSet(StringComparer.OrdinalIgnoreCase)))
+                return new {ok=false,message="Close the game and any protected game sessions first. Keep RTSS running."};
+            bool enabled=ev.GetBoolean();
+            bool success=enabled==hook || GameMetricsOverlayService.TrySetRtssProfileHookDirect(name,enabled);
+            _cachedGames=null;
+            return new {ok=success,hookEnabled=GameMetricsOverlayService.ReadRtssProfileHookEnabled(name),
+                message=success?$"Verified RTSS hook preference for {name}.":"Could not verify the hook preference. Check the profile in RTSS."};
         }
-        var existing = caps.OfType<JsonObject>().FirstOrDefault(c => string.Equals(c["file"]?.GetValue<string>(), cfgName, StringComparison.OrdinalIgnoreCase));
-        if (existing != null)
-        {
-            existing["limits"] = new JsonObject { ["4K240"] = cap240, ["FHD480"] = cap480, ["TV120"] = cap120 };
-        }
-        else
-        {
-            caps.Add(new JsonObject
-            {
-                ["file"] = cfgName,
-                ["game"] = gameName,
-                ["limits"] = new JsonObject { ["4K240"] = cap240, ["FHD480"] = cap480, ["TV120"] = cap120 },
-                ["why"] = "Configured in Ultimate Control Center"
-            });
-        }
-        string serialized = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        var utf8NoBom = new UTF8Encoding(false);
-        File.WriteAllText(rtssFile, serialized, utf8NoBom);
         try
         {
-            string sysState = Path.Combine(ProcessRunner.GameToolsDir, "SystemState");
-            string sysRtss = Path.Combine(sysState, "rtss");
-            Directory.CreateDirectory(sysRtss);
-            File.WriteAllText(Path.Combine(sysState, "rtss-caps.json"), serialized, utf8NoBom);
-            File.WriteAllText(Path.Combine(sysRtss, "rtss-caps.json"), serialized, utf8NoBom);
+            int Read(string key)=>payload.TryGetProperty(key,out var v) && v.ValueKind==JsonValueKind.Number &&
+                v.TryGetInt32(out int n) ? n : -1;
+            var numbers=action=="undoRtssCaps" ? null : new GameCapProfiles.Numbers(Read("cap240"),Read("cap480"),Read("cap120"));
+            string revision=payload.TryGetProperty("rtssTableStamp",out var rev)?rev.ToString():"";
+            GameCapProfiles.Edit(GameCapProfiles.Table,target,game["name"]?.ToString()??name,revision,numbers);
+            _cachedGames=null;
+            return new {ok=true,message=$"{name} · {(numbers==null?"Restored":"Saved")} the UCC cap template. Running RTSS profiles are unchanged."};
         }
-        catch { }
-        await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Match-GamesToDisplay.ps1"),
-            new[] { "-Profile", "auto", "-NoBackup", "-Quiet" }, 15000, true, $"Sync RTSS Caps: {gameName} ({cap240}/{cap480}/{cap120})");
-        NativeAutomationWatchersService.ReloadRtssHooksProfilesLive();
-        _cachedGames = null;
-        return new { ok = true, message = $"Saved per-display FPS caps for {gameName}: 4K 240Hz = {cap240}, 1080p 480Hz = {cap480}, LG TV 120Hz = {cap120}." };
-    }
-
-    public async Task<object> UpdateGameRtssHookAsync(string gameName, string exeName, bool enableHook)
-    {
-        string cleanExe = Path.GetFileName((exeName ?? "").Trim());
-        if (cleanExe.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase)) cleanExe = cleanExe[..^4];
-        if (string.IsNullOrWhiteSpace(cleanExe)) return new { ok = false, message = "Missing executable name." };
-
-        if (GameMetricsOverlayService.TrySetRtssProfileHookDirect(cleanExe, enableHook))
+        catch(Exception ex)
         {
-            _cachedGames = null;
-            return new
-            {
-                ok = true,
-                hookEnabled = enableHook,
-                message = enableHook
-                    ? $"RTSS hooking re-enabled for {gameName} ({cleanExe})."
-                    : $"RTSS hooking disabled for {gameName} ({cleanExe}) — EnableHooking=0, EnableOSD=0, Limit=0."
-            };
-        }
-
-        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-        string profDir = Path.Combine(pf86, @"RivaTuner Statistics Server\Profiles");
-        string cfgPath = Path.Combine(profDir, cleanExe + ".cfg");
-        string existing = File.Exists(cfgPath) ? await File.ReadAllTextAsync(cfgPath, Encoding.Latin1) : "";
-        string next = GameMetricsOverlayService.ApplyRtssProfileHookLines(existing, enableHook, zeroLimitWhenDisabling: true);
-
-        if (PcProfileManager.PortableIsolatedMode)
-            return new { ok = true, hookEnabled = enableHook, isolatedDryRun = true, message = $"Validated RTSS hook update ({(enableHook ? "ON" : "OFF")}) for {cleanExe}." };
-
-        string tmpCfg = Path.Combine(Path.GetTempPath(), $"ucc_rtss_cfg_{Guid.NewGuid():N}.cfg");
-        string tmpPs = Path.Combine(Path.GetTempPath(), $"ucc_rtss_hook_{Guid.NewGuid():N}.ps1");
-        try
-        {
-            await File.WriteAllTextAsync(tmpCfg, next, Encoding.Latin1);
-            string escSrc = tmpCfg.Replace("'", "''");
-            string escDst = cfgPath.Replace("'", "''");
-            string escDir = profDir.Replace("'", "''");
-            string ps = string.Join(Environment.NewLine, new[]
-            {
-                "$ErrorActionPreference = 'Stop'",
-                $"if (-not (Test-Path -LiteralPath '{escDir}')) {{ throw 'RTSS Profiles directory not found.' }}",
-                $"if ((Test-Path -LiteralPath '{escDst}') -and -not (Test-Path -LiteralPath '{escDst}.ucc_bak')) {{ Copy-Item -LiteralPath '{escDst}' -Destination '{escDst}.ucc_bak' -Force }}",
-                $"Copy-Item -LiteralPath '{escSrc}' -Destination '{escDst}' -Force"
-            });
-            await File.WriteAllTextAsync(tmpPs, ps, new UTF8Encoding(false));
-            var psi = new ProcessStartInfo(ProcessRunner.PsExe, $"-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{tmpPs}\"")
-            {
-                Verb = "runas",
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            using var p = Process.Start(psi);
-            if (p != null) await p.WaitForExitAsync();
-            bool ok = p?.ExitCode == 0;
-            if (ok)
-            {
-                NativeAutomationWatchersService.ReloadRtssHooksProfilesLive();
-                _cachedGames = null;
-            }
-            return new
-            {
-                ok,
-                hookEnabled = ok ? enableHook : (GameMetricsOverlayService.ReadRtssProfileHookEnabled(cleanExe) ?? true),
-                message = ok
-                    ? (enableHook
-                        ? $"RTSS hooking re-enabled for {gameName} ({cleanExe})."
-                        : $"RTSS hooking disabled for {gameName} ({cleanExe}) — EnableHooking=0, EnableOSD=0, Limit=0. Use the game's built-in FPS cap for VRR.")
-                    : "UAC prompt was cancelled — approve UAC once to update the RTSS profile."
-            };
-        }
-        catch (Exception ex)
-        {
-            return new { ok = false, message = $"Could not update RTSS profile for {cleanExe}: {ex.Message}" };
-        }
-        finally
-        {
-            try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
-            try { if (File.Exists(tmpPs)) File.Delete(tmpPs); } catch { }
+            _cachedGames=null;
+            return new {ok=false,message="Could not save this template. "+ex.Message};
         }
     }
 
@@ -3323,20 +3249,22 @@ $task = (Get-ScheduledTask -TaskName 'GameTools-ControllerCouchWake' -ErrorActio
 
     private object LaunchSingleInstanceModMode(SingleInstanceCoopModInfo mod, bool wantCoop)
     {
-        _hdrGuard.AutoBackupBeforeCoopLaunch(mod.Id, wantCoop ? "pre-coop" : "pre-solo");
-        _achJournal.RecordGameLaunched("", mod.GameName);
-        _cachedGames = null;
-        if (mod.CanToggle)
-            ToggleSingleInstanceCoopMod(mod.Id, wantCoop);
-
-        string exe = wantCoop ? mod.CoopExe : mod.SoloExe;
-        string args = wantCoop ? mod.CoopArgs : mod.SoloArgs;
-        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
-            return new { ok = false, message = $"Executable not found: {exe}" };
-
-        _ = _optEngine.LaunchDirectGameWithPreInstructionAffinity(exe, args, Path.GetDirectoryName(exe), mod.GameName);
-        string modeLbl = wantCoop ? $"1-Process Co-Op ({mod.ModName})" : "Pure Vanilla Solo";
-        return new { ok = true, message = $"Launched {mod.GameName} in {modeLbl}!" };
+        string exe=GameStart.Target(wantCoop ? mod.CoopExe : mod.SoloExe);
+        string args=wantCoop ? mod.CoopArgs : mod.SoloArgs;
+        if (exe.Length==0 || !File.Exists(exe))
+            return new {ok=false,message="Co-op launch executable not found."};
+        using var hold=GameStart.Reserve(exe);
+        if (hold==null || _playniteParity?.IsTrackingTarget(exe)==true || GameStart.Find(exe,default)!=null)
+            return new {ok=false,message="A session is already running or starting."};
+        if(GameIncident.Block(exe) is string review)return new {ok=false,state="review",message=review};
+        _hdrGuard.AutoBackupBeforeCoopLaunch(mod.Id,wantCoop?"pre-coop":"pre-solo");
+        if (mod.CanToggle) ToggleSingleInstanceCoopMod(mod.Id,wantCoop);
+        var requestUtc=DateTime.UtcNow;
+        var launched=_optEngine.LaunchDirectGameWithPreInstructionAffinity(exe,args,Path.GetDirectoryName(exe),mod.GameName);
+        int pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(launched);
+        if(pid<=0)return new {ok=false,message="Windows returned no game process."};
+        _playniteParity?.RegisterLaunchedSession(mod.Id,mod.GameName,"PC",exe,Path.GetDirectoryName(exe)??"",null,requestUtc,pid);
+        return new {ok=true,state="requested",message=$"Requested {mod.GameName}. Waiting for the game process."};
     }
 
     public static bool IsGamePidAliveFast(int pid) =>

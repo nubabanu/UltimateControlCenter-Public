@@ -1,4 +1,8 @@
 <script setup>
+import { askConfirm } from '../composables/useConfirm';
+function showExperience(file){
+  window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:'tv',file,tab:0}}));
+}
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { store, api, notify, openCollectionPicker, getItemLabels, openAutoTuneModal, quickAutoTuneAndLaunch, openWatchOrPlayTogether, openExternalUrl, resolveCustomLinks, navigateToFeature, switchTab, matchPctForMode, castMediaToSmartTv, getActiveMediaDownload, formatDownloadingBadge, getUnmatchedActiveDownloadsForDomain, ensureSavedLibraryOnDownloadStart, freezeCatalogSubtreesRaw } from '../stores/appStore';
 import BreezeIcon from './BreezeIcon.vue';
@@ -53,6 +57,7 @@ const editHusband = ref(0);
 const editNotes = ref('');
 const editAudioLang = ref('');
 const editSubLang = ref('');
+const launchSubChanged = ref(false);
 const saving = ref(false);
 
 const LANG_OPTIONS = [
@@ -164,6 +169,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  ++showRequest;
+  closeTimingReview();
   window.removeEventListener('ucc-refresh-tv', onLiveRefreshTv);
 });
 
@@ -287,7 +294,12 @@ async function trackShow(sh) {
   await loadSeries(false);
 }
 
+let showRequest = 0;
+watch(modalOpen, open => {
+  if (!open) { ++showRequest; modalLoading.value = false; closeTimingReview(); }
+}, { flush: 'sync' });
 async function openShowModal(s, fromOnline = false) {
+  const request = ++showRequest;
   modalOpen.value = true;
   modalLoading.value = true;
   detail.value = null;
@@ -297,6 +309,7 @@ async function openShowModal(s, fromOnline = false) {
     const id = fromOnline ? `tvmaze_${s.tvMazeId}` : s.id;
     const mz = s.tvMazeId || 0;
     const r = await api(`/api/tvseries/details/${encodeURIComponent(id)}?tvMazeId=${mz}&title=${encodeURIComponent(s.title || '')}`);
+    if (request !== showRequest || !modalOpen.value) return;
     if (r?.ok) {
       detail.value = {
         ...r,
@@ -320,14 +333,15 @@ async function openShowModal(s, fromOnline = false) {
       editNotes.value = t.notes || '';
       editAudioLang.value = t.preferredAudioLang || '';
       editSubLang.value = t.preferredSubLang || '';
+      launchSubChanged.value = false;
       activeSeason.value = r.seasons?.[0]?.season || 1;
     } else {
       notify(r?.message || 'Could not load TV show details.', true);
     }
   } catch (err) {
-    notify(`Could not load TV show details: ${err?.message || err}`, true);
+    if (request === showRequest) notify(`Could not load TV show details: ${err?.message || err}`, true);
   } finally {
-    modalLoading.value = false;
+    if (request === showRequest) modalLoading.value = false;
   }
 }
 
@@ -412,6 +426,8 @@ async function markEpisodesBatch(episodes, watched, label) {
 }
 
 async function batchFetchSeasonSubs() {
+  if (timingBusy.value || seasonSubBusy.value || epSubBusyCode.value) return;
+  closeTimingReview();
   const localEps = (currentSeasonObj.value?.episodes || []).filter(e => e.hasLocalFile && e.localPath);
   if (!localEps.length) { notify('No downloaded local episodes in this season to fetch subtitles for.', true); return; }
   const targetLang = (editSubLang.value && editSubLang.value !== 'off')
@@ -434,22 +450,107 @@ async function batchFetchSeasonSubs() {
   }
 }
 
-async function batchSyncSeasonSubs() {
-  const localEps = (currentSeasonObj.value?.episodes || []).filter(e => e.hasLocalFile && e.localPath);
-  if (!localEps.length) { notify('No local episodes in this season to sync.', true); return; }
-  seasonSubBusy.value = true;
-  let synced = 0;
+const timingRows = ref([]);
+const timingBusy = ref(false);
+let timingEpoch = 0;
+function closeTimingReview() {
+  timingEpoch++;
+  timingRows.value = [];
+  timingBusy.value = false;
+}
+watch([detail, activeSeason], closeTimingReview, { flush: 'sync' });
+async function previewEpisodeRow(row, epoch) {
+  row.preview = null;
+  row.checked = false;
+  row.status = 'Reading reference cues…';
   try {
-    notify(`Auto-syncing FPS & speech onsets across Season ${activeSeason.value} subtitles...`);
-    for (const ep of localEps) {
-      const r = await api('/api/wave4/cinema/auto-align-sub', { path: ep.localPath, dryRun: false });
-      if (r?.ok) synced++;
+    const result = await api('/api/wave4/cinema/auto-align-sub', { path: row.path, subPath: row.subPath, dryRun: true });
+    if (epoch !== timingEpoch) return;
+    row.status = result?.message || 'No timing result.';
+    if (result?.ok && result.hasChange && result.reviewId && result.subPath === row.subPath) {
+      row.preview = result;
+      row.checked = true;
     }
-    notify(`Synced subtitles across ${synced}/${localEps.length} Season ${activeSeason.value} episode(s)!`, synced === 0);
-    if (detail.value) await openShowModal(detail.value, false);
-  } finally {
-    seasonSubBusy.value = false;
+  } catch (error) {
+    row.status = 'Could not check the timing. ' + String(error?.message || '');
   }
+}
+async function reviewEpisodeTiming(episodes) {
+  if (timingBusy.value || seasonSubBusy.value || epSubBusyCode.value) return;
+  if (!episodes.length) return notify('No local episodes in this season to check.', true);
+  const epoch = ++timingEpoch;
+  timingBusy.value = true;
+  const paths = new Set();
+  timingRows.value = episodes.filter(ep => {
+    const key = ep.localPath.replaceAll('/', '\\').toLowerCase();
+    if (paths.has(key)) return false;
+    paths.add(key);
+    return true;
+  }).map(ep => ({ path: ep.localPath, code: ep.code, subPath: '', files: [], status: 'Waiting' }));
+  try {
+    for (const row of timingRows.value) {
+      if (epoch !== timingEpoch) break;
+      try {
+        const listing = await api('/api/wave4/cinema/sub-files?path=' + encodeURIComponent(row.path));
+        if (epoch !== timingEpoch) break;
+        row.files = listing?.files || [];
+        if (!row.files.length) { row.status = 'No matching SRT for this episode.'; continue; }
+        const language = (editSubLang.value && editSubLang.value !== 'off') ? editSubLang.value : effectiveDlLang.value;
+        const aliases = { de: ['de','deu','ger','german'], en: ['en','eng','english'], tr: ['tr','tur','turkish'] };
+        const preferred = row.files.filter(f => (aliases[language] || [language]).includes(f.fileName.toLowerCase().split('.').at(-2)));
+        row.subPath = preferred.length === 1 ? preferred[0].filePath : row.files.length === 1 ? row.files[0].filePath : '';
+        if (!row.subPath) { row.status = 'Choose a subtitle and check it.'; continue; }
+        await previewEpisodeRow(row, epoch);
+      } catch {
+        row.status = 'Could not read the subtitle list.';
+      }
+    }
+  } finally { if (epoch === timingEpoch) timingBusy.value = false; }
+}
+function batchSyncSeasonSubs() {
+  return reviewEpisodeTiming((currentSeasonObj.value?.episodes || []).filter(ep => ep.hasLocalFile && ep.localPath));
+}
+async function checkOneTiming(row) {
+  if (timingBusy.value || !row.subPath) return;
+  const epoch = timingEpoch;
+  timingBusy.value = true;
+  try { await previewEpisodeRow(row, epoch); }
+  finally { if (epoch === timingEpoch) timingBusy.value = false; }
+}
+const reviewedEpisodes = computed(() => timingRows.value.filter(row => row.checked && row.preview?.reviewId && row.preview.subPath === row.subPath));
+async function saveEpisodeTiming(restoreRow = null) {
+  if (timingBusy.value) return;
+  const epoch = timingEpoch;
+  if (!modalOpen.value || (restoreRow && (!timingRows.value.includes(restoreRow) ||
+      !restoreRow.files.some(f=>f.filePath===restoreRow.subPath && f.hasAlignBackup)))) return;
+  const seen = new Set();
+  const selected = (restoreRow ? [restoreRow] : reviewedEpisodes.value).filter(row => {
+    const id = row.subPath.toLowerCase();
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  }).map(row => ({ row, path: row.path, subPath: row.subPath, reviewId: row.preview?.reviewId }));
+  if (!selected.length) return;
+  timingBusy.value = true;
+  try {
+    if (!await askConfirm({ title: restoreRow ? 'Restore the original subtitle?' : 'Save reviewed subtitle timing?',
+      message: restoreRow ? restoreRow.subPath : 'Update ' + selected.length + ' selected SRT files. UCC keeps each original for restore.',
+      confirmText: restoreRow ? 'Restore original' : 'Save selected' })) return;
+    for (const {row, path, subPath, reviewId} of selected) {
+      if (epoch !== timingEpoch || !modalOpen.value) break;
+      if (!timingRows.value.includes(row) || row.path !== path || row.subPath !== subPath ||
+          (!restoreRow && (!row.checked || row.preview?.reviewId !== reviewId))) continue;
+      try {
+        const r = restoreRow ? await api('/api/wave4/cinema/rollback-sub-align', { subPath: row.subPath }) :
+          await api('/api/wave4/cinema/auto-align-sub', { path: row.path, subPath: row.subPath, dryRun: false, reviewId: row.preview.reviewId });
+        row.status = r?.message || 'The result could not be verified. Check the file.';
+        const file = row.files.find(f => f.filePath === row.subPath);
+        if (file && r?.ok) file.hasAlignBackup = !restoreRow;
+      } catch { row.status = 'The result could not be verified. Check the file.'; }
+      row.checked = false;
+      row.preview = null;
+    }
+  } finally { if (epoch === timingEpoch) timingBusy.value = false; }
 }
 
 async function rescanThisShow() {
@@ -463,7 +564,7 @@ async function playLocalEpisode(seriesId, epCode, filePath, resumeAt = '', start
   const r = await api('/api/tvseries/play-episode', {
     seriesId, epCode, filePath, resumeAt, startFromZero,
     audioLang: editAudioLang.value || '',
-    subLang: editSubLang.value || ''
+    subLang: launchSubChanged.value ? editSubLang.value : ''
   });
   notify(r.message, !r.ok);
   loadSeries(false);
@@ -471,17 +572,14 @@ async function playLocalEpisode(seriesId, epCode, filePath, resumeAt = '', start
 
 async function playNextFromCard(s, ev) {
   ev?.stopPropagation();
-  const r = await api('/api/tvseries/play-next', { id: s.id });
-  if (r?.ok) {
-    notify(r.message || `Launching next episode for ${s.title}...`);
-  } else {
-    await quickAutoTuneAndLaunch('tv', s);
-  }
+  await quickAutoTuneAndLaunch('tv', s);
   loadSeries(false);
 }
 
 async function fetchEpisodeGermanSub(ep, ev) {
   ev?.stopPropagation();
+  if (timingBusy.value || seasonSubBusy.value || epSubBusyCode.value) return;
+  closeTimingReview();
   const targetLang = (editSubLang.value && editSubLang.value !== 'off')
     ? editSubLang.value
     : effectiveDlLang.value;
@@ -502,20 +600,9 @@ async function fetchEpisodeGermanSub(ep, ev) {
   }
 }
 
-async function syncEpisodeSubtitle(ep, ev) {
+function syncEpisodeSubtitle(ep, ev) {
   ev?.stopPropagation();
-  if (!ep?.localPath) return;
-  epSubBusyCode.value = ep.code;
-  try {
-    notify(`Syncing ${ep.code} subtitle to audio & embedded timestamps...`);
-    const r = await api('/api/wave4/cinema/auto-align-sub', {
-      path: ep.localPath,
-      dryRun: false
-    });
-    notify(r?.message || `Synced ${ep.code} subtitle.`, !r?.ok);
-  } finally {
-    epSubBusyCode.value = '';
-  }
+  if (ep?.localPath) return reviewEpisodeTiming([ep]);
 }
 
 async function findSeasonPacks() {
@@ -870,7 +957,7 @@ function openSeriesQuickMenu(evt, s) {
               </label>
               <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
                 <strong>Text / Sub:</strong>
-                <select class="select" v-model="editSubLang" style="padding:3px 6px;font-size:11.5px;">
+                <select class="select" v-model="editSubLang" @change="launchSubChanged = true" style="padding:3px 6px;font-size:11.5px;">
                   <option value="">Global Default ({{ store.cinemaSettings?.subtitlesMode === 'off' ? 'OFF' : (store.cinemaSettings?.preferredSubLang || 'de').toUpperCase() }})</option>
                   <option value="off">Off (No Subtitles)</option>
                   <option v-for="l in LANG_OPTIONS" :key="'ts-' + l.code" :value="l.code">{{ l.label }}</option>
@@ -914,8 +1001,8 @@ function openSeriesQuickMenu(evt, s) {
                 <button v-if="currentSeasonObj?.episodes?.length" class="btn btn-sm btn-amber" @click="markEpisodesBatch(currentSeasonObj.episodes, false, `Season ${activeSeason}`)">Unmark S{{ activeSeason }}</button>
                 <button v-if="detail.seasons?.length > 1" class="btn btn-sm btn-teal" @click="markEpisodesBatch(detail.seasons.flatMap(s => s.episodes || []), true, 'Entire Series')">Mark All Seasons</button>
                 <button v-if="detail.seasons?.length > 1" class="btn btn-sm btn-rose" @click="markEpisodesBatch(detail.seasons.flatMap(s => s.episodes || []), false, 'Entire Series')">Reset Series</button>
-                <button v-if="currentSeasonObj?.episodes?.some(e => e.hasLocalFile)" class="btn btn-sm btn-cyan" :disabled="seasonSubBusy" @click="batchFetchSeasonSubs">{{ seasonSubBusy ? 'Working...' : `Batch Subs S${activeSeason}` }}</button>
-                <button v-if="currentSeasonObj?.episodes?.some(e => e.hasLocalFile)" class="btn btn-sm btn-teal" :disabled="seasonSubBusy" title="Auto-align framerate (25<->23.976 fps) &amp; speech onset offset for all Season subtitles" @click="batchSyncSeasonSubs">Sync All S{{ activeSeason }} Subs</button>
+                <button v-if="currentSeasonObj?.episodes?.some(e => e.hasLocalFile)" class="btn btn-sm btn-cyan" :disabled="seasonSubBusy || timingBusy || !!epSubBusyCode" @click="batchFetchSeasonSubs">{{ seasonSubBusy ? 'Working...' : `Batch Subs S${activeSeason}` }}</button>
+                <button v-if="currentSeasonObj?.episodes?.some(e => e.hasLocalFile)" class="btn btn-sm btn-teal" :disabled="seasonSubBusy || timingBusy || !!epSubBusyCode" title="Check each local episode against a full embedded reference" @click="batchSyncSeasonSubs">Review S{{ activeSeason }} timing</button>
                 <select class="select" v-model="dlLang" style="padding:4px 7px;font-size:11.5px;">
                   <option value="">Global Default ({{ effectiveDlLang.toUpperCase() }})</option>
                   <option value="de">Prefer German</option>
@@ -933,6 +1020,28 @@ function openSeriesQuickMenu(evt, s) {
             </div>
 
             <!-- Season Pack Search Results -->
+            <section v-if="timingRows.length" class="card accent-teal" style="margin:8px 0;padding:10px">
+              <div class="btn-row" style="flex-wrap:wrap">
+                <strong>Subtitle timing · {{ activeSeason }}</strong>
+                <button class="btn btn-sm btn-emerald" :disabled="timingBusy || !reviewedEpisodes.length" @click="saveEpisodeTiming()">Save selected ({{reviewedEpisodes.length}})</button>
+                <button class="btn btn-sm" @click="closeTimingReview">{{timingBusy ? 'Stop after this file' : 'Close review'}}</button>
+              </div>
+              <div style="max-height:270px;overflow:auto">
+                <div v-for="row in timingRows" :key="row.path" style="padding:8px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+                  <div class="btn-row" style="flex-wrap:wrap">
+                    <label><input v-model="row.checked" type="checkbox" :disabled="timingBusy || !row.preview"> {{row.code}}</label>
+                    <select v-if="row.files.length" class="select" v-model="row.subPath" :disabled="timingBusy" style="max-width:min(420px,70%)" @change="row.checked=false; row.preview=null; row.status='Check this subtitle before saving.'">
+                      <option disabled value="">Choose subtitle</option>
+                      <option v-for="f in row.files" :key="f.filePath" :value="f.filePath">{{f.fileName}}</option>
+                    </select>
+                    <button v-if="row.subPath" class="btn btn-sm" :disabled="timingBusy" @click="checkOneTiming(row)">Check</button>
+                    <button v-if="row.files.some(f=>f.filePath===row.subPath && f.hasAlignBackup)" class="btn btn-sm" :disabled="timingBusy" @click="saveEpisodeTiming(row)">Restore original</button>
+                  </div>
+                  <span style="overflow-wrap:anywhere">{{row.status}}</span>
+                </div>
+              </div>
+            </section>
+
             <div v-if="dlResults.length" style="background:var(--emerald-dim);border:1px solid var(--emerald);border-radius:9px;padding:8px 10px;margin-bottom:10px;max-height:190px;overflow-y:auto;">
               <div style="font-size:11.5px;font-weight:700;color:var(--text-emerald);margin-bottom:6px;">Season {{ activeSeason }} Releases (Full Packs Ranked First — Opens in BitTorrent Web):</div>
               <div v-for="(it, idx) in dlResults" :key="idx" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border-subtle);font-size:11.5px;">
@@ -962,8 +1071,9 @@ function openSeriesQuickMenu(evt, s) {
                   <span v-if="ep.resumeAt" class="badge badge-amber" style="font-size:10px;">At {{ ep.resumeAt }}</span>
                 </label>
                 <div v-if="ep.hasLocalFile" class="btn-row" style="gap:4px;">
-                  <button class="btn btn-sm btn-cyan" style="padding:2px 7px;font-size:10.5px;" :disabled="epSubBusyCode === ep.code" :title="`Fetch verified ${((editSubLang && editSubLang !== 'off') ? editSubLang : effectiveDlLang).toUpperCase()} subtitle for ${ep.code}`" @click="fetchEpisodeGermanSub(ep, $event)">{{ epSubBusyCode === ep.code ? '...' : `Sub ${((editSubLang && editSubLang !== 'off') ? editSubLang : effectiveDlLang).toUpperCase()}` }}</button>
-                  <button v-if="(ep.externalSubLangs || []).length" class="btn btn-sm btn-teal" style="padding:2px 7px;font-size:10.5px;" :disabled="epSubBusyCode === ep.code" title="Auto-align subtitle framerate (25<->23.976 fps) &amp; speech offset to episode video" @click="syncEpisodeSubtitle(ep, $event)">Sync</button>
+                  <button class="btn btn-sm btn-cyan" @click.stop="showExperience(ep.localPath)">Experience</button>
+                  <button class="btn btn-sm btn-cyan" style="padding:2px 7px;font-size:10.5px;" :disabled="seasonSubBusy || timingBusy || !!epSubBusyCode" :title="`Fetch verified ${((editSubLang && editSubLang !== 'off') ? editSubLang : effectiveDlLang).toUpperCase()} subtitle for ${ep.code}`" @click="fetchEpisodeGermanSub(ep, $event)">{{ epSubBusyCode === ep.code ? '...' : `Sub ${((editSubLang && editSubLang !== 'off') ? editSubLang : effectiveDlLang).toUpperCase()}` }}</button>
+                  <button v-if="(ep.externalSubLangs || []).length" class="btn btn-sm btn-teal" style="padding:2px 7px;font-size:10.5px;" :disabled="!!epSubBusyCode || timingBusy || seasonSubBusy" title="Review subtitle timing without writing to disk" @click="syncEpisodeSubtitle(ep, $event)">Review timing</button>
                   <button class="btn btn-sm btn-indigo" style="padding:2px 7px;font-size:10.5px;" title="Stream Episode Wirelessly to Any Smart TV over Wi-Fi (Zero HDMI Cable Needed!)" @click="castMediaToSmartTv(ep.localPath, `${detail.title} ${ep.code}`, 'video')">Wi-Fi TV</button>
                   <button v-if="ep.resumeAt" class="btn btn-sm btn-amber" style="padding:2px 7px;font-size:10.5px;" title="Start episode from 00:00:00" @click="playLocalEpisode(detail.id, ep.code, ep.localPath, '', true)">↺</button>
                   <button class="btn btn-sm btn-emerald" style="padding:2px 9px;font-size:11px;" @click="playLocalEpisode(detail.id, ep.code, ep.localPath, ep.resumeAt || '', false)">{{ ep.resumeAt ? 'Resume' : 'Play' }}</button>

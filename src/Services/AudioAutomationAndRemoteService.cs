@@ -64,6 +64,8 @@ public sealed class UndoStateSnapshot
 
 public sealed class LanRemoteConfig
 {
+    public bool StartWithUcc { get; set; }
+    internal bool RestoreStartupChoice() => Enabled = Enabled && StartWithUcc;
     public bool Enabled { get; set; } = false;
     public int Port { get; set; } = 48250;
     public string Pin { get; set; } = "482590";
@@ -102,9 +104,14 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
     private bool _micCurrentlyMuted;
 
     // Secondary opt-in LAN remote Kestrel host
-    private WebApplication? _lanApp;
-    private bool _lanRunning;
-    private string _lanError = "";
+    private readonly SharingGate _lanGate=new();
+    private volatile WebApplication? _lanApp;
+    internal object ShareSummary()
+    {
+        lock(_lock)return new {name="Phone remote",running=_lanRunning,port=_remoteCfg.Port,atStart=_remoteCfg.StartWithUcc};
+    }
+    private volatile bool _lanRunning;
+    private volatile string _lanError = "";
     private Func<string, Task<object>>? _occasionRunner;
 
     // --- XInput 1.4 Native Interop (Dual-Controller Battery + Couch Push-to-Mute Chord) ---
@@ -160,7 +167,7 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         _hdrGuard = hdrGuard;
 
         LoadAllConfigs();
-        StartBackgroundLoops();
+        if (!PcProfileManager.LocalOnly) StartBackgroundLoops();
     }
 
     public void AttachOccasionRunner(Func<string, Task<object>> occasionRunner) => _occasionRunner = occasionRunner;
@@ -221,9 +228,14 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         }
         catch { _remoteCfg = new LanRemoteConfig { Enabled = false, Port = 48250, Pin = GenerateSixDigitPin() }; }
 
-        if (_remoteCfg.Enabled)
+        if (_remoteCfg.RestoreStartupChoice() && !PcProfileManager.LocalOnly)
         {
-            _ = Task.Run(async () => await StartLanRemoteServerAsync());
+            _ = Task.Run(() => _lanGate.ChangeAsync(async () =>
+            {
+                if (!_remoteCfg.Enabled || !_remoteCfg.StartWithUcc)return false;
+                await StartLanRemoteServerAsync().ConfigureAwait(false);
+                return _lanRunning;
+            },startup:true));
         }
     }
 
@@ -424,13 +436,13 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         return new { ok = true, scenes = GetAudioScenes(), message = "Deleted Audio Scene." };
     }
 
-    public async Task<object> ApplyAudioSceneAsync(string id)
+    public async Task<object> ApplyAudioSceneAsync(string id,bool captureUndo=true)
     {
         SavedAudioScene? scene;
         lock (_lock) scene = _scenes.FirstOrDefault(s => s.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
         if (scene == null) return new { ok = false, message = "Audio Scene not found." };
 
-        CapturePreSwitchSnapshot($"Audio Scene: {scene.Name}");
+        if(captureUndo)CapturePreSwitchSnapshot($"Audio Scene: {scene.Name}");
         var outRes = await _audio.ApplyCustomMultiOutputMatrixAsync(
             scene.PrimaryDeviceId,
             scene.MirrorDeviceIds ?? new(),
@@ -749,16 +761,16 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
     // =========================================================================
     public UndoStateSnapshot CapturePreSwitchSnapshot(string triggerLabel)
     {
-        string dispMode = "Desk";
+        string dispMode="";
         try
         {
-            string f = Path.Combine(ProcessRunner.GameToolsDir, "active-display-mode.txt");
-            if (File.Exists(f)) dispMode = File.ReadAllText(f).Trim();
+            var active=NativeDisplaySwitchHelper.GetActiveDisplayInfo();
+            if(!string.IsNullOrWhiteSpace(active.ActiveNames))dispMode=active.Mode;
         }
         catch { }
-
-        string gpuProf = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag")) ? "Stock"
-            : File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag")) ? "Quiet" : "Tuned";
+        bool stock=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-stock.flag"));
+        bool quiet=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-quiet.flag"));
+        string gpuProf=stock==quiet?"":stock?"Stock":"Quiet";
 
         string primaryId = "", commsId = "", micId = "";
         try
@@ -802,19 +814,23 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         lock (_lock) snap = _lastUndo;
         if (snap == null) return new { ok = false, message = "No previous switch snapshot recorded yet." };
 
-        string dispArg = snap.DisplayMode.Contains("TV", StringComparison.OrdinalIgnoreCase) ? "TV"
-            : snap.DisplayMode.Contains("Dual", StringComparison.OrdinalIgnoreCase) ? "Dual" : "Desk";
-        await _hwTv.ToggleSystemFeatureAsync("switchDisplay", JsonDocument.Parse($"{{\"mode\":\"{dispArg}\",\"skipUndoCapture\":true}}").RootElement);
-
+        var names=new List<string>();
+        var failed=new List<string>();
+        void Record(string name,object result)
+        {
+            if(OccasionsAndEncyclopediaService.StepAccepted(result))names.Add(name);
+            else failed.Add(name);
+        }
+        if(snap.DisplayMode is "Desk" or "TV" or "Dual" or "Clone")
+            Record("display",await _hwTv.ToggleSystemFeatureAsync("switchDisplay",JsonSerializer.SerializeToElement(new{mode=snap.DisplayMode,skipUndoCapture=true})));
         if (!string.IsNullOrWhiteSpace(snap.PrimaryRenderId))
-            await _audio.ApplyCustomMultiOutputMatrixAsync(snap.PrimaryRenderId, new(), snap.CommsRenderId, snap.CaptureMicId);
-        await _hwTv.SetGpuProfileAsync(snap.GpuProfile, fromAutomation: false, captureUndo: false);
-
-        if (_hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch)
-            _hdrGuard.SyncPeakNitsForDisplay(dispArg);
-
-        _runner.Log("Undo Switch", $"Reverted to pre-'{snap.TriggerLabel}' state ({dispArg}, GPU {snap.GpuProfile}).");
-        return new { ok = true, message = $"↩ Restored state before '{snap.TriggerLabel}' ({dispArg} + GPU {snap.GpuProfile})." };
+            Record("audio",await _audio.ApplyCustomMultiOutputMatrixAsync(snap.PrimaryRenderId,new(),snap.CommsRenderId,snap.CaptureMicId));
+        if(snap.GpuProfile is "Stock" or "Quiet")
+            Record("GPU",await _hwTv.SetGpuProfileAsync(snap.GpuProfile,fromAutomation:false,captureUndo:false));
+        string report=$"Restore accepted for {string.Join(", ",names.DefaultIfEmpty("no devices"))}. "+
+            (failed.Count==0?"":$"Check {string.Join(", ",failed)}. ")+"Only recorded display, audio and GPU selections are covered.";
+        _runner.Log("Undo Switch",report);
+        return new {ok=names.Count>0 && failed.Count==0,message=report};
     }
 
     public string GetEffectiveMicMuteChord()
@@ -871,8 +887,9 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         string url = $"http://{lanIp}:{cfg.Port}/remote";
         return new
         {
-            ok = true,
+            ok = cfg.Enabled==_lanRunning,
             enabled = cfg.Enabled,
+            startWithUcc = cfg.StartWithUcc,
             running = _lanRunning,
             lanIp,
             port = cfg.Port,
@@ -883,24 +900,34 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         };
     }
 
-    public async Task<object> ConfigureLanRemoteAsync(bool enabled, bool regeneratePin = false, int? port = null)
+    public async Task<object> ConfigureLanRemoteAsync(bool enabled, bool regeneratePin = false, int? port = null, bool startWithUcc = false)
     {
+        if(enabled && PcProfileManager.LocalOnly)
+            return new {ok=false,message="Enable LAN remote from the desktop app."};
         lock (_lock)
         {
             _remoteCfg.Enabled = enabled;
+            _remoteCfg.StartWithUcc = enabled && startWithUcc;
             if (regeneratePin) _remoteCfg.Pin = GenerateSixDigitPin();
             if (port.HasValue && port.Value >= 1024 && port.Value <= 65000) _remoteCfg.Port = port.Value;
             SaveJson(RemoteCfgPath, _remoteCfg);
         }
 
-        await StopLanRemoteServerAsync();
-        if (enabled) await StartLanRemoteServerAsync();
+        await _lanGate.ChangeAsync(async () =>
+        {
+            bool run;
+            lock(_lock)run=_remoteCfg.Enabled;
+            if(run)await StartLanRemoteServerAsync().ConfigureAwait(false);
+            else { await StopLanRemoteServerAsync().ConfigureAwait(false); _lanError=""; }
+            return run==_lanRunning;
+        }).ConfigureAwait(false);
         return GetLanRemoteState();
     }
 
     private async Task StartLanRemoteServerAsync()
     {
-        await StopLanRemoteServerAsync();
+        if (PcProfileManager.LocalOnly) { _lanError="Remote control disabled for this session."; return; }
+        await StopLanRemoteServerAsync().ConfigureAwait(false);
         _lanError = "";
         int port;
         lock (_lock) port = _remoteCfg.Port;
@@ -1020,7 +1047,8 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
                 }
             });
 
-            await app.StartAsync();
+            try { await app.StartAsync().ConfigureAwait(false); }
+            catch { await app.DisposeAsync().ConfigureAwait(false); throw; }
             _lanApp = app;
             _lanRunning = true;
             _runner.Log("Phone Remote", $"LAN Couch Remote LIVE on http://{DetectLanIp()}:{port}/remote (PIN protected).");
@@ -1040,10 +1068,10 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await _lanApp.StopAsync(cts.Token);
-                await _lanApp.DisposeAsync();
+                await _lanApp.StopAsync(cts.Token).ConfigureAwait(false);
             }
-            catch { }
+            catch (Exception ex) { _lanError=ex.Message; }
+            await _lanApp.DisposeAsync().ConfigureAwait(false);
             _lanApp = null;
         }
         _lanRunning = false;
@@ -1179,6 +1207,11 @@ function render(d){
     {
         _bgCts.Cancel();
         RestoreDuckedSessions();
-        try { StopLanRemoteServerAsync().GetAwaiter().GetResult(); } catch { }
+        try
+        {
+            _lanGate.ChangeAsync(async () => { await StopLanRemoteServerAsync().ConfigureAwait(false); return true; },shutdown:true)
+                .GetAwaiter().GetResult();
+        }
+        catch { }
     }
 }

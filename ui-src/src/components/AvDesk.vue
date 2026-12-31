@@ -4,17 +4,18 @@ import { store, api } from '../stores/appStore';
 import { askConfirm } from '../composables/useConfirm';
 import { translatePhrase as tr } from '../composables/useI18n';
 
-const props = defineProps({kind:{type:String,required:true}});
+const props = defineProps({kind:{type:String,required:true},hiddenTrigger:Boolean});
+const handoff=ref(null);
 const film = props.kind === 'film';
 const open=ref(false), busy=ref(false), msg=ref(''), tab=ref(0), q=ref(''), selected=ref('');
 const r=ref(null), p=ref(null), mode=ref(''), device=ref(''), comparing=ref([]), seconds=ref(4), threshold=ref(35);
 const rows=computed(()=> (film?store.films:store.games.filter(g=>g.isInstalled && g.exe)).map(g=>({
   id:g.id, name:film?g.title:g.name, file:film?g.filePath:g.exe
-})).filter(g=>g.id && g.file));
+})).filter(g=>g.id && g.file && g.id!==handoff.value?.id).concat(handoff.value?[handoff.value]:[]));
 const found=computed(()=>rows.value.filter(g=>!q.value || g.name.toLowerCase().includes(q.value.toLowerCase())));
 const current=computed(()=>rows.value.find(g=>g.id===selected.value));
 const changed=computed(()=>p.value && JSON.stringify(p.value)!==JSON.stringify(r.value?.profile));
-const modes=['4K240','FHD480','TV120'];
+const modes=computed(()=>r.value?.screens||[]);
 const sections=['Profile','Signal & evidence','Compare','Test queue','Playback checks'];
 const cache='ucc.av.v1.'+props.kind;
 function readQueue(){try{return JSON.parse(localStorage.getItem(cache)||'{}')||{};}catch{return {};}}
@@ -22,8 +23,7 @@ const log=ref(readQueue()), running=ref(false);
 const proofKey=cache+'.playback';
 const proof=ref((()=>{try{return JSON.parse(localStorage.getItem(proofKey)||'{}')||{};}catch{return {};}})());
 const target=ref(''), memo=ref(''), limit=ref(0);
-const checks=computed(()=>r.value?.matrix.map((x,i)=>({...x,device:r.value.outputs[i%r.value.outputs.length]?.id,
-  key:[r.value.titleKey,x.mode,r.value.outputs[i%r.value.outputs.length]?.id].join('|')}))||[]);
+const checks=computed(()=>r.value?.matrix.filter(x=>!x.simulated).map(x=>({...x,key:x.proof}))||[]);
 const test=computed(()=>checks.value.find(x=>x.key===target.value));
 const marked=computed(()=>checks.value.filter(x=>proof.value[x.key]?.result==='Pass').length);
 const record=async result=>{
@@ -33,14 +33,15 @@ const record=async result=>{
   else{
     const live=await send('inspect');
     const endpoint=live.outputs.find(o=>task.device===o.id);
-    const matched=live.running && live.active.mode===task.mode && endpoint?.inUse && !endpoint.muted;
+    const matched=live.running && live.active.identity===task.identity && endpoint?.inUse && !endpoint.muted
+      && live.matrix.some(x=>x.proof===task.proof && x.running && x.verified && !x.simulated);
     const fps=live.evidence?.telemetry?.liveFps;
     if(result==='Pass' && (!matched||(!film && limit.value>0 && !(fps>=limit.value)))){
-      msg.value=tr('Live display, audio or performance check did not match. Record a note or retry.');
+      msg.value=tr('Display, audio, launch settings or performance were not confirmed. Record a note or retry.');
       return;
     }
     proof.value[task.key]={result,time:new Date().toLocaleString(),note:memo.value,matched,goal:limit.value,fps,
-      drop:live.live?.['frame-drop-count'],display:live.active.mode,profile:live.effective};
+      drop:live.live?.['frame-drop-count'],display:live.active.label,profile:live.effective};
     r.value=live;
   }
   msg.value='';memo.value='';
@@ -101,6 +102,19 @@ async function select(id,m='',d=''){
   selected.value=id;mode.value=m;device.value=d;r.value=null;p.value=null;
   await run();
 }
+function experience(){
+  if(!selected.value||changed.value||busy.value)return;
+  open.value=false;
+  window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:props.kind,id:selected.value}}));
+}
+function openTitle(id,name,file){
+  if(busy.value||open.value||!id)return;
+  handoff.value={id,name,file};
+  open.value=true;
+  q.value='';
+  select(id);
+}
+defineExpose({openTitle});
 function launch(){
   open.value=true;
   if(rows.value.length && !busy.value)select(current.value?.id||rows.value[0].id);
@@ -139,13 +153,14 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
 </script>
 
 <template>
-  <button class="btn btn-cyan av-open" :disabled="busy" @click="launch">{{tr('Picture & sound')}}</button>
+  <button v-if="!hiddenTrigger" class="btn btn-cyan av-open" :disabled="busy" @click="launch">{{tr('Picture & sound')}}</button>
   <Teleport to="body">
     <div v-if="open" class="av-shade" @keydown.esc.stop="close">
       <section role="dialog" aria-modal="true" class="av-window" :aria-label="tr('Picture & sound')">
         <header class="av-row">
+          <button class="btn" :disabled="busy||changed||!selected" @click="experience">Experience</button>
           <strong>{{tr('Picture & sound')}}</strong>
-          <span v-if="r">{{r.active.mode}} · {{r.active.hz}} Hz · HDR {{r.active.hdr??'?'}}</span>
+          <span v-if="r">{{r.active.label}} · HDR {{r.active.hdr??'?'}}</span>
           <span class="stretch">{{audio||tr('No verified audio session')}}</span>
           <button class="btn" :disabled="busy||changed" @click="run()">{{tr('Refresh')}}</button>
           <button class="btn" @click="close">{{tr('Close')}}</button>
@@ -172,10 +187,10 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   <select :value="mode" :disabled="busy||changed" @change="select(selected,$event.target.value)">
                     <option value="global">{{tr('Library defaults')}}</option>
                     <option value="">{{tr('This title on all displays')}}</option>
-                    <option v-for="x in modes" :key="x">{{x}}</option>
+                    <option v-for="x in modes" :key="x.identity" :value="x.identity">{{x.simulated?tr('Simulation')+' · ':''}}{{x.label}}</option>
                   </select>
                 </label>
-                <label v-if="modes.includes(mode)">{{tr('Default device condition')}}
+                <label v-if="modes.some(x=>x.identity===mode)">{{tr('Default device condition')}}
                   <select :value="device" :disabled="busy||changed" @change="select(selected,mode,$event.target.value)">
                     <option value="">{{tr('Any device')}}</option>
                     <option v-for="o in r.outputs" :key="o.id" :value="o.id">{{o.primary?'● ':''}}{{o.name}}</option>
@@ -184,7 +199,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                 <span>{{tr('Profile source')}} · {{r.source}}</span>
               </div>
               <p v-if="mode==='global'" class="warn">{{tr('Changes affect every title in this library without an override.')}}</p>
-              <p v-if="mode && mode!=='global' && mode!==r.active.mode">{{tr('Offline preview. HDR will be checked when this display connects.')}}</p>
+              <p v-if="r.selected?.simulated">{{tr('Offline preview. HDR will be checked when this display connects.')}}</p>
               <p v-if="missing.length" class="warn">{{tr('Missing injection file')}} · {{missing.join(', ')}}</p>
               <p v-if="exceptions.length">{{tr('Recorded mod files')}} · {{exceptions.join(', ')}} · {{tr('Disk evidence only')}}</p>
               <p v-if="r.media?.state==='empty-mkv-header'" class="warn">{{tr('Empty MKV header. Restore the original from a verified backup.')}}</p>
@@ -205,9 +220,9 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   </div>
                   <h3>{{tr('Picture')}} · mpv</h3>
                   <div class="av-grid">
-                    <label v-for="(opts,k) in {picture:['auto','sdr','hdr','player'],scaling:['auto','native','player'],banding:['auto','yes','no','player']}" :key="k">
+                    <label v-for="(opts,k) in {picture:['auto','sdr','hdr','expand','player'],scaling:['auto','native','player'],banding:['auto','yes','no','player']}" :key="k">
                       {{tr({picture:'Output',scaling:'Scaling',banding:'Deband'}[k])}}
-                      <select v-model="p[k]"><option v-for="v in opts" :key="v" :value="v">{{tr(v)}}</option></select>
+                      <select v-model="p[k]"><option v-for="v in opts" :key="v" :value="v">{{v==='expand'?tr('SDR → HDR on HDR displays'):tr(v)}}</option></select>
                     </label>
                     <label v-for="k in ['gamma','contrast','saturation']" :key="k">{{tr(k)}} · {{p[k]}}<input type="range" v-model.number="p[k]" :min="k==='gamma'?-30:-50" :max="k==='gamma'?30:50"></label>
                     <label>{{tr('Follow display changes')}}<input type="checkbox" v-model="p.follow"></label>
@@ -289,7 +304,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                 <h3>{{tr('Display and device coverage')}}</h3>
                 <p>{{tr('Rows show planned settings. A live session confirms routing only.')}}</p>
                 <table><thead><tr><th>{{tr('Display')}}</th><th>{{tr('Device')}}</th><th>HDR</th><th>{{tr('Scope')}}</th><th>{{tr('Audio')}}</th></tr></thead>
-                  <tbody><tr v-for="(x,i) in r.matrix" :key="i"><td>{{x.mode}}</td><td>{{x.name}} · {{x.channels}} ch</td><td>{{x.peak}}</td><td>{{x.scope}}</td><td>{{tr(x.running?x.muted?'Muted':'Active':'Unverified')}}</td></tr></tbody>
+                  <tbody><tr v-for="(x,i) in r.matrix" :key="i"><td>{{x.simulated?tr('Simulation')+' · ':''}}{{x.label}}</td><td>{{x.name}} · {{x.channels}} ch</td><td>{{x.peak??tr('auto')}}</td><td>{{x.scope}}</td><td>{{tr(x.running?x.muted?'Muted':'Active':'Unverified')}}</td></tr></tbody>
                 </table>
               </template>
             </template>
@@ -316,7 +331,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
               <p>{{tr('Select a row, start the title on that display and listen on the chosen output. Check shadows, highlights, motion and dialogue. A pass requires your judgement and a matching live session.')}}</p>
               <p>{{tr('Only connected devices appear. Refresh after connecting a device.')}}</p>
               <div v-if="test" class="signal">
-                <b>{{test.mode}} · {{test.name}}</b>
+                <b>{{test.label}} · {{test.name}}</b>
                 <input v-model="memo" maxlength="400" :placeholder="tr('Notes')">
                 <label v-if="!film">{{tr('Minimum live FPS')}}<input type="number" min="0" max="1000" v-model.number="limit"></label>
                 <div class="av-row">
@@ -325,7 +340,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                 <details v-if="proof[test.key]"><summary>{{tr('Last check')}}</summary><pre>{{show(proof[test.key])}}</pre></details>
               </div>
               <table><tbody><tr v-for="x in checks" :key="x.key">
-                <td><button class="btn" :class="{chosen:x.key===target}" :disabled="busy" @click="target=x.key;memo=proof[x.key]?.note||'';limit=proof[x.key]?.goal||0">{{x.mode}}</button></td>
+                <td><button class="btn" :class="{chosen:x.key===target}" :disabled="busy" @click="target=x.key;memo=proof[x.key]?.note||'';limit=proof[x.key]?.goal||0">{{x.label}}</button></td>
                 <td>{{x.name}}</td><td>{{tr(proof[x.key]?.result||'Pending')}}</td><td>{{proof[x.key]?.time}}</td>
               </tr></tbody></table>
             </template>

@@ -152,21 +152,39 @@ const steamQueued = computed(() => dlStatus.value?.steam?.queuedUpdates || []);
 const directItems = computed(() => dlStatus.value?.directDownloads || []);
 const hydraJobs = computed(() => dlStatus.value?.hydraJobs || []);
 const handlers = computed(() => dlStatus.value?.handlers || {});
-const qbitFullyConfigured = computed(() => !!qbit.value?.connected && !!qbit.value?.iniNoSeed);
-const qbitStandbyReady = computed(() => !qbit.value?.connected && !!qbit.value?.iniWebUi && !!qbit.value?.iniNoSeed);
-const pingGuardOn = computed(() => dlStatus.value?.pingGuard?.autoGamePingGuardEnabled !== false);
-const pingGuardThrottling = computed(() => !!dlStatus.value?.pingGuard?.throttlingNow);
+const qbitFullyConfigured = computed(() => !!qbit.value?.connected);
+const qbitStandbyReady = computed(() => !qbit.value?.connected && !!qbit.value?.iniWebUi);
+const guard = computed(() => dlStatus.value?.pingGuard || {});
+const pingGuardOn = computed(() => !!guard.value.autoGamePingGuardEnabled);
+const pingGuardThrottling = computed(() => !!guard.value.throttlingNow);
+const guardDown = ref(2048), guardUp = ref(256);
+const guardDirty = ref(false);
+const rateText = n => !Number.isSafeInteger(n) ? 'Unknown' : n===0 ? 'Unlimited' : (n/1024).toLocaleString() + ' KiB/s';
+watch(guard, value => {
+  if (guardDirty.value || !value) return;
+  guardDown.value = (value.gameDownloadLimitBytes ?? 2097152) / 1024;
+  guardUp.value = (value.gameUploadLimitBytes ?? 262144) / 1024;
+}, { immediate: true });
 
-async function toggleGamePingGuard() {
+async function saveGameLimits(patch) {
   if (pingGuardBusy.value) return;
+  if (patch.keep && !await askConfirm('Keep the current qBittorrent limits and discard the saved restoration record?', 'Close recovery?')) return;
+  if (!patch.restore && !patch.keep && patch.enabled !== false) {
+    if (![guardDown.value, guardUp.value].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 2097151)) {
+      showNotice('Enter whole KiB/s between 0 and 2097151.', true);
+      return;
+    }
+    patch.downloadLimitBytes = guardDown.value * 1024;
+    patch.uploadLimitBytes = guardUp.value * 1024;
+  }
   pingGuardBusy.value = true;
   try {
-    const r = await api('/api/downloads/torrent/ping-guard', { enabled: !pingGuardOn.value });
-    showNotice(r?.message || 'Updated Game-Ping Torrent Guard.', !r?.ok);
+    const r = await api('/api/downloads/torrent/ping-guard', patch);
+    showNotice(r?.message || 'Check the current game limits.', !r?.ok);
+    if (r?.ok) guardDirty.value = false;
     await pollAll();
-  } finally {
-    pingGuardBusy.value = false;
-  }
+  } catch(e) { showNotice(e.message || 'Check qBittorrent before retrying.', true); }
+  finally { pingGuardBusy.value = false; }
 }
 
 async function toggleSequentialTorrent(row) {
@@ -334,6 +352,7 @@ watch(totalSpeedMbps, (spd) => {
 const visibleSteamUpdates = computed(() => (domainFilter.value === 'all' || domainFilter.value === 'game') ? [...steamActive.value, ...steamQueued.value] : []);
 
 // Unified All-Channel Game Updates (Steam + DRM-Free Standalone + GOG + Epic/Legendary + Hydra 24-Source + GitHub)
+const dismissedOffers = ref([]);
 const allUnifiedGameUpdates = computed(() => {
   const byKey = new Map();
   const liveSteamMap = new Map();
@@ -342,7 +361,7 @@ const allUnifiedGameUpdates = computed(() => {
   }
 
   for (const g of (updatesInventory.value?.games || [])) {
-    const stmLive = g.steamAppId ? liveSteamMap.get(String(g.steamAppId)) : null;
+    const stmLive = g.steamVerified && g.steamAppId ? liveSteamMap.get(String(g.steamAppId)) : null;
     if (!g.hasUpdate && !stmLive) continue;
     const cands = g.upstream?.candidates || [];
     // Strictly select ONLY candidates verified newer than the locally installed version (excluding unmanaged GOG client links unless no archive exists)!
@@ -350,8 +369,9 @@ const allUnifiedGameUpdates = computed(() => {
     const actionableCands = newerCands.filter(c => String(c.kind || '').toLowerCase() !== 'gog-client-unmanaged');
     const isCandDelta = c => {
       const k = String(c?.kind || '').toLowerCase();
-      if (k === 'gog-client-unmanaged') return false;
-      if (c?.isPatchOnly || ['steam-official', 'legendary-epic', 'gog-official', 'github-release', 'hydra-patch'].includes(k)) return true;
+      if (['gog-client-unmanaged','gog-official','steam-official','legendary-epic'].includes(k)) return false;
+      if (typeof c?.deltaDeclared === 'boolean') return c.deltaDeclared;
+      if (c?.isPatchOnly || ['hydra-patch'].includes(k)) return true;
       return /\b(update\s+only|patch\s+only|hotfix\s+only|fix\s+only|crack\s*fix|delta\s+patch)\b/i.test(String(c?.releaseTitle || ''));
     };
     const isCandSmartDelta = c => {
@@ -376,7 +396,7 @@ const allUnifiedGameUpdates = computed(() => {
       : null;
 
     const deliveryType = stmLive || g.channel === 'Steam'
-      ? 'delta_patch'
+      ? 'launcher'
       : (g.updateDeliveryType || (deltaCand ? 'delta_patch' : (bestCand ? 'full_redownload' : 'patch_announced')));
     const isDeltaPatch = deliveryType === 'delta_patch';
     const hasSmartDelta = !isDeltaPatch && (!!g.hasSmartDelta || !!smartCand);
@@ -389,12 +409,14 @@ const allUnifiedGameUpdates = computed(() => {
       ? (stmLive.statusLabel || 'Delta Patch')
       : (isDeltaPatch ? 'Delta Patch' : (isFullRedownload ? 'Full Re-Download' : 'Patch Announced'));
 
-    const key = g.channel === 'Steam' && g.steamAppId ? `steam:${g.steamAppId}` : `game:${g.id}`;
+    const key = g.channel === 'Steam' && g.steamVerified && g.steamAppId ? `steam:${g.steamAppId}` : `game:${g.id}`;
     if (stmLive && g.steamAppId) liveSteamMap.delete(String(g.steamAppId));
 
+    if (dismissedOffers.value.includes(JSON.stringify([g.id, g.targetStamp, g.upstream?.latestSource || g.channel, g.upstream?.latestVersion]))) continue;
     byKey.set(key, {
       key,
       id: g.id,
+      targetStamp: g.targetStamp,
       name: g.name,
       channel: g.channel || 'DRM-Free',
       steamAppId: g.steamAppId || '',
@@ -433,8 +455,8 @@ const allUnifiedGameUpdates = computed(() => {
       summaryNote: '',
       officialPatchUrl: '',
       protectedBadges: [],
-      deliveryType: 'delta_patch',
-      isDeltaPatch: true,
+      deliveryType: 'launcher',
+      isDeltaPatch: false,
       isFullRedownload: false,
       statusLabel: s.statusLabel || 'Delta Patch',
       pendingMb: s.totalMb || Math.round((s.totalGb || 0) * 1024 * 10) / 10,
@@ -500,7 +522,7 @@ async function runUpdateAllFromQueue() {
   updateAllBusy.value = true;
   try {
     showNotice('Running Unified Update Pass (Steam + Headless Epic Legendary + RenoDX HDR Shaders + DRM-Free & GOG Upstream Scanner)...');
-    const r = await api('/api/updates/update-all', { wakeStoreClients: true });
+    const r = await api('/api/updates/update-all', { wakeStoreClients: false });
     showNotice(r?.message || 'Unified multi-launcher & DRM-Free update check complete!', !r?.ok);
     await pollAll(true);
   } finally {
@@ -508,16 +530,8 @@ async function runUpdateAllFromQueue() {
   }
 }
 
-async function runBatchAutoPatchFromQueue() {
-  batchPatchBusy.value = true;
-  try {
-    showNotice('Applying true Delta Patches Only (strictly skips full-game re-downloads; Save + HDR Mod Shield active)...');
-    const r = await api('/api/updates/auto-patch-batch', { patchesOnly: true, includeFullBuilds: false });
-    showNotice(r?.message || 'Batch delta-patch pass complete!', !r?.ok);
-    await pollAll(true);
-  } finally {
-    batchPatchBusy.value = false;
-  }
+function runBatchAutoPatchFromQueue() {
+  openUpdatesModal('scanner');
 }
 
 async function openAutoDropFolderFromQueue() {
@@ -544,18 +558,20 @@ async function applyLocalPatchFromQueue(u) {
   if (!u?.id) return;
   const pick = await api('/api/playnite-parity/pick-file', {
     title: `Select Patch Archive or Setup for ${u.name} (.zip, .7z, .rar, .exe)`,
-    filter: 'Patch Archives & Installers (*.zip;*.7z;*.rar;*.tar;*.gz;*.exe)|*.zip;*.7z;*.rar;*.tar;*.gz;*.exe|All Files (*.*)|*.*'
+    filter: 'Patch Archives & Installers (*.zip;*.7z;*.rar;*.exe)|*.zip;*.7z;*.rar;*.exe|All Files (*.*)|*.*'
   });
   if (!pick?.ok || !pick.path) return;
   patchingGameId.value = u.id;
   try {
-    showNotice(`Applying local patch to ${u.name} (6-Stage Save + RenoDX/OptiScaler HDR Shield active)...`);
+    showNotice(`Preparing preview for ${u.name}…`);
     const r = await api('/api/updates/apply-local', {
       gameId: u.id,
+      targetStamp: u.targetStamp,
       path: pick.path,
-      targetVersion: u.latestVersion || null
+      targetVersion: null
     });
-    showNotice(r?.message || `In-place patch completed for ${u.name}!`, !r?.ok);
+    showNotice(r?.message || 'Check the package.', !r?.ok);
+    if (r?.upgradeJob) openUpdatesModal('jobs', u.id);
     const freshInv = await api('/api/updates/inventory?channel=all&refresh=1');
     if (freshInv?.ok) updatesInventory.value = freshInv;
     await pollAll(true);
@@ -564,21 +580,11 @@ async function applyLocalPatchFromQueue(u) {
   }
 }
 
-async function markUpToDateFromQueue(u) {
-  if (!u?.id || !u?.latestVersion) return;
-  checkingGameId.value = u.id;
-  try {
-    const r = await api('/api/updates/override', {
-      gameId: u.id,
-      customInstalledVersion: String(u.latestVersion)
-    });
-    const freshInv = await api('/api/updates/inventory?channel=all&refresh=1');
-    if (freshInv?.ok) updatesInventory.value = freshInv;
-    showNotice(r?.ok ? `Marked ${u.name} as up-to-date (${u.latestVersion}).` : (r?.message || 'Could not update version stamp.'), !r?.ok);
-    await pollAll(true);
-  } finally {
-    checkingGameId.value = '';
-  }
+function markUpToDateFromQueue(u) {
+  if (!u?.id || !u.targetStamp || !u.latestVersion || !/\d/.test(u.latestVersion)) return;
+  const key = JSON.stringify([u.id, u.targetStamp, u.latestSource, u.latestVersion]);
+  dismissedOffers.value = [...dismissedOffers.value.filter(x => x !== key), key].slice(-256);
+  showNotice('This offer is hidden for this session. Installed version unchanged.');
 }
 
 async function applyOneClickInPlacePatch(u) {
@@ -586,34 +592,20 @@ async function applyOneClickInPlacePatch(u) {
     openUpdatesModal('patcher', u.id);
     return;
   }
-  const uriLower = String(u.bestLink.uri || '').toLowerCase();
-  const isLauncherProto = uriLower.startsWith('goggalaxy://') || uriLower.startsWith('steam://');
-  if (u.isFullRedownload && !u.hasSmartDelta && !isLauncherProto) {
-    const sz = u.bestCandidate.fileSize ? ` (${u.bestCandidate.fileSize})` : '';
-    if (!(await askConfirm({
-      title: `Full Game Re-Download — ${u.name}`,
-      message: `${u.name}: This upstream source only hosts a FULL GAME RE-DOWNLOAD${sz}, NOT a small delta patch.\n\nDownload the full build into staging and upgrade in-place (your Saves, RenoDX/OptiScaler/Special K HDR mods, and tuned configs stay shielded)?`,
-      confirmText: 'Download & Upgrade In-Place',
-      danger: false
-    }))) {
-      return;
-    }
-  }
+  if (!(await askConfirm({ title: 'Review update source',
+    message: `${u.name}\n${u.installDir}\n${u.bestCandidate.releaseTitle || u.bestCandidate.sourceName} · ${u.bestCandidate.fileSize || 'Size unknown'}\n\nStore clients control installations. File packages may include a full download and require review in Update Jobs.`,
+    confirmText: 'Request update' }))) return;
   patchingGameId.value = u.id;
   try {
-    showNotice(isLauncherProto
-      ? `Opening official launcher updater for ${u.name} (Save + HDR Mod Shield armed)...`
-      : (u.hasSmartDelta
-        ? `Smart Changed-Files Delta Sync starting for ${u.name}: checking CRC-32 / Piece Hashes to skip unchanged local files (Save + HDR Mod Shield armed)...`
-        : `Arming 6-Stage Save + HDR Mod Shield and starting in-place update for ${u.name}...`));
     const r = await api('/api/updates/apply-remote', {
       gameId: u.id,
+      targetStamp: u.targetStamp,
       uri: u.bestLink.uri,
-      targetVersion: u.bestCandidate.detectedVersion || u.latestVersion || 'Updated',
+      targetVersion: u.bestCandidate.detectedVersion || '',
       sourceLabel: `${u.bestCandidate.sourceName} (${u.bestLink.label})`
     });
     if (r?.ok) {
-      showNotice(r.message || `Queued safe in-place upgrade for ${u.name}!`);
+      showNotice(r.message || `Request sent for ${u.name}!`);
       await pollAll(true);
     } else if ((r?.requiresBrowserFallback || r?.download?.requiresBrowserFallback) && /^https?:\/\//i.test(u.bestLink.uri)) {
       showNotice(`${r.message || 'Hoster requires browser session.'} Opening link — then apply the downloaded archive in Patcher!`, true);
@@ -825,6 +817,7 @@ async function clearCompleted() {
 }
 
 async function restartAndEnableQbit() {
+  if(!(await askConfirm('This closes qBittorrent, enables its WebUI on 127.0.0.1 and reopens it. Existing login and share limits stay unchanged. A backup is kept beside the settings file.', 'Restart qBittorrent?'))) return;
   busy.value = true;
   try {
     const r = await api('/api/downloads/qbittorrent/restart-and-enable', {});
@@ -836,6 +829,7 @@ async function restartAndEnableQbit() {
 }
 
 async function enableQbitWebUiOneClick() {
+  if(!(await askConfirm('This saves the WebUI address as 127.0.0.1 in qBittorrent.ini and enables request protection. It keeps existing login and share limits. A backup is kept beside the settings file.', 'Enable local qBittorrent WebUI?'))) return;
   busy.value = true;
   try {
     const r = await api('/api/downloads/qbittorrent/enable-webui', {});
@@ -859,7 +853,11 @@ async function launchQbit() {
 
 async function toggleQbitNoSeed() {
   const next = !qbit.value?.noSeedAutoRemove;
-  const r = await api('/api/downloads/qbittorrent/no-seed', { autoRemove: next });
+  if(!(await askConfirm(next
+    ? 'All torrents in qBittorrent will use global ratio and time limits of zero unless individually overridden. Completed entries may be removed from its queue. Files stay on disk.'
+    : 'This disables the global ratio and time limits in qBittorrent. Seeding may continue until you stop it.',
+    'Change qBittorrent share limits for all downloads?'))) return;
+  const r = await api('/api/downloads/qbittorrent/no-seed', { autoRemove: next, globalChangeReviewed:true });
   showNotice(r?.message || 'Done.', !r?.ok);
   await pollAll();
 }
@@ -1000,7 +998,7 @@ async function clearAllDownloadsFilters() {
             Steam: {{ !dlStatus ? 'Checking…' : (dlStatus?.steam?.steamRunning ? 'Running' : (handlers.steam ? 'Ready' : 'Optional')) }}
           </span>
           <span class="badge" :class="(qbitFullyConfigured || qbitStandbyReady) ? 'badge-emerald' : 'badge-amber'">
-            qBittorrent: {{ qbitFullyConfigured ? `Live + No-Seed (${qbitItems.length})` : (qbitStandbyReady ? 'Standby (WebUI + No-Seed Ready)' : (qbit.connected ? 'Connected (Apply No-Seed)' : 'Needs 1-Time Setup')) }}
+            qBittorrent: {{ qbitFullyConfigured ? `Connected (${qbitItems.length})` : (qbitStandbyReady ? 'WebUI configured · offline' : 'Offline') }}
           </span>
           <span class="badge" :class="handlers.hydra ? 'badge-emerald' : ''">Hydra: {{ handlers.hydra ? 'Ready' : 'Optional' }}</span>
         </div>
@@ -1009,23 +1007,44 @@ async function clearAllDownloadsFilters() {
             class="btn btn-sm"
             :class="pingGuardOn ? 'btn-emerald' : 'btn-amber'"
             :disabled="pingGuardBusy"
-            title="Automatically caps torrent download/upload bandwidth while a 3D game is active and restores full speed on exit"
-            @click="toggleGamePingGuard"
+            title="Opt in to temporary local qBittorrent limits. Stricter rates are kept."
+            @click="saveGameLimits({ enabled: !pingGuardOn })"
           >
             <BreezeIcon name="shield" :size="11" />
             Game-Ping Torrent Guard: {{ pingGuardOn ? (pingGuardThrottling ? 'THROTTLING' : 'ON') : 'OFF' }}
           </button>
-          <button v-if="handlers.qbittorrentInstalled && !qbit.connected" class="btn btn-sm btn-emerald" :disabled="busy" @click="enableQbitWebUiOneClick" title="1-Click configure qBittorrent WebUI (127.0.0.1:8080) &amp; No-Seed policy in qBittorrent.ini">
-            1-Click Enable qBit WebUI
+          <details style="min-width:195px;max-width:500px;font-size:12px;" :open="!!guard.review">
+            <summary style="cursor:pointer;padding:6px;color:var(--text);">{{ guard.pending ? 'Review game limits' : 'Set limits · KiB/s' }}</summary>
+            <div style="padding:8px;display:grid;gap:8px;">
+              <span>Only local qBittorrent. Lower limits stay in place. Zero leaves a direction unchanged. After the game, only values still matching UCC’s temporary settings are restored.</span>
+              <div class="btn-row" style="gap:8px;flex-wrap:wrap;">
+                <label>Down <input type="number" min="0" max="2097151" step="1" class="input" style="width:92px" v-model.number="guardDown" @input="guardDirty=true" :disabled="guard.pending || pingGuardBusy" /></label>
+                <label>Up <input type="number" min="0" max="2097151" step="1" class="input" style="width:92px" v-model.number="guardUp" @input="guardDirty=true" :disabled="guard.pending || pingGuardBusy" /></label>
+                <button class="btn btn-sm" @click="saveGameLimits({})" :disabled="guard.pending || pingGuardBusy || !guardDirty">Save rates</button>
+              </div>
+              <span v-if="guard.note">{{ guard.note }}</span>
+              <template v-if="guard.pending">
+                <strong>{{ guard.alternate ? 'Alternative speed mode' : 'Standard speed mode' }}</strong>
+                <span>Original ↓ {{ rateText(guard.restoredDownloadLimitBytes) }} ↑ {{ rateText(guard.restoredUploadLimitBytes) }}</span>
+                <span>Requested ↓ {{ rateText(guard.applied?.download) }} ↑ {{ rateText(guard.applied?.upload) }}</span>
+                <div class="btn-row">
+                  <button class="btn btn-sm" :disabled="pingGuardBusy" @click="saveGameLimits({restore:true})">Restore unchanged limits</button>
+                  <button class="btn btn-sm" :disabled="pingGuardBusy" @click="saveGameLimits({keep:true})">Keep current</button>
+                </div>
+              </template>
+            </div>
+          </details>
+          <button v-if="handlers.qbittorrentInstalled && !qbit.connected" class="btn btn-sm btn-emerald" :disabled="busy" @click="enableQbitWebUiOneClick" title="Review local WebUI settings. Existing share limits stay unchanged.">
+            Enable local WebUI…
           </button>
-          <button v-if="handlers.qbittorrentInstalled && qbitStandbyReady" class="btn btn-sm btn-teal" :disabled="busy" @click="launchQbit" title="qBittorrent WebUI (127.0.0.1:8080) + No-Seed Auto-Remove are already configured — click to launch qBittorrent live">
+          <button v-if="handlers.qbittorrentInstalled && qbitStandbyReady" class="btn btn-sm btn-teal" :disabled="busy" @click="launchQbit" title="Launch qBittorrent without configuring it">
             Launch qBittorrent
           </button>
           <button v-else-if="handlers.qbittorrentInstalled && !qbit.connected" class="btn btn-sm btn-amber" :disabled="busy" @click="restartAndEnableQbit">
-            Restart &amp; Enable No-Seed
+            Restart &amp; Enable WebUI…
           </button>
           <button v-else-if="handlers.qbittorrentInstalled" class="btn btn-sm" :class="qbit.noSeedAutoRemove ? 'btn-emerald' : 'btn-amber'" @click="toggleQbitNoSeed">
-            {{ qbit.noSeedAutoRemove ? 'No-Seed Auto-Remove: ON' : 'No-Seed Auto-Remove: OFF' }}
+            {{ qbit.noSeedAutoRemove ? 'Disable global share limits…' : 'Review no-seed limits…' }}
           </button>
         </div>
       </div>
@@ -1142,14 +1161,15 @@ async function clearAllDownloadsFilters() {
             class="btn btn-sm btn-emerald"
             :disabled="batchPatchBusy"
             @click="runBatchAutoPatchFromQueue"
-            title="Strictly applies true Delta Patches + native Steam/Epic/GOG deltas — NEVER re-downloads whole games! Saves & RenoDX/OptiScaler mods stay shielded."
+            title="Review exact packages and sizes. Store-managed downloads need a separate launcher action."
           >
             <BreezeIcon name="zap" :size="11" />
-            {{ batchPatchBusy ? 'Patching Deltas...' : `1-Click Patch Deltas Only (${deltaPatchUpdatesCount})` }}
+            {{ batchPatchBusy ? 'Checking…' : `Review patch packages (${deltaPatchUpdatesCount})` }}
           </button>
           <button class="btn btn-sm btn-cyan" @click="openAutoDropFolderFromQueue" title="Open Downloads\UCC-AutoPatches drop folder — any .zip/.7z/.rar patch placed here auto-matches & patches its game!">
             Auto-Patch Drop Folder
           </button>
+          <button class="btn btn-sm" v-if="dismissedOffers.length" @click="dismissedOffers = []">Show hidden ({{ dismissedOffers.length }})</button>
           <button class="btn btn-sm btn-purple" @click="openUpdatesModal('scanner')" title="Open full 4-tab Universal Game &amp; DRM-Free Update Center (Automation Toggles, Version Inventory, Local Archive Patcher &amp; 1-Click Rollback)">
             Patcher &amp; Rollback Studio
           </button>
@@ -1164,10 +1184,10 @@ async function clearAllDownloadsFilters() {
         <button class="chip" :class="{ active: updateChannelFilter === 'all' }" @click="updateChannelFilter = 'all'">
           All Updates ({{ allUnifiedGameUpdates.length }})
         </button>
-        <button class="chip emerald" :class="{ active: updateChannelFilter === 'delta_patch' }" @click="updateChannelFilter = 'delta_patch'" title="Standalone delta patches + Steam/Epic/GOG native updaters">
+        <button class="chip emerald" :class="{ active: updateChannelFilter === 'delta_patch' }" @click="updateChannelFilter = 'delta_patch'" title="Packages labeled as patches. Review before applying.">
           Delta Patches ({{ deltaPatchUpdatesCount }})
         </button>
-        <button class="chip teal" :class="{ active: updateChannelFilter === 'smart_delta' }" @click="updateChannelFilter = 'smart_delta'" title="HTTP Range .ZIP Central-Directory Diff &amp; BitTorrent Local-File Piece-Hash Sync — skips 85–99% of unchanged files and downloads ONLY changed files!">
+        <button class="chip teal" :class="{ active: updateChannelFilter === 'smart_delta' }" @click="updateChannelFilter = 'smart_delta'" title="HTTP Range .ZIP Central-Directory Diff &amp; BitTorrent Local-File Piece-Hash Sync — skips a portion of unchanged files and downloads ONLY changed files!">
           Smart Changed-Files Sync ({{ smartDeltaUpdatesCount }})
         </button>
         <button class="chip amber" :class="{ active: updateChannelFilter === 'full_redownload' }" @click="updateChannelFilter = 'full_redownload'" title="Solid .rar / .7z / Repack archives where per-file HTTP byte-range diffing isn't possible (click Find Delta Patch to check Scene RUNE/TENOKE patches!)">
@@ -1211,7 +1231,7 @@ async function clearAllDownloadsFilters() {
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <span class="badge" :class="channelBadgeClass(u.channel)">{{ u.channel.toUpperCase() }}</span>
               <span class="badge" :class="u.isDeltaPatch ? 'badge-emerald' : (u.hasSmartDelta ? 'badge-teal' : (u.isFullRedownload ? 'badge-amber' : 'badge-cyan'))">
-                {{ u.isDeltaPatch ? 'DELTA PATCH' : (u.hasSmartDelta ? (u.smartDeltaMode === 'torrent-seed' ? 'SMART PIECE-DELTA' : 'SMART ZIP-DELTA') : (u.isFullRedownload ? `SOLID FULL BUILD${u.bestCandidate?.fileSize ? ` (${u.bestCandidate.fileSize})` : ''}` : 'PATCH ANNOUNCED')) }}
+                {{ u.deliveryType === 'launcher' ? 'CHECK LAUNCHER' : u.isDeltaPatch ? 'PATCH LABEL' : (u.hasSmartDelta ? (u.smartDeltaMode === 'torrent-seed' ? 'SMART PIECE-DELTA' : 'SMART ZIP-DELTA') : (u.isFullRedownload ? `SOLID FULL BUILD${u.bestCandidate?.fileSize ? ` (${u.bestCandidate.fileSize})` : ''}` : 'PATCH ANNOUNCED')) }}
               </span>
               <strong style="font-size:12.8px;">{{ u.name }}</strong>
               <span v-for="b in u.protectedBadges" :key="b" class="badge badge-purple" style="font-size:10px;" title="Backed up &amp; auto-restored during in-place patching">
@@ -1236,7 +1256,7 @@ async function clearAllDownloadsFilters() {
 
           <div class="btn-row" style="gap:4px;flex-wrap:wrap;">
             <template v-if="u.channel === 'Steam'">
-              <button class="btn btn-sm btn-emerald" @click="steamAction(u.steamAppId ? 'update' : 'downloads', u.steamAppId)" title="Starts downloading &amp; applying this Steam update silently in the background via steam.exe +app_install">Update Now (Steam)</button>
+              <button class="btn btn-sm btn-emerald" @click="steamAction('downloads', u.steamAppId)" title="Open Steam Library → Downloads and check the queue. Refresh here after installation.">Check Steam Downloads</button>
               <button v-if="u.steamAppId" class="btn btn-sm btn-indigo" @click="steamAction('details', u.steamAppId)">Details</button>
               <button v-if="u.steamAppId" class="btn btn-sm btn-teal" @click="steamAction('validate', u.steamAppId)">Verify</button>
             </template>
@@ -1247,13 +1267,9 @@ async function clearAllDownloadsFilters() {
                 :class="u.isDeltaPatch ? 'btn-emerald' : (u.hasSmartDelta ? 'btn-teal' : 'btn-amber')"
                 :disabled="patchingGameId === u.id"
                 @click="applyOneClickInPlacePatch(u)"
-                :title="u.isDeltaPatch
-                  ? `Apply Delta Patch ${u.latestVersion} via ${u.bestCandidate?.sourceName || u.latestSource} with Save + RenoDX HDR Mod Shield`
-                  : (u.hasSmartDelta
-                    ? `Smart Changed-Files Delta Patch: reads remote ZIP Central Directory (or pre-seeds local NVMe files in BitTorrent) so ONLY modified files/pieces are downloaded — Saves & RenoDX/OptiScaler mods stay shielded!`
-                    : `Solid .rar/.7z/Repack Full Build (${u.bestCandidate?.fileSize || 'Full Build'}) — click 'Find Delta Patch' first to search RUNE/TENOKE scene patches, or confirm full in-place upgrade.`)"
+                title="Review this source and destination"
               >
-                {{ patchingGameId === u.id ? 'Starting...' : (u.channel === 'Epic' ? 'Update via Legendary' : (u.isDeltaPatch ? 'Apply Delta Patch (Shield)' : (u.hasSmartDelta ? 'Smart Patch Changed Files' : 'Re-Download Full Game (Shield)'))) }}
+                {{ patchingGameId === u.id ? 'Requesting…' : 'Review source' }}
               </button>
               <button
                 v-if="!u.bestLink?.uri || (!u.isDeltaPatch && !u.hasSmartDelta)"
@@ -1280,13 +1296,13 @@ async function clearAllDownloadsFilters() {
                 All Sources
               </button>
               <button
-                v-if="u.latestVersion"
+                v-if="u.channel !== 'Steam' && u.targetStamp && /[0-9]/.test(u.latestVersion)"
                 class="btn btn-sm btn-purple"
                 :disabled="checkingGameId === u.id"
                 @click="markUpToDateFromQueue(u)"
-                :title="`Stamp ${u.name} as already on ${u.latestVersion} so it clears from pending updates`"
+                title="Hide this exact offer until the app restarts. Installed version stays unchanged."
               >
-                Mark Up-to-Date
+                Hide this offer
               </button>
               <button
                 v-if="u.officialPatchUrl"

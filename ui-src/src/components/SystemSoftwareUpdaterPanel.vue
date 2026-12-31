@@ -13,8 +13,11 @@ const includeRunning = ref(false);
 const selectedIds = ref([]);
 const rebuildingVenv = ref(false);
 let pollTimer = null;
+let generation = 0;
+const checkingApproval = ref(false);
+const ready = computed(() => !scanning.value && scanData.value?.scanStatus === 'ok');
 
-const items = computed(() => scanData.value?.items || []);
+const items = computed(() => ready.value ? scanData.value?.items || [] : []);
 
 const categories = computed(() => {
   const counts = new Map();
@@ -80,54 +83,48 @@ function ensurePolling() {
 }
 
 async function scanSystemUpdates(force = false) {
+  const current = ++generation;
   scanning.value = true;
+  selectedIds.value = [];
   try {
     const r = await api(`/api/setup/system-updates${force ? '?refresh=1' : ''}`);
+    if (current !== generation) return;
+    if (!r?.ok) throw new Error(r?.message || 'Scan unavailable.');
     scanData.value = r;
     if (r?.job) {
       job.value = r.job;
       if (r.job.running) ensurePolling();
     }
-    selectedIds.value = selectedIds.value.filter((id) => (r?.items || []).some((x) => x.packageId === id));
   } catch (err) {
-    notify(`Windows app update scan failed: ${err?.message || err}`, true);
+    if (current !== generation) return;
+    scanData.value = { scanStatus: 'failed', totalCount: 0, message: 'Rescan before updating.' };
+    notify(`Windows app update scan failed · ${err?.message || err}`, true);
   } finally {
-    scanning.value = false;
+    if (current === generation) scanning.value = false;
   }
 }
 
-async function updateAllSafe() {
-  const count = includeRunning.value ? (scanData.value?.totalCount || 0) : (scanData.value?.safeCount || 0);
-  if (count <= 0) {
-    notify('All eligible Windows programs are already up to date!');
-    return;
-  }
-  if (!(await askConfirm(`Silently upgrade ${count} outdated Windows program(s) via winget?`, 'Update Outdated Windows Programs'))) return;
-  const r = await api('/api/setup/system-updates/apply', { includeRunning: includeRunning.value });
-  notify(r?.message || 'Started Windows app update queue.', !r?.ok);
-  if (r?.job) job.value = r.job;
-  if (r?.started) ensurePolling();
+async function submitUpdates(rows) {
+  if (!ready.value || job.value?.running || checkingApproval.value) return;
+  const current = generation;
+  const allowOpen = !!includeRunning.value;
+  const chosen = rows.filter(x => ((allowOpen && !x.isCompanion) || !x.isRunning) && x.packageId && x.installedVersion && x.availableVersion);
+  if (!chosen.length) return notify('No eligible versions in this selection. Close the app or rescan.');
+  const approved = chosen.map(x => ({ id: x.packageId, installed: x.installedVersion, offered: x.availableVersion, exePath: x.exePath, observedExeVersion: x.observedExeVersion }));
+  const description = chosen.map(x => `${x.name} · ${x.packageId} · ${x.installedVersion} → ${x.availableVersion}${x.isRunning ? ' · OPEN' : ''}${x.isCompanion ? `\nUCC file · ${x.exePath || 'unavailable'} · ${x.observedExeVersion || 'version unknown'}` : ''}`).join('\n');
+  checkingApproval.value = true;
+  try {
+    if (!(await askConfirm(`${description}\n\n${allowOpen ? 'Open applications may close or restart. Running UCC companions will still be skipped.' : 'Applications detected as open will be skipped.'}`, 'Review WinGet updates'))) return;
+    if (current !== generation || !ready.value || allowOpen !== includeRunning.value) return;
+    const r = await api('/api/setup/system-updates/apply', { approved, includeRunning: allowOpen });
+    notify(r?.message || 'Check update details.', !r?.ok);
+    if (r?.job) job.value = r.job;
+    if (r?.started) ensurePolling();
+  } finally { checkingApproval.value = false; }
 }
-
-async function updateSelected() {
-  if (!selectedIds.value.length) return;
-  if (!(await askConfirm(`Silently upgrade ${selectedIds.value.length} selected Windows program(s) via winget?`, 'Update Selected Programs'))) return;
-  const r = await api('/api/setup/system-updates/apply', { ids: selectedIds.value, includeRunning: true });
-  notify(r?.message || 'Started selected updates.', !r?.ok);
-  if (r?.job) job.value = r.job;
-  if (r?.started) ensurePolling();
-}
-
-async function updateSingle(item) {
-  if (item.isRunning) {
-    const ok = await askConfirm(`${item.runningNote || item.name + ' is currently open'}.\n\nUpgrade ${item.name} (${item.installedVersion} -> ${item.availableVersion}) now anyway?`, `Update ${item.name}`);
-    if (!ok) return;
-  }
-  const r = await api('/api/setup/system-updates/apply', { id: item.packageId, includeRunning: true });
-  notify(r?.message || `Queued ${item.name} upgrade.`, !r?.ok);
-  if (r?.job) job.value = r.job;
-  if (r?.started) ensurePolling();
-}
+function updateAllSafe() { return submitUpdates(items.value); }
+function updateSelected() { return submitUpdates(items.value.filter(x => selectedIds.value.includes(x.packageId))); }
+function updateSingle(item) { return submitUpdates([item]); }
 
 async function cancelQueue() {
   const r = await api('/api/setup/system-updates/cancel', {});
@@ -161,14 +158,14 @@ onUnmounted(stopPolling);
     <div class="card-title">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <BreezeIcon name="download" :size="15" />
-        <span>All-PC Windows App &amp; Runtime Updater (winget)</span>
-        <span v-if="scanData" class="badge" :class="scanData.totalCount > 0 ? 'badge-amber' : 'badge-emerald'">
-          {{ scanData.totalCount > 0 ? `${scanData.totalCount} Outdated Program(s)` : 'All PC Apps Up to Date ✓' }}
+        <span>Windows apps · WinGet</span>
+        <span v-if="scanData && !scanning" class="badge" :class="ready ? 'badge-cyan' : 'badge-amber'">
+          {{ ready ? (scanData.totalCount || 0) + ' available via WinGet' : 'WinGet unavailable · ' + (scanData.scanStatus || 'unknown') }}
         </span>
-        <span v-if="scanData?.safeCount > 0" class="badge badge-emerald">
-          {{ scanData.safeCount }} Safe Ready Now
+        <span v-if="ready && scanData?.safeCount > 0" class="badge badge-emerald">
+          {{ scanData.safeCount }} without an active process
         </span>
-        <span v-if="scanData?.runningCount > 0" class="badge badge-indigo">
+        <span v-if="ready && scanData?.runningCount > 0" class="badge badge-indigo">
           {{ scanData.runningCount }} Currently Open
         </span>
       </div>
@@ -177,14 +174,14 @@ onUnmounted(stopPolling);
           <BreezeIcon name="sparkles" :size="12" /> {{ rebuildingVenv ? 'Upgrading Python 3.15+ Venv…' : '1-Click Upgrade Python 3.15+ Audio Venv' }}
         </button>
         <button class="btn btn-sm btn-cyan" :disabled="scanning || job?.running" @click="scanSystemUpdates(true)">
-          <BreezeIcon name="refresh" :size="12" /> {{ scanning ? 'Scanning PC…' : 'Scan All PC Updates' }}
+          <BreezeIcon name="refresh" :size="12" /> {{ scanning ? 'Scanning PC…' : 'Check WinGet' }}
         </button>
         <button
-          v-if="(scanData?.totalCount || 0) > 0 && !job?.running"
+          v-if="ready && (includeRunning ? scanData.totalCount : scanData.safeCount) > 0 && !job?.running" :disabled="checkingApproval"
           class="btn btn-sm btn-emerald"
           @click="updateAllSafe"
         >
-          <BreezeIcon name="check-circle" :size="12" /> 1-Click Update All Safe Apps ({{ includeRunning ? scanData.totalCount : scanData.safeCount }})
+          <BreezeIcon name="check-circle" :size="12" /> {{ includeRunning ? 'Review all updates' : 'Update safe selection' }} ({{ includeRunning ? scanData.totalCount : scanData.safeCount }})
         </button>
         <button v-if="selectedIds.length > 0 && !job?.running" class="btn btn-sm btn-amber" @click="updateSelected">
           Update Selected ({{ selectedIds.length }})
@@ -196,7 +193,9 @@ onUnmounted(stopPolling);
     </div>
 
     <div class="card-sub">
-      Updates every installed program, game launcher, runtime, codec pack, and utility across your entire Windows PC via silent winget (not just UCC companions) — automatically skipping currently open apps unless opted in, plus atomic in-place Python 3.15+ venv upgrades.
+      WinGet checks its own source. Portable apps and unknown versions may require manual checks.
+      <span v-if="scanData?.scannedAt"> · {{ scanData.scannedAt }}</span>
+      <span v-if="scanData && !ready && !scanning"> · {{ scanData.message }}</span>
     </div>
 
     <div v-if="job?.running || (job?.logs?.length && job?.total > 0)" style="margin-top:10px;padding:10px;background:var(--surface-row);border:1px solid var(--border-subtle);border-radius:9px;">
@@ -271,7 +270,7 @@ onUnmounted(stopPolling);
               </td>
               <td>
                 <span v-if="it.isRunning" class="badge badge-amber" :title="it.runningNote">Open Now</span>
-                <span v-else class="badge badge-emerald">Safe Ready ✓</span>
+                <span v-else class="badge badge-emerald">No process detected</span>
               </td>
               <td style="text-align:right;">
                 <button class="btn btn-sm btn-cyan" :disabled="job?.running" @click="updateSingle(it)">

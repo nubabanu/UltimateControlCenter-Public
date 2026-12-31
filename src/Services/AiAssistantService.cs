@@ -3109,7 +3109,23 @@ public sealed class AiAssistantService : IDisposable
 
     public static volatile bool IsDenseLlmPowerGuardActive;
 
-    public object StopServer(string reason = "Stopped llama-server and freed 100% GPU VRAM.")
+    internal bool TryParkOwnedIdleChat(bool onGame=false,bool checkTimeout=false)
+    {
+        if(!_chatLock.Wait(0))return false;
+        try
+        {
+            lock(_lock)
+            {
+                if(_serverProc==null || _serverProc.HasExited || onGame && _cfg.AllowWhileGaming)return false;
+                if(checkTimeout && (_cfg.IdleUnloadSec<=0 || (DateTime.UtcNow-_lastUseUtc).TotalSeconds<_cfg.IdleUnloadSec))return false;
+                var result=JsonSerializer.SerializeToElement(StopServer("Stopped UCC’s idle local chat model."));
+                return result.TryGetProperty("ok",out var ok) && ok.ValueKind==JsonValueKind.True;
+            }
+        }
+        finally {_chatLock.Release();}
+    }
+
+    public object StopServer(string reason = "Stopped UCC’s local chat model.")
     {
         Process? proc;
         string restoreProf;
@@ -3125,7 +3141,26 @@ public sealed class AiAssistantService : IDisposable
         IsDenseLlmPowerGuardActive = false;
         if (proc != null)
         {
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            bool stopped=false;
+            try
+            {
+                if(!proc.HasExited)proc.Kill(true);
+                stopped=proc.WaitForExit(1500);
+            }
+            catch {try{stopped=proc.HasExited;}catch{ }}
+            if(!stopped)
+            {
+                lock(_lock)
+                {
+                    if(_serverProc==null)
+                    {
+                        _serverProc=proc;
+                        _gpuProfileBeforeDenseAi=restoreProf;
+                        IsDenseLlmPowerGuardActive=restoreProf!="";
+                    }
+                }
+                return new {ok=false,running=true,message="UCC could not confirm the model stopped."};
+            }
             try { proc.Dispose(); } catch { }
             _runner.Log("AI Assistant", reason);
         }
@@ -3174,12 +3209,7 @@ public sealed class AiAssistantService : IDisposable
             {
                 await Task.Delay(5000, ct);
                 if (!IsServerAlive()) continue;
-                if (_chatLock.CurrentCount == 0) continue; // NEVER unload model while an inference turn is actively running!
-                int idleSec; DateTime last; bool allowGaming;
-                lock (_lock) { idleSec = _cfg.IdleUnloadSec; last = _lastUseUtc; allowGaming = _cfg.AllowWhileGaming; }
-                if (_overlay.IsGameCurrentlyActive() && !allowGaming) { StopServer("3D game detected — auto-unloaded AI model."); continue; }
-                if (idleSec > 0 && (DateTime.UtcNow - last).TotalSeconds >= idleSec)
-                    StopServer($"Idle for {idleSec}s — auto-unloaded AI model (0 MB VRAM).");
+                TryParkOwnedIdleChat(checkTimeout:true);
             }
             catch (OperationCanceledException) { break; }
             catch { }
@@ -5211,7 +5241,7 @@ public sealed class AiAssistantService : IDisposable
             }
             SaveHistory();
 
-            if (cfgSnap.IdleUnloadSec == 0) StopServer("Immediate unload mode — freed 100% GPU VRAM.");
+            if (cfgSnap.IdleUnloadSec == 0) StopServer("Stopped the local model after the request.");
             return new { ok = true, message = botEntry, running = IsServerAlive(), navigateTab = navTab };
         }
         catch (Exception ex) { return new { ok = false, message = $"Assistant error: {ex.Message}" }; }

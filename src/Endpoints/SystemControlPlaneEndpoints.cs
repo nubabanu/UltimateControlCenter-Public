@@ -116,10 +116,18 @@ public static class SystemControlPlaneEndpoints
         app.MapGet("/api/system-control/telemetry", (SystemControlPlaneService svc) =>
             Results.Json(svc.GetLiveSubsystemTelemetryAndWatcherProfile()));
 
+        app.MapPost("/api/system-control/links/register", (JsonElement body) =>
+            body.ValueKind == JsonValueKind.Object && body.TryGetProperty("registerMissing", out var confirmed) && confirmed.ValueKind == JsonValueKind.True
+                ? Results.Json(Program.UserProtocolStatus(true))
+                : Results.Json(new {ok=false, message="Review the missing URL handlers first."}));
+
         app.MapPost("/api/system-control/watchers/toggle", (JsonElement body, SystemControlPlaneService svc) =>
         {
-            string key = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("key", out var k) ? (k.GetString() ?? "") : "";
-            bool enabled = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("enabled", out var e) && e.ValueKind == JsonValueKind.True;
+            string key = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("key", out var k) && k.ValueKind == JsonValueKind.String ? (k.GetString() ?? "") : "";
+            if (body.ValueKind!=JsonValueKind.Object || !body.TryGetProperty("enabled", out var e)
+                || e.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return Results.Json(new { ok=false, message="Choose enable or disable." });
+            bool enabled = e.GetBoolean();
             return Results.Json(svc.ToggleBackgroundWatcherInstant(key, enabled));
         });
 

@@ -148,7 +148,7 @@ public sealed class AchievementParsersAndGogGuardTests
             "gog-client-unmanaged",
             "ElecHead GOG Build 1.0.5.1 (2022-01-04)",
             false));
-        Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate(
+        Assert.False(UniversalGameUpdaterService.IsDeltaPatchCandidate(
             "gog-official",
             "Hollow Knight: Silksong GOG Build 1.1.33502",
             false));

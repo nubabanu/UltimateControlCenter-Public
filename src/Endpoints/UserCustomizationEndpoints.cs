@@ -71,7 +71,7 @@ public static class UserCustomizationEndpoints
             bool tw = !body.TryGetProperty("includeTweaks", out var b) || b.ValueKind != JsonValueKind.False;
             bool ln = !body.TryGetProperty("includeLinksAndIndexers", out var c) || c.ValueKind != JsonValueKind.False;
             bool rl = !body.TryGetProperty("includeAutomationRules", out var d) || d.ValueKind != JsonValueKind.False;
-            bool inv = !body.TryGetProperty("includePartyInvite", out var e) || e.ValueKind != JsonValueKind.False;
+            bool inv = body.TryGetProperty("includePartyInvite", out var e) && e.ValueKind == JsonValueKind.True;
             return Results.Json(svc.ExportSelectiveFriendPack(sc, tw, ln, rl, inv));
         });
 
@@ -90,7 +90,7 @@ public static class UserCustomizationEndpoints
             string? friendName = null;
             string? preferredUiLang = null;
             bool includeFriendPack = true;
-            bool mintScopedToken = true;
+            bool mintScopedToken = false;
 
             if (ctx.Request.ContentLength is null or > 0)
             {

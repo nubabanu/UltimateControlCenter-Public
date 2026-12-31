@@ -151,11 +151,8 @@ public sealed partial class GameOptimizationEngineService
         string? explicitPriority = null)
     {
         nint? affinity = TryParseAffinityMask(explicitAffinityMask, out nint parsedMask) ? parsedMask : null;
-        var fallbackPriority = (!PcProfileManager.PortableIsolatedMode &&
-                                !string.IsNullOrWhiteSpace(gameName) &&
-                                (FastShooterRx().IsMatch(gameName) || HeavyAaaRx().IsMatch(gameName)))
-            ? ProcessPriorityClass.AboveNormal
-            : ProcessPriorityClass.Normal;
+        // A verified, temporary session can raise Normal while the game is active.
+        const ProcessPriorityClass fallbackPriority = ProcessPriorityClass.Normal;
 
         var priority = ParseLaunchPriorityOrDefault(explicitPriority, fallbackPriority);
         return (affinity, priority);

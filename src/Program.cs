@@ -54,6 +54,7 @@ internal static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        StartupTimeline.Mark("Managed entry");
         bool headlessTest = args.Any(a => a.Equals("--headless-server", StringComparison.OrdinalIgnoreCase));
         bool noBootSideEffectsArg = args.Any(a => a.Equals("--no-boot-side-effects", StringComparison.OrdinalIgnoreCase));
         bool isolatedTest = args.Any(a => a.Equals("--isolated-test", StringComparison.OrdinalIgnoreCase)
@@ -61,6 +62,8 @@ internal static class Program
         bool enableHostFeatures = args.Any(a => a.Equals("--enable-host-features", StringComparison.OrdinalIgnoreCase));
         EnableHostFeatures = enableHostFeatures;
         bool noBootSideEffects = ShouldSkipHostBootSideEffects(noBootSideEffectsArg, isolatedTest, enableHostFeatures);
+        noBootSideEffects |= headlessTest;
+        PcProfileManager.SuppressHosting = isolatedTest || noBootSideEffects;
         bool startMinimized = args.Any(a => a.Equals("--start-minimized", StringComparison.OrdinalIgnoreCase)
             || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
         bool shadowReadOnlyCatalog = false;
@@ -83,14 +86,7 @@ internal static class Program
         // Initialize portable PC profile BEFORE any service static fields read ProcessRunner.GameToolsDir
         string settingsRoot = PcProfileManager.ResolveGameToolsRoot(gameToolsArg, isolatedTest);
         bool safeMode = MaintenanceCenter.IsSafeLaunch(args, settingsRoot);
-        if (safeMode)
-            PcProfileManager.PrepareRecovery(settingsRoot, isolatedTest);
-        else
-            PcProfileManager.Initialize(gameToolsArg, workspaceArg, profileArg, isolatedTest, shadowReadOnlyCatalog);
-        SubsystemFaultBus.InstallGlobalTraps();
-        if (!safeMode) UniversalPlatformResolver.DisableProcessEcoQosAndBoostCurrentProcess();
-
-        string pendingUriFile = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "pending-protocol-uri.txt");
+        string pendingUriFile = Path.Combine(settingsRoot, "ControlCenter", "pending-protocol-uri.txt");
         if (!safeMode && !string.IsNullOrWhiteSpace(incomingProtocolUri) && !isolatedTest)
         {
             try
@@ -137,6 +133,16 @@ internal static class Program
             return;
         }
 
+        // Queue a second click while startup work is still in progress.
+        using var showEvent=new EventWaitHandle(false,EventResetMode.AutoReset,headlessTest?null:instanceShowEventName);
+        if (safeMode)
+            PcProfileManager.PrepareRecovery(settingsRoot, isolatedTest);
+        else
+            PcProfileManager.Initialize(gameToolsArg, workspaceArg, profileArg, isolatedTest, shadowReadOnlyCatalog);
+        SubsystemFaultBus.InstallGlobalTraps();
+        StartupTimeline.Mark("Profile loaded");
+        if (!safeMode && !noBootSideEffects) UniversalPlatformResolver.DisableProcessEcoQosAndBoostCurrentProcess();
+
         if (safeMode)
         {
             try { MaintenanceCenter.RunRecovery(headlessTest); }
@@ -156,6 +162,7 @@ internal static class Program
 
         var webApp = BuildLocalWebServer(port, sessionToken, headlessTest || isolatedTest);
         webApp.StartAsync().GetAwaiter().GetResult();
+        StartupTimeline.Mark("Local API ready");
 
         var runner = webApp.Services.GetRequiredService<ProcessRunner>();
         var hwTv = webApp.Services.GetRequiredService<HardwareAndTvService>();
@@ -385,6 +392,7 @@ internal static class Program
         playniteParity.AttachHydraParity(hydraParity);
         hydraParity.AttachServices(playniteParity, tasteSpace, hydraSteam, achPopups);
         hydraParity.AttachDownloadAndCustomServices(dlTracker, userCustom);
+        cinemaSys.AttachPlaybackHardware(audioMic,hdrGuard);
         cinemaSys.AttachUserCustomization(userCustom);
         userCustom.AttachCinemaService(cinemaSys);
         hydraParity.AttachPostInstallOptimizer((name, dir, exe) =>
@@ -446,11 +454,12 @@ internal static class Program
         var periphEngine = webApp.Services.GetRequiredService<UniversalPeripheralEngineService>();
         watchers.AttachPeripheralEngine(periphEngine);
         wave7Svc.AttachServices(gameOverlay, cloudPartySync, gamesCoop, cinemaSys, tvSvc, dlTracker);
+        wave7Svc.AttachOwnedChat(aiAssistant);
         wave7Svc.StartBackgroundGuardians(isolatedTest || noBootSideEffects || headlessTest);
         occSvc.AttachWave4Semantic(wave4Svc);
         autoOpt.AttachRuntimeLifecycleServices(gameOverlay, hdrGuard);
         autoOpt.LoadNotifPolicy(); // Ensure silent notification defaults on first boot
-        if (!isolatedTest)
+        if (!isolatedTest && !noBootSideEffects)
         {
             NativeAutomationWatchersService.EnsureRtssCapsTableSeeded();
         }
@@ -463,22 +472,9 @@ internal static class Program
                 string exePath = Environment.ProcessPath ?? "";
                 if (!string.IsNullOrEmpty(exePath))
                 {
-                    using var gp = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
                     if (svcFlags.BootPinUccToIgpu)
-                    {
-                        if (gp.GetValue(exePath) == null)
-                            gp.SetValue(exePath, "GpuPreference=1;", RegistryValueKind.String);
-                    }
-                    else
-                    {
-                        gp.DeleteValue(exePath, throwOnMissingValue: false);
-                    }
+                        UserCustomizationAndRulesService.ApplyUccIgpuPinRegistry(true);
 
-                    // Ensure ucc-party:// and ucc-pack:// URL protocols & SmartCinema association point cleanly to current moved install!
-                    if (!PcProfileManager.Current.PortableUsbMode)
-                    {
-                        RegisterUserProtocolHandlersAndHealSmartCinema(exePath, ProcessRunner.GameToolsDir);
-                    }
                 }
             }
             catch { }
@@ -505,23 +501,7 @@ internal static class Program
             },
             () => hwTv.GetCurrentGpuProfile(),
             async mode => { await hwTv.SetGpuProfileAsync(mode, fromAutomation: true); },
-            (enable16, label) =>
-            {
-                string cFlag = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "audio-compat16-active.flag");
-                if (enable16)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(cFlag)!);
-                    File.WriteAllText(cFlag, $"16-bit 48kHz active for {label} ({DateTime.Now:s})");
-                    audioMic.ApplyBestFormatForActiveChain("compat", 48000);
-                    runner.Log("Audio Compat", $"Auto-switched playback to 16-bit 48 kHz for {label}");
-                }
-                else
-                {
-                    try { if (File.Exists(cFlag)) File.Delete(cFlag); } catch { }
-                    audioMic.ApplyBestFormatForActiveChain("surround", 48000);
-                    runner.Log("Audio Compat", "Restored 24-bit 48 kHz discrete surround after game exit");
-                }
-            });
+            audioMic.SetSessionCompatibility);
 
         string bootVer = SentryTelemetryAndUpdaterService.GetCurrentAppVersion();
         runner.Log("System", $"Ultimate Control Center v{bootVer} Online (http://127.0.0.1:{port}) [Profile: {PcProfileManager.Current.MachineName}]");
@@ -535,9 +515,9 @@ internal static class Program
             {
                 if (NativeAutomationWatchersService.IsAnyGameActiveStatic)
                     Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                ProcessRunner.CleanupStaleTempScripts();
-                if (!isolatedTest)
+                if (!noBootSideEffects && !isolatedTest)
                 {
+                    ProcessRunner.CleanupStaleTempScripts();
                     try { await userCustom.ApplyBundledFriendOnboardingIfPresentAsync(); } catch { }
                 }
 
@@ -636,10 +616,14 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, instanceShowEventName);
         string shellStartUrl = $"http://127.0.0.1:{port}/?token={sessionToken}";
         using (var form = new MainShellForm(shellStartUrl, showEvent, runner, hwTv, audioMic, gamesCoop, musicQobuz, occSvc, gameOverlay, webApp.Environment.WebRootPath, startMinimized))
         {
+            form.VisibleChanged += (_, _) =>
+            {
+                if (form.Visible && form.WindowState != FormWindowState.Minimized)
+                    StartupTimeline.Mark("Window shown");
+            };
             liveEventBus.AttachTrayToastCallback(ev => form.ShowDesktopEventToast(ev));
             form.AttachDeviceChangeCallback(wParam => liveLibHwWatcher.NotifyWindowsDeviceChange(wParam));
             liveLibHwWatcher.Start(isolatedTest || noBootSideEffects);
@@ -673,11 +657,12 @@ internal static class Program
                 () => _ = mobileRemoteVoice.ToggleVoiceCopilotFromHotkeyOrChordAsync("hotkey_or_chord"),
                 () => perfBenchLab.ToggleInGameBenchmarkFromHotkey());
             watchers.Start(isolatedTest || noBootSideEffects);
+            if (!isolatedTest && !noBootSideEffects) StartupTimeline.Mark("Watchers initialized");
             using var pilotHud = new PcPilotQuickHudController(
                 pcPilot,
                 mobileRemoteVoice,
                 webApp.Services.GetRequiredService<IDesktopInputActuator>(),
-                headlessTest || isolatedTest);
+                noBootSideEffects || isolatedTest);
             MaintenanceCenter.RestartRequested += form.CloseForInstaller;
             try { Application.Run(form); }
             finally { MaintenanceCenter.RestartRequested -= form.CloseForInstaller; }
@@ -974,42 +959,57 @@ builder.Services.AddSingleton<UniversalCleanupService>();
         return app;
     }
 
-    internal static void RegisterUserProtocolHandlersAndHealSmartCinema(string exePath, string gameToolsDir)
+    internal static object UserProtocolStatus(bool registerMissing = false)
     {
-        try
-        {
-            foreach (var (scheme, desc) in new[]
-            {
-                ("ucc-party", "URL:UCC Party Invite Protocol"),
-                ("ucc-pack", "URL:UCC Encrypted Co-Op & Mod Pack Protocol"),
-                ("ucc-cloud", "URL:UCC Cloud Room Protocol")
-            })
-            {
-                using var root = Registry.CurrentUser.CreateSubKey($@"Software\Classes\{scheme}");
-                root.SetValue("", desc, RegistryValueKind.String);
-                root.SetValue("URL Protocol", "", RegistryValueKind.String);
-                using var icon = root.CreateSubKey("DefaultIcon");
-                icon.SetValue("", $"\"{exePath}\",0", RegistryValueKind.String);
-                using var cmd = root.CreateSubKey(@"shell\open\command");
-                cmd.SetValue("", $"\"{exePath}\" \"%1\"", RegistryValueKind.String);
-            }
+        if (PcProfileManager.LocalOnly || PcProfileManager.Current.PortableUsbMode || Environment.ProcessPath is not { } exePath)
+            return new {ok=false, rows=Array.Empty<object>(), message="Windows link registration is disabled in this session."};
+        var rows = new List<object>();
+        bool ok = true;
+        string rootArg = Path.TrimEndingDirectorySeparator(ProcessRunner.GameToolsDir);
+        if (rootArg.EndsWith(Path.DirectorySeparatorChar)) rootArg += ".";
+        string hostArgs = $" --gametools-dir \"{rootArg}\"";
 
-            // Self-heal SmartCinema file association if present and pointing to a stale/moved Start-SmartCinema.ps1
-            using var scCmd = Registry.CurrentUser.OpenSubKey(@"Software\Classes\GameTools.SmartCinema\shell\open\command", writable: true);
-            if (scCmd != null)
+        string expected = $"\"{exePath}\"{hostArgs} \"%1\"";
+        foreach (var (scheme, desc) in new[]
+        {
+            ("ucc-party", "URL:UCC Party Invite Protocol"),
+            ("ucc-pack", "URL:UCC Encrypted Co-Op & Mod Pack Protocol"),
+            ("ucc-cloud", "URL:UCC Cloud Room Protocol")
+        })
+        {
+            string status;
+            try
             {
-                string cur = scCmd.GetValue("")?.ToString() ?? "";
-                string newScript = Path.Combine(gameToolsDir, "Start-SmartCinema.ps1");
-                if (cur.Contains("Start-SmartCinema.ps1", StringComparison.OrdinalIgnoreCase) && File.Exists(newScript))
+                string key = $@"Software\Classes\{scheme}";
+                using var registered = Registry.ClassesRoot.OpenSubKey(scheme);
+                using var user = Registry.CurrentUser.OpenSubKey(key);
+                using var existing = (user ?? registered)?.OpenSubKey(@"shell\open\command");
+                if (registered != null || user != null)
+                    status = string.Equals(existing?.GetValue("") as string, expected, StringComparison.OrdinalIgnoreCase)
+                        ? "This installation" : "Existing handler preserved";
+                else if (!registerMissing) status = "Missing";
+                else
                 {
-                    string psExe = UniversalPlatformResolver.SystemPowerShellExe;
-                    string expected = $"\"{psExe}\" -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{newScript}\" -Profile Auto -MoviePath \"%1\"";
-                    if (!string.Equals(cur, expected, StringComparison.OrdinalIgnoreCase))
-                        scCmd.SetValue("", expected, RegistryValueKind.String);
+                    using var root = Registry.CurrentUser.CreateSubKey(key);
+                    if (root.ValueCount != 0 || root.SubKeyCount != 0)
+                    {
+                        rows.Add(new {scheme, status="Existing handler preserved"});
+                        continue;
+                    }
+                    root.SetValue("", desc, RegistryValueKind.String);
+                    root.SetValue("URL Protocol", "", RegistryValueKind.String);
+                    using var icon = root.CreateSubKey("DefaultIcon");
+                    icon.SetValue("", $"\"{exePath}\",0", RegistryValueKind.String);
+                    using var cmd = root.CreateSubKey(@"shell\open\command");
+                    cmd.SetValue("", expected, RegistryValueKind.String);
+                    if (cmd.GetValue("") as string != expected) throw new IOException("Registration was not verified.");
+                    status = "This installation";
                 }
             }
+            catch { status = "Could not verify"; ok=false; }
+            rows.Add(new {scheme, status});
         }
-        catch { }
+        return new {ok, rows, message = ok ? "Link handlers checked. Existing assignments are unchanged." : "One or more handlers could not be verified."};
     }
 
     internal static string ConsumePendingProtocolUri()
@@ -1597,6 +1597,18 @@ internal sealed class MainShellForm : Form
         var browser = new Button { Text = "Open in browser", AutoSize = true, ForeColor = Color.Black, BackColor = Color.White };
         var exit = new Button { Text = "Exit UCC", AutoSize = true, ForeColor = Color.Black, BackColor = Color.White };
         panel.Controls.AddRange(new Control[] { retry, browser, exit });
+        try
+        {
+            if(string.IsNullOrWhiteSpace(CoreWebView2Environment.GetAvailableBrowserVersionString()))OfferRuntime();
+        }
+        catch(WebView2RuntimeNotFoundException){OfferRuntime();}
+        catch(Exception ex){_runner.Log("WebView2","Runtime detection unavailable.",ex.GetType().Name,true);}
+        void OfferRuntime()
+        {
+            var runtime=new Button {Text="Get WebView2 from Microsoft",AutoSize=true,ForeColor=Color.Black,BackColor=Color.White};
+            runtime.Click+=(_,_)=>_runner.LaunchDetached("https://developer.microsoft.com/microsoft-edge/webview2/#download");
+            panel.Controls.Add(runtime);
+        }
         Controls.Add(panel);
         panel.BringToFront();
         retry.Click += async (_, _) =>
@@ -1689,6 +1701,7 @@ internal sealed class MainShellForm : Form
             if (_isShuttingDown || IsDisposed || _webView != wv) return;
 
             await wv.EnsureCoreWebView2Async(env);
+            StartupTimeline.Mark("WebView ready");
             if (_isShuttingDown || IsDisposed || _webView != wv) return;
 
             wv.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
@@ -1720,7 +1733,9 @@ internal sealed class MainShellForm : Form
                         {
                             if (!string.Equals(wre.Request.Method, "GET", StringComparison.OrdinalIgnoreCase))
                                 return;
-                            if (!Uri.TryCreate(wre.Request.Uri, UriKind.Absolute, out var reqUri))
+                            if (!Uri.TryCreate(wre.Request.Uri, UriKind.Absolute, out var reqUri)
+                                || reqUri.Scheme!=Uri.UriSchemeHttp || reqUri.Host!="127.0.0.1"
+                                || reqUri.Port!=Program.ActiveLoopbackPort || new Uri(_appUrl).Port!=Program.ActiveLoopbackPort)
                                 return;
                             const string marker = "/assets/";
                             int idx = reqUri.AbsolutePath.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
@@ -1792,7 +1807,10 @@ internal sealed class MainShellForm : Form
             wv.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 string msg = e.TryGetWebMessageAsString();
-                if (msg == "QUIT_APP")
+                if (msg == "UCC_FIRST_FRAME" && Uri.TryCreate(e.Source, UriKind.Absolute, out var from)
+                    && from.GetLeftPart(UriPartial.Authority).Equals(new Uri(_appUrl).GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+                    StartupTimeline.Mark("First app frame");
+                else if (msg == "QUIT_APP")
                 {
                     _allowRealExit = true;
                     Close();
@@ -1843,6 +1861,8 @@ internal sealed class MainShellForm : Form
             {
                 if (navArgs.IsSuccess)
                 {
+                    if (wv.Source?.GetLeftPart(UriPartial.Authority) == new Uri(_appUrl).GetLeftPart(UriPartial.Authority))
+                        StartupTimeline.Mark("Page loaded");
                     try
                     {
                         DisposeSharedTelemetryBuffer();
@@ -1878,39 +1898,7 @@ internal sealed class MainShellForm : Form
                 return;
             }
 
-            string edgeExe = UniversalPlatformResolver.ResolveEdgeBrowserExe();
-            if (File.Exists(edgeExe))
-            {
-                PauseWebViewRecovery("Initialization error · " + ex.GetType().Name);
-                return;
-            }
-
-            // Stripped Gaming Windows 11 ISO without WebView2 Runtime OR Edge installed:
-            // Auto-bootstrap Microsoft's official 1.8 MB Evergreen WebView2 Runtime or open the default system browser so the user is never left with an invisible window!
-            var ans = MessageBox.Show(
-                "Microsoft Edge WebView2 Runtime is missing on this Windows installation.\n\nClick YES to automatically download & install the official 1.8 MB Microsoft WebView2 Runtime now (~10 seconds), or NO to open Ultimate Control Center immediately in your default web browser.",
-                "Ultimate Control Center — WebView2 Runtime Setup",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Information);
-
-            if (ans == DialogResult.Yes)
-            {
-                try
-                {
-                    string bootstrapExe = Path.Combine(Path.GetTempPath(), "MicrosoftEdgeWebView2Setup.exe");
-                    using var dlHttp = DohResilientNetwork.CreateResilientHttpClient(TimeSpan.FromSeconds(30));
-                    byte[] bytes = await dlHttp.GetByteArrayAsync("https://go.microsoft.com/fwlink/p/?LinkId=2124703");
-                    await File.WriteAllBytesAsync(bootstrapExe, bytes);
-                    using var bp = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(bootstrapExe, "/silent /install") { UseShellExecute = true });
-                    if (bp != null) await bp.WaitForExitAsync();
-                    _wvRecoveryAttempts = 0;
-                    _wvInitializing = false;
-                    await InitOrRecreateWebViewAsync("Post-WebView2 Bootstrap", forceRecreate: true);
-                    return;
-                }
-                catch { }
-            }
-
+            // Recovery stays in the app. No repeated boot-time installer prompts.
             PauseWebViewRecovery("WebView2 initialization failed · " + ex.GetType().Name);
         }
         finally
@@ -2237,11 +2225,7 @@ internal sealed class MainShellForm : Form
     public void DispatchGlobalMediaKeyToWebView(string jsAction)
     {
         if (_isShuttingDown || IsDisposed || !IsHandleCreated) return;
-        string safe = jsAction switch
-        {
-            "prev" or "next" or "stop" or "playPause" => jsAction,
-            _ => "playPause"
-        };
+        if(jsAction is not ("prev" or "next" or "stop" or "playPause"))return;
         try
         {
             BeginInvoke(new Action(() =>
@@ -2249,7 +2233,7 @@ internal sealed class MainShellForm : Form
                 try
                 {
                     if (_wvReady && _webView?.CoreWebView2 != null)
-                        _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__uccHandleMediaKey && window.__uccHandleMediaKey('{safe}', 'native');");
+                        _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__uccDrainMediaKeys?.();");
                 }
                 catch { }
             }));

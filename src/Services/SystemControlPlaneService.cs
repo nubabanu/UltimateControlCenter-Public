@@ -32,8 +32,6 @@ public sealed class SystemControlPlaneService
         PropertyNameCaseInsensitive = true
     };
 
-    private static readonly DateTime ProcessBootUtc = DateTime.UtcNow;
-    private readonly ConcurrentDictionary<string, long> _bootStageMs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _watcherLastToggleIso = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Lock _checkpointLock = new();
 
@@ -132,12 +130,7 @@ public sealed class SystemControlPlaneService
         _notifOpt = notifOpt;
         _aiAssistant = aiAssistant;
 
-        // Seed deterministic boot stage profiling milestones
-        long bootElapsed = Math.Max(12, (long)(DateTime.UtcNow - ProcessBootUtc).TotalMilliseconds);
-        _bootStageMs["core_profile_and_qos"] = Math.Min(18, bootElapsed);
-        _bootStageMs["kestrel_loopback_api"] = Math.Min(65, bootElapsed);
-        _bootStageMs["native_watchers_and_hotkeys"] = Math.Min(120, bootElapsed);
-        _bootStageMs["system_control_plane"] = bootElapsed;
+        StartupTimeline.Mark("Control services initialized");
     }
 
     private static string CcDir => Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
@@ -2130,7 +2123,7 @@ public sealed class SystemControlPlaneService
         double cpuSeconds = Math.Round(proc.TotalProcessorTime.TotalSeconds, 2);
         int threadCount = proc.Threads.Count;
         int handleCount = proc.HandleCount;
-        var uptime = DateTime.UtcNow - ProcessBootUtc;
+        var uptime = StartupTimeline.Elapsed;
 
         // Child WebView2 processes owned by or running alongside UCC
         int webViewProcCount = 0;
@@ -2184,26 +2177,25 @@ public sealed class SystemControlPlaneService
 
         // 15 Background Watchers & Startup Services Profiler
         var svc = _userCustom.GetRawStateSnapshot(false).Services;
-        var wCfg = _watchers.GetConfigSnapshot();
         string nowIso = DateTime.UtcNow.ToString("O");
 
         var watcherRows = new object[]
         {
-            MakeWatcherProfileRow("perGameAutoPilotEqHz", "Per-Game Auto-Pilot (EQ, Hz, Power & HighQoS)", svc.PerGameAutoPilotEqHz, "3.0s Native Poll", 42, "<0.05% CPU", wCfg.EqCinema.Enabled, nowIso),
-            MakeWatcherProfileRow("controllerCouchListener", "XInput / DualSense Couch Chords Listener", svc.ControllerCouchListener, "250ms XInput Poll (0-pad sleep)", 48, "<0.03% CPU", _watchers.IsControllerLoopAlive, nowIso),
-            MakeWatcherProfileRow("oledBurnInShield", "OLED 0-Nit Burn-In Idle Shield", svc.OledBurnInShield, "3.0s Idle + Audio Peak Poll", 55, "<0.02% CPU", _watchers.IsOledLoopAlive, nowIso),
-            MakeWatcherProfileRow("customAutomationRulesEngine", "Custom IF -> THEN Automation Rules Engine", svc.CustomAutomationRulesEngine, "3.0s Rule Evaluator", 64, "<0.03% CPU", svc.CustomAutomationRulesEngine, nowIso),
-            MakeWatcherProfileRow("passiveGameSessionTracker", "Passive Game Session & Playtime Ledger", svc.PassiveGameSessionTracker, "Event + Process Snapshot", 70, "<0.02% CPU", svc.PassiveGameSessionTracker, nowIso),
-            MakeWatcherProfileRow("achievementTrophyWatcher", "Live Achievement & Trophy Toast Watcher", svc.AchievementTrophyWatcher, "FileSystemWatcher (0-poll)", 78, "0.00% Idle", svc.AchievementTrophyWatcher, nowIso),
-            MakeWatcherProfileRow("p2pPartyServerEnabled", "Encrypted P2P Watch/Play Room Listener (:47890)", svc.P2pPartyServerEnabled, "Async TCP Socket", 85, "0.00% Idle", svc.P2pPartyServerEnabled, nowIso),
-            MakeWatcherProfileRow("startupMetadataAutoEnrich", "Background Metadata & Artwork Enricher", svc.StartupMetadataAutoEnrich, "Boot + Idle Queue", 110, "On-Demand", svc.StartupMetadataAutoEnrich, nowIso),
-            MakeWatcherProfileRow("bootAutoPrewarmCaches", "Boot View & Hardware Cache Pre-Warmer", svc.BootAutoPrewarmCaches, "Once at Startup (+1.8s)", 18, "One-Shot", svc.BootAutoPrewarmCaches, ProcessBootUtc.ToString("O")),
-            MakeWatcherProfileRow("bootPinUccToIgpu", "Multi-GPU UI VRAM Offload Guard", svc.BootPinUccToIgpu, "Once at Startup", 9, "One-Shot", svc.BootPinUccToIgpu, ProcessBootUtc.ToString("O")),
-            MakeWatcherProfileRow("bootAudioSanitizer", "Non-Destructive Boot Audio Endpoint Check", svc.BootAudioSanitizer, "Once at Startup", 14, "One-Shot", svc.BootAudioSanitizer, ProcessBootUtc.ToString("O")),
-            MakeWatcherProfileRow("bootAutoHdrConflictGuard", "Auto-HDR vs Native RenoDX Conflict Guard", svc.BootAutoHdrConflictGuard, "Boot + Game Launch", 16, "Event-Driven", svc.BootAutoHdrConflictGuard, nowIso),
-            MakeWatcherProfileRow("autoLaunchHwInfo", "Auto-Launch HWiNFO64 Shared Memory Helper", svc.AutoLaunchHwInfo, "On Telemetry Request", 5, "On-Demand", svc.AutoLaunchHwInfo, nowIso),
-            MakeWatcherProfileRow("windowsLoginAutoStart", "Start at Windows sign-in", svc.WindowsLoginAutoStart, "HKCU Run Registry Hook", 4, "0.00% Idle", svc.WindowsLoginAutoStart, ProcessBootUtc.ToString("O")),
-            MakeWatcherProfileRow("bootRealtekMultiStream", "Realtek Dual-Output Jack Separation Guard", svc.BootRealtekMultiStream, "Once at Startup", 11, "One-Shot", svc.BootRealtekMultiStream, ProcessBootUtc.ToString("O"))
+            MakeWatcherProfileRow("perGameAutoPilotEqHz", "Per-Game Auto-Pilot (EQ, Hz, Power & HighQoS)", svc.PerGameAutoPilotEqHz, "3.0s Native Poll"),
+            MakeWatcherProfileRow("controllerCouchListener", "XInput / DualSense Couch Chords Listener", svc.ControllerCouchListener, "250ms XInput Poll (0-pad sleep)", _watchers.IsControllerLoopAlive),
+            MakeWatcherProfileRow("oledBurnInShield", "OLED 0-Nit Burn-In Idle Shield", svc.OledBurnInShield, "3.0s Idle + Audio Peak Poll", _watchers.IsOledLoopAlive),
+            MakeWatcherProfileRow("customAutomationRulesEngine", "Custom IF -> THEN Automation Rules Engine", svc.CustomAutomationRulesEngine, "3.0s Rule Evaluator"),
+            MakeWatcherProfileRow("passiveGameSessionTracker", "Passive Game Session & Playtime Ledger", svc.PassiveGameSessionTracker, "Event + Process Snapshot"),
+            MakeWatcherProfileRow("achievementTrophyWatcher", "Live Achievement & Trophy Toast Watcher", svc.AchievementTrophyWatcher, "FileSystemWatcher (0-poll)"),
+            MakeWatcherProfileRow("p2pPartyServerEnabled", "Friends & Party room hosting", svc.P2pPartyServerEnabled, "Async TCP Socket"),
+            MakeWatcherProfileRow("startupMetadataAutoEnrich", "Background Metadata & Artwork Enricher", svc.StartupMetadataAutoEnrich, "Boot + Idle Queue"),
+            MakeWatcherProfileRow("bootAutoPrewarmCaches", "Boot View & Hardware Cache Pre-Warmer", svc.BootAutoPrewarmCaches, "Once at startup"),
+            MakeWatcherProfileRow("bootPinUccToIgpu", "Multi-GPU UI VRAM Offload Guard", svc.BootPinUccToIgpu, "Once at Startup"),
+            MakeWatcherProfileRow("bootAudioSanitizer", "Non-Destructive Boot Audio Endpoint Check", svc.BootAudioSanitizer, "Once at Startup"),
+            MakeWatcherProfileRow("bootAutoHdrConflictGuard", "Auto-HDR vs Native RenoDX Conflict Guard", svc.BootAutoHdrConflictGuard, "Boot + Game Launch"),
+            MakeWatcherProfileRow("autoLaunchHwInfo", "Auto-Launch HWiNFO64 Shared Memory Helper", svc.AutoLaunchHwInfo, "On Telemetry Request"),
+            MakeWatcherProfileRow("windowsLoginAutoStart", "Start at Windows sign-in", svc.WindowsLoginAutoStart, "Next Windows sign-in"),
+            MakeWatcherProfileRow("bootRealtekMultiStream", "Realtek Dual-Output Jack Separation Guard", svc.BootRealtekMultiStream, "Once at Startup")
         };
 
         return new
@@ -2220,7 +2212,6 @@ public sealed class SystemControlPlaneService
                 threadCount,
                 handleCount,
                 priorityClass = proc.PriorityClass.ToString(),
-                highQosAnd1MsTimer = true,
                 uptimeFormatted = $"{(int)uptime.TotalHours}h {uptime.Minutes}m {uptime.Seconds}s",
                 uptimeSeconds = (long)uptime.TotalSeconds,
                 webViewProcessCount = webViewProcCount,
@@ -2232,37 +2223,41 @@ public sealed class SystemControlPlaneService
                 metadataAndCachesMb = Math.Round(cacheBytes / (1024.0 * 1024.0), 2),
                 topCacheFiles = topCaches
             },
-            bootStagesMs = _bootStageMs,
+            bootStagesMs = StartupTimeline.Snapshot(),
+            protocolLinks = Program.UserProtocolStatus(),
             subsystemLatencies = latencies,
             watchers = watcherRows
         };
     }
 
     private object MakeWatcherProfileRow(
-        string key, string title, bool enabled, string cadence, int bootInitMs, string cpuImpact, bool loopAlive, string defaultLastRunIso)
-    {
-        string lastIso = _watcherLastToggleIso.TryGetValue(key, out var customIso) ? customIso : defaultLastRunIso;
-        return new
+        string key, string title, bool enabled, string cadence, bool? loopAlive = null) =>
+        new
         {
             key,
             title,
             enabled,
-            loopAlive = enabled && loopAlive,
+            loopAlive,
             cadence,
-            bootInitMs,
-            cpuImpact,
-            lastActivityIso = lastIso
+            lastToggleIso = _watcherLastToggleIso.GetValueOrDefault(key)
         };
-    }
 
     public object ToggleBackgroundWatcherInstant(string key, bool enabled)
     {
         if (string.IsNullOrWhiteSpace(key))
             return new { ok = false, message = "Missing watcher key." };
 
+        var services = JsonSerializer.SerializeToElement(_userCustom.GetRawStateSnapshot(false).Services, CamelJsonOpts);
+        if (!services.TryGetProperty(key, out var current) || current.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return new { ok=false, message="Unknown background service." };
         var payload = new Dictionary<string, bool> { [key] = enabled };
         using var doc = JsonDocument.Parse(JsonSerializer.Serialize(payload));
         var res = _userCustom.UpdateBackgroundServicesMatrixPatch(doc.RootElement);
+        var outcome = JsonSerializer.SerializeToElement(res, CamelJsonOpts);
+        if (!outcome.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True) return res;
+        var after = JsonSerializer.SerializeToElement(_userCustom.GetRawStateSnapshot(false).Services, CamelJsonOpts);
+        if(!after.TryGetProperty(key, out var actual) || actual.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || actual.GetBoolean()!=enabled)
+            return new {ok=false,message="The saved setting could not be confirmed. Review its current status."};
         _watcherLastToggleIso[key] = DateTime.UtcNow.ToString("O");
         return new
         {
@@ -2271,7 +2266,7 @@ public sealed class SystemControlPlaneService
             enabled,
             updatedAtIso = _watcherLastToggleIso[key],
             result = res,
-            message = $"{(enabled ? "Resumed" : "Paused")} background watcher '{key}' live!"
+            message = enabled ? "Setting enabled." : "Setting disabled."
         };
     }
 

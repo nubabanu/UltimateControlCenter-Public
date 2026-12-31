@@ -1922,7 +1922,7 @@ public sealed class SelfTroubleshootingWorkbenchService
         int dispW = dashNode?["display"]?["width"]?.GetValue<int>() ?? 1920;
         int dispH = dashNode?["display"]?["height"]?.GetValue<int>() ?? 1080;
         int dispHz = dashNode?["display"]?["hz"]?.GetValue<int>() ?? 60;
-        bool hdrOn = dashNode?["display"]?["hdrOn"]?.GetValue<bool>() ?? false;
+        bool? hdrOn = dashNode?["display"]?["hdrOn"]?.GetValue<bool>();
         string activeTarget = dashNode?["display"]?["activeTarget"]?.GetValue<string>() ?? "Primary Display";
         bool mpoDisabled = dashNode?["flags"]?["mpoDisabled"]?.GetValue<bool>() ?? false;
 
@@ -2532,7 +2532,7 @@ public sealed class SelfTroubleshootingWorkbenchService
                 primaryValue = $"{gpuName} ({gpuProfile})",
                 subDetails = new[]
                 {
-                    $"{dispW}×{dispH} @ {dispHz}Hz ({activeTarget}) • {(hdrOn ? "HDR ON" : "SDR")}",
+                    $"{dispW}×{dispH} @ {dispHz}Hz ({activeTarget}) • {(hdrOn==null ? "HDR unknown" : hdrOn==true ? "HDR ON" : "SDR")}",
                     $"ReBAR: {(rebarActive ? "Full BAR Active ✓" : (rebarBiosOff ? $"{rebarMb} MB (BIOS OFF)" : "Checked"))} • {pcieLabel}",
                     $"Black-Screen Shield: {(mpoDisabled ? "MPO Fix ✓" : "MPO On")} • TDR {tdrDelay}s • HAGS {(rdna2HagsBad ? "RDNA2 Risk!" : (hagsVal == 2 ? "ON" : "Safe OFF"))}"
                 },

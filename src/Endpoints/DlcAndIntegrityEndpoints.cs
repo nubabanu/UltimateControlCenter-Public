@@ -24,14 +24,16 @@ public static class DlcAndIntegrityEndpoints
             string? stId = req.Query["steamAppId"].FirstOrDefault();
             string? dir = req.Query["gameDir"].FirstOrDefault();
             bool refresh = req.Query["refresh"] == "1";
-            return Results.Json(await svc.GetComprehensiveGameDlcsAsync(title, stId, dir, refresh));
+            int.TryParse(req.Query["offset"].FirstOrDefault(), out int offset);
+            return Results.Json(await svc.GetComprehensiveGameDlcsAsync(title, stId, dir, refresh, offset));
         });
 
         // 2. Library-Wide 1-Click Official Free DLC & Add-On Finder
         app.MapPost("/api/dlc-integrity/scan-free-dlcs", async (JsonElement body, DlcAndIntegrityService svc) =>
         {
             int maxGames = body.TryGetProperty("maxGames", out var m) && m.TryGetInt32(out int mv) ? mv : 30;
-            return Results.Json(await svc.ScanLibraryFreeDlcsAsync(maxGames));
+            int offset=body.TryGetProperty("offset",out var o) && o.ValueKind==JsonValueKind.Number && o.TryGetInt32(out int n) ? n : 0;
+            return Results.Json(await svc.ScanLibraryFreeDlcsAsync(maxGames,offset));
         });
 
         app.MapPost("/api/dlc-integrity/claim-free-dlc", (JsonElement body, DlcAndIntegrityService svc) =>
@@ -41,11 +43,28 @@ public static class DlcAndIntegrityEndpoints
             string url = body.TryGetProperty("storeUrl", out var u) ? (u.GetString() ?? "") : "";
             bool reported = body.TryGetProperty("reportedOwned", out var a) && a.ValueKind == JsonValueKind.True;
             string parent = body.TryGetProperty("parent", out var p) ? p.GetString() ?? "" : "";
-            return Results.Json(svc.ClaimOrInstallOfficialFreeDlc(appId, store, url, reported, parent));
+            string dir = body.TryGetProperty("gameDir",out var selectedFolder) ? selectedFolder.ToString() : "";
+            return Results.Json(svc.ClaimOrInstallOfficialFreeDlc(appId, store, url, reported, parent, dir));
         });
 
         app.MapPost("/api/dlc-integrity/claim-free-dlc-batch", (JsonElement body, DlcAndIntegrityService svc) =>
         {
+            if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("requests",out var batch))
+            {
+                if (batch.ValueKind!=JsonValueKind.Array || batch.GetArrayLength() is <1 or >20)
+                    return Results.Json(new {ok=false,message="Review 1–20 Steam requests."});
+                var rows=new List<DlcAndIntegrityService.SteamRequest>();
+                foreach(var entry in batch.EnumerateArray())
+                {
+                    if (entry.ValueKind!=JsonValueKind.Object || !entry.TryGetProperty("id",out var id) ||
+                        !entry.TryGetProperty("parent",out var parent) || !entry.TryGetProperty("gameDir",out var dir) ||
+                        !DlcAndIntegrityService.ValidId(id.ToString()) || !DlcAndIntegrityService.ValidId(parent.ToString()) ||
+                        !Path.IsPathFullyQualified(dir.ToString()))
+                        return Results.Json(new {ok=false,message="Choose a game installation for each listing."});
+                    rows.Add(new(id.ToString(),parent.ToString(),dir.ToString()));
+                }
+                return Results.Json(svc.RequestFreeListings(rows));
+            }
             var ids = new List<string>();
             if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("dlcAppIds", out var arr) && arr.ValueKind == JsonValueKind.Array)
                 foreach (var el in arr.EnumerateArray()) if (!string.IsNullOrWhiteSpace(el.ToString())) ids.Add(el.ToString());
@@ -57,7 +76,7 @@ public static class DlcAndIntegrityEndpoints
             Results.Json(svc.DlcPolicy(body.GetProperty("storeOnly").GetBoolean())));
         app.MapGet("/api/dlc-integrity/activity", (int? take, DlcAndIntegrityService svc) => Results.Json(svc.DlcActivity(take ?? 100)));
         app.MapPost("/api/dlc-integrity/verify", (JsonElement body, DlcAndIntegrityService svc) =>
-            Results.Json(svc.CheckDelivery(body.GetProperty("parent").ToString(), body.GetProperty("id").ToString())));
+            Results.Json(svc.CheckDelivery(body.GetProperty("parent").ToString(), body.GetProperty("id").ToString(), body.TryGetProperty("gameDir",out var d)?d.ToString():"")));
         app.MapPost("/api/dlc-integrity/undo", (JsonElement body, DlcAndIntegrityService svc) =>
             Results.Json(svc.UndoDlc(body.GetProperty("id").ToString(),
                 body.TryGetProperty("preview", out var pv) && pv.ValueKind == JsonValueKind.True,

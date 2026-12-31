@@ -127,3 +127,7 @@ app.config.errorHandler = (err, _instance, info) => {
   reportUiRuntimeError('Vue', err, info || '');
 };
 app.mount('#app');
+// The second callback follows a rendered frame. Background tabs can legitimately report it later.
+if (window.chrome?.webview?.postMessage) {
+  requestAnimationFrame(() => requestAnimationFrame(() => window.chrome.webview.postMessage('UCC_FIRST_FRAME')));
+}

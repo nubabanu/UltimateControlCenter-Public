@@ -15,8 +15,11 @@ public static class FriendsPartyEndpoints
 
         app.MapPost("/api/party/server-toggle", (JsonElement body, FriendsAndPartyService svc) =>
         {
-            bool en = !body.TryGetProperty("enabled", out var e) || e.ValueKind != JsonValueKind.False;
-            return Results.Json(svc.SetP2pServerEnabled(en));
+            if (body.ValueKind!=JsonValueKind.Object || !body.TryGetProperty("enabled", out var e) ||
+                e.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return Results.Json(new {ok=false,message="Specify whether to enable the room server."});
+            bool boot = body.TryGetProperty("startWithUcc", out var startup) && startup.ValueKind==JsonValueKind.True;
+            return Results.Json(svc.SetP2pServerEnabled(e.GetBoolean(),boot));
         });
 
         app.MapPost("/api/party/settings", (JsonElement body, FriendsAndPartyService svc) =>
@@ -104,7 +107,7 @@ public static class FriendsPartyEndpoints
 
         app.MapGet("/api/party/friend-pack/export", (HttpRequest req, FriendsAndPartyService svc) =>
         {
-            bool incInv = req.Query["includeInvite"].FirstOrDefault() != "0";
+            bool incInv = req.Query["includeInvite"].FirstOrDefault() == "1";
             return Results.Json(svc.ExportShareableFriendPack(incInv));
         });
 
@@ -146,6 +149,9 @@ public static class FriendsPartyEndpoints
             return Results.Json(await wave3.JoinSequentialTorrentWatchStreamAsync(input, launchMpv, ct));
         });
 
+        app.MapPost("/api/party/watch/torrent-stop", async (Wave3PartyPacksAndStreamingService wave3) =>
+            Results.Json(await wave3.StopStreamsAsync()));
+
         app.MapGet("/api/party/watch/torrent-status", (Wave3PartyPacksAndStreamingService wave3) =>
             Results.Json(wave3.GetSequentialStreamsStatus()));
 
@@ -176,7 +182,7 @@ public static class FriendsPartyEndpoints
         // =====================================================================
         // CLOUD PARTY ROOM PACKS, LOBBY/VOICE STATE, SWARM & NETWORK CONFIG
         // =====================================================================
-        app.MapPost("/api/party/network-config", (JsonElement body, CloudPartyAndSyncService cloud, FriendsAndPartyService svc) =>
+        app.MapPost("/api/party/network-config", (JsonElement body, FriendsAndPartyService svc) =>
         {
             int? p2pPort = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("p2pPort", out var pEl) && pEl.ValueKind == JsonValueKind.Number && pEl.TryGetInt32(out int pv)
                 ? pv
@@ -184,7 +190,7 @@ public static class FriendsPartyEndpoints
             bool? lanAuto = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("lanAutoDiscovery", out var lEl) && lEl.ValueKind is JsonValueKind.True or JsonValueKind.False
                 ? lEl.GetBoolean()
                 : null;
-            var res = cloud.UpdatePartyNetworkConfig(p2pPort, lanAuto);
+            var res = svc.UpdatePartyNetworkConfig(p2pPort, lanAuto);
             return Results.Json(new
             {
                 ok = true,

@@ -7,6 +7,7 @@ import {
   runAskGameCheck, openExternalUrl, loadGames, switchTab, navigateToFeature, openWatchOrPlayTogether,
   openCollectionPicker, getItemLabels, resolveCustomLinks, openHydraModal, openDlcModal, openUpdatesModal
 } from '../stores/appStore';
+import { askConfirm } from '../composables/useConfirm';
 import { setViewPref } from '../utils/viewPrefs';
 import MetacriticBadge from './MetacriticBadge.vue';
 import BreezeIcon from './BreezeIcon.vue';
@@ -42,25 +43,42 @@ function jumpToEditLinks() {
 const cap240 = ref(230);
 const cap480 = ref(460);
 const cap120 = ref(116);
-const rtssHookEnabled = ref(true);
+const rtssHookEnabled = ref(null);
+const changingCaps = ref(false);
+const uniqueCap = computed(() => game.value?.rtssIdentityCount === 1 && !!game.value?.rtssTableStamp);
 const activeDisplayRtssSummary = ref('');
 
-async function applyPerGameCapPreset(c240, c480, c120) {
+function applyPerGameCapPreset(c240, c480, c120) {
   cap240.value = c240;
   cap480.value = c480;
   cap120.value = c120;
-  await gameAct('setRtssCaps', { cap240: c240, cap480: c480, cap120: c120 });
 }
 
-async function toggleGameRtssHook() {
-  if (!game.value) return;
-  const next = !rtssHookEnabled.value;
-  const r = await api('/api/games/action', { action: 'setRtssHook', ...game.value, enabled: next });
-  notify(r?.message || 'Updated RTSS hook state.', !r?.ok);
-  if (r?.ok) {
-    rtssHookEnabled.value = typeof r.hookEnabled === 'boolean' ? r.hookEnabled : next;
-    await loadGames(true);
+async function editGameCap(action) {
+  const item = game.value;
+  if (!item || changingCaps.value || !uniqueCap.value) return;
+  const currentHook = rtssHookEnabled.value;
+  const values = [cap240.value, cap480.value, cap120.value];
+  if (action === 'setRtssHook' && typeof currentHook !== 'boolean') return;
+  if (action === 'setRtssCaps' && !values.every(x => Number.isInteger(x) && x >= 0 && x <= 1000)) {
+    notify('Enter whole numbers between 0 and 1000.', true);
+    return;
   }
+  const impact = action === 'setRtssHook'
+    ? (currentHook ? 'Disable' : 'Enable') + ' the per-game RTSS hook. This writes the hook preference. The OSD and frame limit are left alone.'
+    : (action === 'undoRtssCaps' ? 'Restore the previous cap template.' : 'Save ' + values.join(' / ') + ' FPS for the three display presets.') +
+      ' This edits only the selected entry in rtss-caps.json. Nothing is applied to running games.';
+  changingCaps.value = true;
+  try {
+    if (!(await askConfirm(impact, item.name))) return;
+    if (item.id !== game.value?.id || item.exe !== game.value?.exe) return;
+    const r = await api('/api/games/action', {
+      action, reviewed:true, id:item.id, exe:item.exe, name:item.name, rtssTableStamp:item.rtssTableStamp,
+      currentHook, enabled:!currentHook, cap240:values[0], cap480:values[1], cap120:values[2]
+    });
+    notify(r?.message || 'Could not verify this profile.', !r?.ok);
+    await loadGames(true);
+  } finally { changingCaps.value = false; }
 }
 
 // Multi-Source Achievements State
@@ -193,7 +211,7 @@ async function claimFreeDlcsBatch(ids) {
   if (!cleanIds.length || dlcBatchBusy.value) return;
   dlcBatchBusy.value = true;
   try {
-    await requestBatch(cleanIds);
+    await requestBatch(cleanIds.map(dlcAppId => ({ dlcAppId, parentSteamAppId: steamGameAppId.value, gameDir: game.value?.dir || '' })));
   } catch (e) {
     notify(`Could not request free DLCs: ${e?.message || e}`, true);
   } finally {
@@ -277,7 +295,7 @@ async function loadDealsForGame() {
 }
 
 async function claimFreeDlcFromModal(dlcAppId, uri, name) {
-  await requestDlc({ dlcAppId, parentSteamAppId: steamGameAppId.value, name, storeUrl: uri });
+  await requestDlc({ dlcAppId, parentSteamAppId: steamGameAppId.value, gameDir: game.value?.dir || '', name, storeUrl: uri });
 }
 
 // Couple Co-Op Journal State
@@ -1024,10 +1042,10 @@ async function openAmdAdrenalin() {
 
 watch(game, g => {
   if (g) {
-    cap240.value = g.fpsCap4K240 || 230;
-    cap480.value = g.fpsCapFHD480 || 460;
-    cap120.value = g.fpsCapTV120 || 116;
-    rtssHookEnabled.value = g.rtssHookEnabled !== false;
+    cap240.value = g.fpsCap4K240 ?? 230;
+    cap480.value = g.fpsCapFHD480 ?? 460;
+    cap120.value = g.fpsCapTV120 ?? 116;
+    rtssHookEnabled.value = typeof g.rtssHookEnabled === 'boolean' ? g.rtssHookEnabled : null;
     achData.value = null;
     achFilter.value = 'all';
     dlcData.value = null;
@@ -1207,11 +1225,11 @@ async function openDossierMediaBridge(kind) {
       <!-- Auto-Optimal Hardware Recipe OR Cloud Install Banner -->
       <div v-if="game.isInstalled !== false" class="card accent-cyan" style="margin-bottom:12px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <div>
-          <div style="font-weight:700;font-size:13.5px;color: var(--text-main);">Automatic Hardware, Display, HDR, GPU &amp; 7.1 Audio Optimizer</div>
-          <div style="font-size:11.5px;color:var(--text-muted);">Automatically matches your real GPU/VRAM/Hz tier, anti-cheat safe HDR, optimal GPU profile &amp; spatial EQ—or play together with friends!</div>
+          <div style="font-weight:700;font-size:13.5px;color: var(--text-main);">Game session</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">Play uses your Experience settings. Review extra system changes separately in Inspect Recipe.</div>
         </div>
         <div class="btn-row">
-          <button class="btn btn-cyan" @click="autoPlayFromModal">Auto-Tune &amp; Launch Now</button>
+          <button class="btn btn-cyan" @click="autoPlayFromModal">Play</button>
           <button class="btn btn-pink" @click="openWatchOrPlayTogether('game', game)"><BreezeIcon name="users" :size="13" /> Play Together</button>
           <button class="btn btn-emerald" @click="openAutoTuneModal('game', game)">Inspect Recipe</button>
           <button class="btn btn-sm btn-cyan" @click="gameAct('openFolder')">Folder</button>
@@ -1449,32 +1467,35 @@ async function openDossierMediaBridge(kind) {
         <!-- Per-Display RTSS Caps -->
         <div class="card" style="margin-bottom:12px;">
           <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <span>Per-Game &amp; Per-Display VRR RTSS Caps (<code>0</code> = Uncapped • Precision <code>PassiveWait=0</code>)</span>
+            <span>RTSS display templates · <code>0</code> means uncapped</span>
             <span v-if="activeDisplayRtssSummary" class="badge badge-cyan" style="font-weight:500;">{{ activeDisplayRtssSummary }}</span>
           </div>
           <div class="btn-row" style="flex-wrap:wrap;margin-bottom:8px;">
+            <p style="flex-basis:100%;margin:0;">These presets are used by display sync when you enable it. Save changes only the template. For temporary limits on any display, use Experience → Pace with RTSS.</p>
+            <p v-if="!uniqueCap" class="badge badge-amber">Shared or unavailable executable name. No RTSS profile edits. Use the in-game limiter.</p>
             <label style="font-size:12px;">Primary / 240Hz: <input type="number" min="0" max="1000" class="input" v-model.number="cap240" style="width:74px;" /></label>
             <label style="font-size:12px;">High-Hz / 480Hz: <input type="number" min="0" max="1000" class="input" v-model.number="cap480" style="width:74px;" /></label>
             <label style="font-size:12px;">Couch TV / 120Hz: <input type="number" min="0" max="1000" class="input" v-model.number="cap120" style="width:74px;" /></label>
-            <button class="btn btn-sm btn-emerald" @click="gameAct('setRtssCaps', { cap240, cap480, cap120 })">Save Caps Live</button>
+            <button class="btn btn-sm btn-emerald" :disabled="!uniqueCap||changingCaps" @click="editGameCap('setRtssCaps')">Review &amp; save template</button>
+            <button v-if="game.rtssCanUndo" class="btn btn-sm" :disabled="!uniqueCap||changingCaps" @click="editGameCap('undoRtssCaps')">Undo template</button>
           </div>
           <div class="btn-row" style="flex-wrap:wrap;margin-bottom:8px;">
-            <span style="font-size:11.2px;color:var(--text-muted);margin-right:4px;">1-Click Presets:</span>
+            <span style="font-size:11.2px;color:var(--text-muted);margin-right:4px;">Fill inputs only</span>
             <button class="btn btn-sm btn-teal" @click="applyPerGameCapPreset(230, 460, 116)">Auto VRR (230 / 460 / 116)</button>
             <button class="btn btn-sm btn-amber" @click="applyPerGameCapPreset(0, 0, 116)">Uncap Monitor (0 / 0 • TV 116)</button>
             <button class="btn btn-sm btn-gold" @click="applyPerGameCapPreset(0, 0, 0)">Uncap Everywhere (0 / 0 / 0)</button>
-            <button class="btn btn-sm btn-cyan" @click="applyPerGameCapPreset(120, 120, 116)">120 FPS Physics Safe</button>
-            <button class="btn btn-sm btn-indigo" @click="applyPerGameCapPreset(60, 60, 60)">60 FPS Physics Lock</button>
+            <button class="btn btn-sm btn-cyan" @click="applyPerGameCapPreset(120, 120, 116)">120 FPS template</button>
+            <button class="btn btn-sm btn-indigo" @click="applyPerGameCapPreset(60, 60, 60)">60 FPS template</button>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
             <div style="font-size:11.5px;color:var(--text-muted);">
               <span>RTSS D3D12/DXGI Hook:</span>
               <span class="badge" :class="rtssHookEnabled ? 'badge-emerald' : 'badge-amber'" style="margin-left:6px;">
-                {{ rtssHookEnabled ? 'Hook allowed' : 'Hook disabled' }}
+                {{ rtssHookEnabled == null ? 'Unknown · check RTSS' : rtssHookEnabled ? 'Hook allowed' : 'Hook disabled' }}
               </span>
             </div>
-            <button class="btn btn-sm" :class="rtssHookEnabled ? 'btn-amber' : 'btn-emerald'" @click="toggleGameRtssHook">
-              {{ rtssHookEnabled ? 'Disable RTSS Hook (Safe D3D12)' : 'Enable RTSS Hook' }}
+            <button class="btn btn-sm" :class="rtssHookEnabled ? 'btn-amber' : 'btn-emerald'" :disabled="!uniqueCap||changingCaps||rtssHookEnabled==null" @click="editGameCap('setRtssHook')">
+              {{ rtssHookEnabled ? 'Disable RTSS hook' : 'Enable RTSS Hook' }}
             </button>
           </div>
         </div>
@@ -1569,7 +1590,7 @@ async function openDossierMediaBridge(kind) {
             <button v-if="game.isInstalled !== false" class="btn btn-sm btn-cyan" @click="openGameAntiCheatAudit">Anti-Cheat &amp; Signature Audit</button>
             <button v-if="game.isInstalled !== false" class="btn btn-sm btn-amber" @click="openGameDepotBloatSizes">Depot &amp; Bloat Sizes</button>
             <button class="btn btn-sm btn-gold" :disabled="dealLoading" @click="loadDealsForGame">{{ dealLoading ? 'Checking...' : '💲 Deals &amp; Hist. Low' }}</button>
-            <button v-if="steamGameAppId" class="btn btn-sm btn-teal" title="Open this game's Properties -> DLC checkboxes in Steam to select/download owned DLCs" @click="openExternalUrl(`steam://nav/games/details/${steamGameAppId}`)">Manage Owned in Steam</button>
+            <button v-if="steamGameAppId" class="btn btn-sm btn-teal" title="Open the game in Steam. Choose Properties → DLC to select owned add-ons." @click="openExternalUrl(`steam://nav/games/details/${steamGameAppId}`)">Manage Owned in Steam</button>
             <button v-if="dlcData?.storeLinks?.steamDbAppUrl" class="btn btn-sm btn-indigo" @click="openExternalUrl(dlcData.storeLinks.steamDbAppUrl)">SteamDB</button>
             <button v-if="dlcData?.storeLinks?.steamUrl" class="btn btn-sm btn-indigo" @click="openExternalUrl(dlcData.storeLinks.steamUrl)">Steam</button>
             <button v-if="dlcData?.storeLinks?.gogUrl" class="btn btn-sm btn-indigo" @click="openExternalUrl(dlcData.storeLinks.gogUrl)">GOG</button>

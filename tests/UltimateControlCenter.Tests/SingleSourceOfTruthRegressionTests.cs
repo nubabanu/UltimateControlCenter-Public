@@ -221,7 +221,9 @@ public sealed class SingleSourceOfTruthRegressionTests
         string uiRoot = Path.Combine(repo, "ui-src", "src");
 
         string custView = File.ReadAllText(Path.Combine(uiRoot, "components", "CustomizationStudioView.vue"));
-        Assert.Contains("async function saveServicesMatrix()", custView);
+        Assert.Contains("async function saveServicesMatrix(changes)", custView);
+        Assert.Contains("api('/api/customization/services-matrix', changes)", custView);
+        Assert.DoesNotContain("api('/api/customization/services-matrix', { ...servicesForm })",custView);
 
         string gamesView = File.ReadAllText(Path.Combine(uiRoot, "views", "GamesStudioView.vue"));
         Assert.DoesNotContain("/api/playnite/settings", gamesView);
@@ -490,7 +492,7 @@ public sealed class SingleSourceOfTruthRegressionTests
 
         // 1. AudioAndMicService must offload OnDefaultVolumeNotification off CoreAudio's RPC callback thread,
         //    coalesce volume wheel steps, and implement IDisposable with bounded shutdown wait.
-        Assert.Contains("public sealed class AudioAndMicService : IDisposable", audioSvc);
+        Assert.True(typeof(IDisposable).IsAssignableFrom(typeof(UltimateControlCenter.Services.AudioAndMicService)));
         Assert.Contains("DrainDeferredVolumeSyncLoop", audioSvc);
         Assert.Contains("DrainCoalescedVolumeWheelAsync", audioSvc);
         Assert.Contains("unsub.Wait(400);", audioSvc);
@@ -527,9 +529,9 @@ public sealed class SingleSourceOfTruthRegressionTests
         Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("hydra", "Elden Ring Update v1.16-ElAmigos", false));
         Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("hydra", "Factorio Patch Only v2.1.28", false));
         Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("hydra", "Hades II v1.0.1 -> v1.0.2", false));
-        Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("gog-official", "Factorio GOG Build 2.1.28", false));
-        Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("legendary-epic", "Control (1.30)", false));
-        Assert.True(UniversalGameUpdaterService.IsDeltaPatchCandidate("github-release", "OpenRCT2 v0.4.18", false));
+        Assert.False(UniversalGameUpdaterService.IsDeltaPatchCandidate("gog-official", "Factorio GOG Build 2.1.28", false));
+        Assert.False(UniversalGameUpdaterService.IsDeltaPatchCandidate("legendary-epic", "Control (1.30)", false));
+        Assert.False(UniversalGameUpdaterService.IsDeltaPatchCandidate("github-release", "OpenRCT2 v0.4.18", false));
 
         // Full-game re-downloads MUST NOT be classified as delta patches!
         Assert.False(UniversalGameUpdaterService.IsDeltaPatchCandidate("hydra-full", "Kingdom Come Deliverance II v1.5.58 (GOG)", false));
@@ -607,10 +609,10 @@ public sealed class SingleSourceOfTruthRegressionTests
         string repo = FindRepoRoot();
         string modal = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "components", "GameUpdateCenterModal.vue"));
         string dlView = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "views", "DownloadsCenterView.vue"));
-        Assert.Contains("1-Click Patch Deltas Only", modal);
+        Assert.Contains("Review patch packages", modal);
         Assert.Contains("FULL RE-DOWNLOAD", modal);
-        Assert.Contains("1-Click Patch Deltas Only", dlView);
-        Assert.Contains("Re-Download Full Game (Shield)", dlView);
+        Assert.Contains("Review patch packages", dlView);
+        Assert.Contains("Review source", dlView);
     }
 
     [Fact]

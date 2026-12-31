@@ -467,7 +467,7 @@ function spinRoulette() {
             <p style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">{{ rouletteWinner.coopVibe || (rouletteWinner.genres || []).join(' • ') }}</p>
             <div class="explain-box" style="margin-bottom:14px;">{{ (rouletteWinner.matchReasons || []).join(' • ') }}</div>
             <div class="btn-row">
-              <button v-if="rouletteWinner.isInstalled !== false" class="btn btn-emerald" @click="quickAutoTuneAndLaunch('game', rouletteWinner); rouletteWinner = null">Auto-Tune &amp; Play Together</button>
+              <button v-if="rouletteWinner.isInstalled !== false" class="btn btn-emerald" @click="quickAutoTuneAndLaunch('game', rouletteWinner); rouletteWinner = null">Play Together</button>
               <button v-else class="btn btn-purple" @click="installOwnedGame(rouletteWinner); rouletteWinner = null">1-Click Install ({{ rouletteWinner.source }})</button>
               <button class="btn btn-pink" @click="spinRoulette">Spin Again</button>
             </div>

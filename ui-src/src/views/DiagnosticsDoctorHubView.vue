@@ -92,7 +92,23 @@ async function loadTelemetry() {
   }
 }
 
+async function registerMissingLinks() {
+  if (!(await askConfirm('Register the missing UCC links for your Windows account. Existing link handlers and movie file associations stay unchanged.', 'Register missing links'))) return;
+  const r = await api('/api/system-control/links/register', { registerMissing: true });
+  notify(r?.message || 'Link registration could not be checked.', !r?.ok);
+  await loadTelemetry();
+}
+
 async function toggleWatcherLive(row) {
+  if (togglingWatcher.value) return;
+  const notice = {
+    p2pPartyServerEnabled: 'Start a network listener for Friends & Party. Windows Firewall may ask you to allow access.',
+    bootRealtekMultiStream: 'Open Realtek output configuration. The driver may require Windows approval or a restart.',
+    perGameAutoPilotEqHz: 'Allow automatic audio and display profile changes when a game runs.',
+    bootPinUccToIgpu: 'Change the Windows graphics preference for UCC.',
+    autoLaunchHwInfo: 'Allow UCC to open HWiNFO when telemetry is requested. Windows may require approval.',
+  }[row.key];
+  if (!row.enabled && notice && !(await askConfirm(notice, row.title))) return;
   togglingWatcher.value = row.key;
   try {
     const next = !row.enabled;
@@ -232,7 +248,6 @@ onUnmounted(() => {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <BreezeIcon name="cpu" :size="15" />
             <span>Live UCC Process, WebView2, Cache Footprint &amp; Subsystem Latency Monitor</span>
-            <span v-if="telemetry?.process?.highQosAnd1MsTimer" class="badge badge-emerald">HighQoS + 1ms Timer Active ✓</span>
           </div>
           <div class="btn-row">
             <label style="font-size:11.8px;display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -290,27 +305,40 @@ onUnmounted(() => {
         <div class="card-title">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <BreezeIcon name="zap" :size="15" />
-            <span>Startup &amp; Background Watcher Profiler (Instant 1-Click Pause / Resume)</span>
+            <span>Startup &amp; background services</span>
             <span v-if="telemetry?.watchers" class="badge badge-emerald">
               {{ telemetry.watchers.filter(w => w.enabled).length }}/{{ telemetry.watchers.length }} Enabled
             </span>
           </div>
         </div>
         <div class="card-sub">
-          Inspect exact boot initialization cost, polling/event cadence, CPU footprint, and last activity timestamp for all 15 background watchers — pause or resume any watcher instantly with zero restart.
+          Elapsed from the start of this UCC process. Opening from the tray can delay the first frame.
+          Windows sign-in and launcher time are separate. Missing stages have no measurement.
+        </div>
+        <div v-if="telemetry?.bootStagesMs" style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;">
+          <div v-for="(elapsed, stage) in telemetry.bootStagesMs" :key="stage" style="padding:6px 10px;border:1px solid var(--border);border-radius:6px;">
+            <div class="text-muted" style="font-size:11px;">{{ stage }}</div>
+            <strong style="font-variant-numeric:tabular-nums;">{{ elapsed.toLocaleString() }} ms</strong>
+          </div>
+        </div>
+        <div class="card-sub">
+          The table shows saved choices. Only a live check can confirm a running loop. Startup choices take effect on the next launch.
         </div>
 
+        <div v-if="telemetry?.protocolLinks?.rows?.length" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0;">
+          <strong>Windows links</strong>
+          <span v-for="handler in telemetry.protocolLinks.rows" :key="handler.scheme" class="badge">{{ handler.scheme }} · {{ handler.status }}</span>
+          <button v-if="telemetry.protocolLinks.rows.some(h => h.status === 'Missing')" class="btn btn-sm" @click="registerMissingLinks">Register missing links</button>
+        </div>
         <div v-if="telemetry?.watchers?.length" style="overflow-x:auto;">
           <table class="data-table">
             <thead>
               <tr>
                 <th>Background Watcher / Startup Guard</th>
                 <th>Status</th>
-                <th>Boot Init</th>
                 <th>Cadence</th>
-                <th>CPU Impact</th>
-                <th>Last Activity</th>
-                <th>Live Control</th>
+                <th>Last change here</th>
+                <th>Setting</th>
               </tr>
             </thead>
             <tbody>
@@ -318,24 +346,22 @@ onUnmounted(() => {
                 <td><strong>{{ w.title }}</strong></td>
                 <td>
                   <span class="badge" :class="w.enabled ? 'badge-emerald' : 'badge-amber'">
-                    {{ w.enabled ? (w.loopAlive ? 'Running ✓' : 'Armed ✓') : 'Paused' }}
+                    {{ !w.enabled ? 'Off' : w.loopAlive === true ? 'Running' : w.loopAlive === false ? 'Enabled · inactive' : 'Enabled' }}
                   </span>
                 </td>
-                <td><code>{{ w.bootInitMs }} ms</code></td>
                 <td style="font-size:11.5px;">{{ w.cadence }}</td>
-                <td><span class="badge badge-cyan">{{ w.cpuImpact }}</span></td>
                 <td style="font-size:11px;color:var(--text-muted);">
-                  {{ w.lastActivityIso ? new Date(w.lastActivityIso).toLocaleTimeString() : '—' }}
+                  {{ w.lastToggleIso ? new Date(w.lastToggleIso).toLocaleTimeString() : '—' }}
                 </td>
                 <td>
                   <button
                     class="btn btn-sm"
                     :class="w.enabled ? 'btn-amber' : 'btn-emerald'"
-                    :disabled="togglingWatcher === w.key"
+                    :disabled="!!togglingWatcher"
                     @click="toggleWatcherLive(w)"
                   >
                     <BreezeIcon :name="w.enabled ? 'pause' : 'play'" :size="11" />
-                    {{ w.enabled ? 'Pause' : 'Resume' }}
+                    {{ w.enabled ? 'Disable' : 'Enable' }}
                   </button>
                 </td>
               </tr>

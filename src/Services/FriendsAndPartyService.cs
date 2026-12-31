@@ -24,7 +24,15 @@ namespace UltimateControlCenter.Services;
 public sealed class PartyConfigState
 {
     public string DisplayNickname { get; set; } = Environment.UserName;
-    public bool P2pServerEnabled { get; set; } = UserCustomizationAndRulesService.DetectIsOwnerRigFast();
+    public bool P2pServerEnabled { get; set; }
+    public bool HostingChosen { get; set; } // Legacy saves did not distinguish exporting from hosting.
+    public bool StartRoomWithUcc { get; set; }
+    internal void RestoreStartupChoice()
+    {
+        P2pServerEnabled &= StartRoomWithUcc;
+        // A forwarded game port belongs to the current session only.
+        LanBroadcastRelayEnabled = false;
+    }
     public int P2pPort { get; set; } = 47890;
     public string RoomKey { get; set; } = Guid.NewGuid().ToString("N")[..20];
     public bool HostOnlyControl { get; set; } = false;
@@ -193,6 +201,7 @@ public sealed class FriendsAndPartyService : IDisposable
         _scopedFriendTokenVerifier = verifier;
 
     public int ActualBoundP2pPort => _actualBoundP2pPort > 0 ? _actualBoundP2pPort : _cfg.P2pPort;
+    internal event Action? SharingStopped;
     public bool IsP2pServerRunning => _p2pServer != null && _actualBoundP2pPort > 0;
 
     public void AttachMobileAndCloudServices(MobileRemoteAndVoiceAlertsService mobileRemote, CloudPartyAndSyncService cloudParty)
@@ -275,7 +284,25 @@ public sealed class FriendsAndPartyService : IDisposable
     private int _actualBoundP2pPort;
     private int _actualBoundRelayTunnelUdpPort = RelayTunnelUdpPort;
     private readonly bool _headlessTestMode;
-    private int _lanDiscoveryStarted;
+    private CancellationTokenSource? _discoveryLifetime;
+    private void UpdateDiscovery()
+    {
+        lock(_lock)
+        {
+            if(_headlessTestMode || !IsP2pServerRunning || !_cfg.P2pServerEnabled || !_cfg.LanAutoDiscovery)
+            {
+                _discoveryLifetime?.Cancel();
+                _discoveryLifetime?.Dispose();
+                _discoveryLifetime=null;
+                _lanBeacons.Clear();
+                return;
+            }
+            if(_discoveryLifetime!=null)return;
+            _discoveryLifetime=CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            var token=_discoveryLifetime.Token;
+            _=Task.Run(()=>RunLanDiscoveryLoopAsync(token),token);
+        }
+    }
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, ConnectedPartyPeer> _connectedPeers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (DateTime SeenUtc, string Nick, string Ip, int Port, string Activity)> _lanBeacons = new(StringComparer.OrdinalIgnoreCase);
@@ -318,22 +345,15 @@ public sealed class FriendsAndPartyService : IDisposable
         Directory.CreateDirectory(ccDir);
         _cfgPath = Path.Combine(ccDir, "friends-party-config.json");
         _machinePeerId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Environment.MachineName + "|" + Environment.UserName)))[..12].ToLowerInvariant();
-        _headlessTestMode = headlessTestMode;
+        _headlessTestMode = headlessTestMode || PcProfileManager.LocalOnly;
         _cfg = LoadConfigOrDefault();
 
-        if (headlessTestMode || _cfg.P2pServerEnabled)
+        if (_headlessTestMode || _cfg.P2pServerEnabled)
         {
-            StartIsolatedP2pServer(headlessTestMode);
+            StartIsolatedP2pServer(_headlessTestMode);
         }
-        if (!headlessTestMode && _cfg.P2pServerEnabled && Interlocked.Exchange(ref _lanDiscoveryStarted, 1) == 0)
-        {
-            _ = Task.Run(() => RunLanDiscoveryLoopAsync(_cts.Token));
-        }
+        UpdateDiscovery();
         _ = Task.Run(() => RunMpvWatchPartySyncLoopAsync(_cts.Token));
-        if (_cfg.LanBroadcastRelayEnabled && !headlessTestMode && _cfg.P2pServerEnabled)
-        {
-            SetLanBroadcastRelay(true, null);
-        }
     }
 
     public void AttachServices(
@@ -370,6 +390,7 @@ public sealed class FriendsAndPartyService : IDisposable
                     if (loaded.P2pPort is < 1024 or > 65530) loaded.P2pPort = 47890;
                     loaded.LanRelayGamePorts ??= new() { 27015, 7777, 14242, 6112, 47624, 2302 };
                     loaded.SavedFriends ??= new();
+                    loaded.RestoreStartupChoice();
                     return loaded;
                 }
             }
@@ -423,18 +444,18 @@ public sealed class FriendsAndPartyService : IDisposable
 
     private void StartIsolatedP2pServer(bool preferEphemeralIfBusy)
     {
-        int preferredPort = _cfg.P2pPort;
-        int portToBind = IsTcpPortAvailable(preferredPort) && !preferEphemeralIfBusy
-            ? preferredPort
-            : FindFreeTcpPort();
-
+        // A temporary wildcard bind is enough to trigger Windows Firewall,
+        // even when the real listener is local. Let Kestrel allocate its port.
+        bool local = _headlessTestMode || PcProfileManager.LocalOnly;
+        int portToBind = local || preferEphemeralIfBusy ? 0 : _cfg.P2pPort;
+        var address = local ? IPAddress.Loopback : IPAddress.Any;
         try
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.UseKestrel(k =>
             {
-                k.Listen(IPAddress.Any, portToBind);
+                k.Listen(address, portToBind);
             });
 
             var app = builder.Build();
@@ -778,8 +799,8 @@ public sealed class FriendsAndPartyService : IDisposable
 
             app.StartAsync().GetAwaiter().GetResult();
             _p2pServer = app;
-            _actualBoundP2pPort = portToBind;
-            _runner.Log("Friends P2P", $"Isolated P2P Party Hub listening on LAN/Tailscale :{portToBind} (RoomKey protected)");
+            _actualBoundP2pPort = portToBind == 0 ? new Uri(app.Urls.Single()).Port : portToBind;
+            _runner.Log("Friends P2P", $"Listening on {(local?"this PC only":"LAN/Tailscale")} · {_actualBoundP2pPort}");
         }
         catch (Exception ex)
         {
@@ -787,49 +808,59 @@ public sealed class FriendsAndPartyService : IDisposable
         }
     }
 
-    private static bool IsTcpPortAvailable(int port)
-    {
-        try
-        {
-            using var l = new TcpListener(IPAddress.Any, port);
-            l.Start();
-            l.Stop();
-            return true;
-        }
-        catch { return false; }
-    }
-
-    private static int FindFreeTcpPort()
-    {
-        using var l = new TcpListener(IPAddress.Any, 0);
-        l.Start();
-        int p = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        return p;
-    }
-
     // =========================================================================
     // 2. NETWORK DETECTION, INVITE CODES & DASHBOARD STATUS
     // =========================================================================
+    internal object ShareSummary()
+    {
+        lock(_lock)return new {name="Friends & Party",running=IsP2pServerRunning && _cfg.P2pServerEnabled,
+            port=ActualBoundP2pPort,atStart=_cfg.StartRoomWithUcc,discoveryRequested=_discoveryLifetime!=null};
+    }
     public bool GetP2pServerEnabled()
     {
         lock (_lock) return _cfg.P2pServerEnabled;
     }
 
-    public object SetP2pServerEnabled(bool enabled)
+    public object UpdatePartyNetworkConfig(int? port,bool? discover)
     {
+        lock(_lock)
+        {
+            if(port.HasValue)_cfg.P2pPort=Math.Clamp(port.Value,1024,65530);
+            if(discover.HasValue)_cfg.LanAutoDiscovery=discover.Value;
+            SaveConfig();
+            UpdateDiscovery();
+            return new {ok=true,p2pPort=_cfg.P2pPort,lanAutoDiscovery=_cfg.LanAutoDiscovery,
+                message="Discovery updated. Port changes take effect on the next room start."};
+        }
+    }
+
+    public object SetP2pServerEnabled(bool enabled, bool startWithUcc=false)
+    {
+        if(enabled && _headlessTestMode && !PcProfileManager.PortableIsolatedMode)
+            return new {ok=false,message="Sharing is unavailable in a local preview."};
         lock (_lock)
         {
+            // A one-session room cannot opt future sign-ins into sharing.
+            _cfg.StartRoomWithUcc=enabled && startWithUcc;
             _cfg.P2pServerEnabled = enabled;
             SaveConfig();
+        }
+        if(!enabled)
+        {
+            UpdateDiscovery();
+            if(_relayTunnelUdp!=null)SetLanBroadcastRelay(false,null);
+            SharingStopped?.Invoke();
         }
         if (enabled && _p2pServer == null)
         {
             StartIsolatedP2pServer(_headlessTestMode);
-            if (!_headlessTestMode && Interlocked.Exchange(ref _lanDiscoveryStarted, 1) == 0)
+            if (_p2pServer == null)
             {
-                _ = Task.Run(() => RunLanDiscoveryLoopAsync(_cts.Token));
+                lock (_lock) { _cfg.P2pServerEnabled = false; _cfg.StartRoomWithUcc=false; SaveConfig(); }
+                return new {ok=false,message="Could not start hosting on the selected port. Check the port in Friends & Party."};
             }
+            UpdateDiscovery();
+            if(!_headlessTestMode)BuildMyInviteUri(prepare:true);
         }
         else if (!enabled && _p2pServer != null)
         {
@@ -912,27 +943,6 @@ public sealed class FriendsAndPartyService : IDisposable
         return $"ucc-party://{bestHost}:{port}/{key}?nick={Uri.EscapeDataString(nick)}";
     }
 
-    private void EnsureHostReadyForInvites()
-    {
-        if (_headlessTestMode || PcProfileManager.PortableIsolatedMode) return;
-        bool shouldStartP2p = false;
-        lock (_lock)
-        {
-            if (_activeRole == "host" && _p2pServer == null)
-            {
-                _cfg.P2pServerEnabled = true;
-                SaveConfig();
-                shouldStartP2p = true;
-            }
-        }
-        if (shouldStartP2p)
-        {
-            StartIsolatedP2pServer(false);
-            if (Interlocked.Exchange(ref _lanDiscoveryStarted, 1) == 0)
-                _ = Task.Run(() => RunLanDiscoveryLoopAsync(_cts.Token));
-        }
-    }
-
     private DateTime _lastCloudDigestPushUtc = DateTime.MinValue;
     private string _lastCloudDigestSlot = "";
 
@@ -954,9 +964,10 @@ public sealed class FriendsAndPartyService : IDisposable
         });
     }
 
-    public string BuildMyInviteUri()
+    public string BuildMyInviteUri(bool prepare=false)
     {
-        EnsureHostReadyForInvites();
+        if(_headlessTestMode)return "";
+        if(!IsP2pServerRunning)return "";
         var net = DetectNetworkEndpoints();
         string key, nick;
         lock (_lock) { key = _cfg.RoomKey; nick = _cfg.DisplayNickname; }
@@ -966,8 +977,8 @@ public sealed class FriendsAndPartyService : IDisposable
         string? cloudInvite = null;
         if (_cloudParty != null && _cloudParty.ShouldBroadcastWatchParty())
         {
-            cloudInvite = _cloudParty.BuildInternetInviteFromP2pKey(key, nick, autoConnectHostInBackground: true);
-            PushMyLibraryDigestToCloudInBackground("lib_host");
+            cloudInvite = _cloudParty.BuildInternetInviteFromP2pKey(key, nick, autoConnectHostInBackground: prepare);
+            if(prepare)PushMyLibraryDigestToCloudInBackground("lib_host");
         }
 
         if (string.IsNullOrEmpty(net.TailscaleIp) && !string.IsNullOrEmpty(cloudInvite))
@@ -1105,8 +1116,9 @@ public sealed class FriendsAndPartyService : IDisposable
     public object GetDashboardSnapshot()
     {
         var net = DetectNetworkEndpoints();
-        string invite = BuildMyInviteUri();
-        string qrSvg = QrSvgGenerator.GenerateSvg(invite);
+        bool hosting=IsP2pServerRunning && !_headlessTestMode;
+        string invite = hosting ? BuildMyInviteUri(prepare:false) : "";
+        string qrSvg = invite.Length>0 ? QrSvgGenerator.GenerateSvg(invite) : "";
 
         PartyConfigState cfgSnap;
         WatchPartySessionState watchSnap;
@@ -1152,7 +1164,7 @@ public sealed class FriendsAndPartyService : IDisposable
             }
         }
 
-        string directP2pInvite = BuildLanOrTailscaleInviteUri();
+        string directP2pInvite = hosting ? BuildLanOrTailscaleInviteUri() : "";
         return new
         {
             ok = true,
@@ -1160,7 +1172,10 @@ public sealed class FriendsAndPartyService : IDisposable
             nickname = cfgSnap.DisplayNickname,
             role,
             joinedRemoteHost = remoteHost,
-            p2pServerEnabled = cfgSnap.P2pServerEnabled || _p2pServer != null,
+            p2pServerEnabled = hosting,
+            hostingRequested=cfgSnap.P2pServerEnabled,
+            startWithUcc=cfgSnap.StartRoomWithUcc && cfgSnap.P2pServerEnabled,
+            localOnly=_headlessTestMode,
             p2pServerRunning = _p2pServer != null,
             p2pPort = _actualBoundP2pPort > 0 ? _actualBoundP2pPort : cfgSnap.P2pPort,
             roomKey = cfgSnap.RoomKey,
@@ -1468,6 +1483,7 @@ public sealed class FriendsAndPartyService : IDisposable
 
     public object LeaveRemoteRoom()
     {
+        SharingStopped?.Invoke();
         lock (_lock)
         {
             _activeRole = "host";
@@ -1865,12 +1881,8 @@ public sealed class FriendsAndPartyService : IDisposable
     // =========================================================================
     public async Task<object> StartWatchPartyHostAsync(string domain, string? itemId, string? explicitFilePath, bool autoLaunchLocalMpv = true, int audioTrackId = 0, int subTrackId = 0)
     {
-        // Auto-enable the P2P Party Hub on Friend PCs when hosting so invite links never point to a closed :47890 port!
-        if (_p2pServer == null && !PcProfileManager.PortableIsolatedMode)
-        {
-            try { SetP2pServerEnabled(true); } catch { }
-        }
-
+        if(!IsP2pServerRunning || _headlessTestMode)
+            return new {ok=false,message="Enable Room Server in Friends & Party before hosting. Sharing stays off until you choose it."};
         string resolvedPath = (explicitFilePath ?? "").Trim().Trim('"');
         string title = "";
         string epCode = "";
@@ -1919,6 +1931,8 @@ public sealed class FriendsAndPartyService : IDisposable
         if (epM.Success) epCode = epM.Groups[1].Value.ToUpperInvariant();
 
         var (durSec, audTracks, subTracks) = await ProbeMediaTracksAsync(resolvedPath);
+        if (!IsP2pServerRunning || !GetP2pServerEnabled())
+            return new {ok=false,message="Room Server has stopped."};
 
         WatchPartySessionState session;
         lock (_lock)
@@ -1953,6 +1967,11 @@ public sealed class FriendsAndPartyService : IDisposable
         if (autoLaunchLocalMpv)
         {
             launchedMpv = LaunchWatchPartyMpv(resolvedPath, null, audioTrackId, subTrackId, 0);
+            if(!launchedMpv)
+            {
+                lock(_lock)if (_watch.SessionId==session.SessionId)_watch=new WatchPartySessionState();
+                return new {ok=false,launchedMpv=false,message="mpv did not launch. Check Companion Tools."};
+            }
         }
 
         BroadcastCloudWatchSync(session, audioTrackId, subTrackId);
@@ -1962,7 +1981,7 @@ public sealed class FriendsAndPartyService : IDisposable
         {
             ok = true,
             launchedMpv,
-            inviteUri = BuildMyInviteUri(),
+            inviteUri = BuildMyInviteUri(prepare:false),
             watchParty = session,
             message = $"Watch Party live for '{title}'! Share your ucc-party:// code — friends can stream directly (0 download) or sync their local 4K HDR copy."
         };
@@ -2155,6 +2174,7 @@ public sealed class FriendsAndPartyService : IDisposable
 
         if (command.Equals("stop", StringComparison.OrdinalIgnoreCase))
         {
+            SharingStopped?.Invoke();
             WatchPartySessionState stopped;
             lock (_lock)
             {
@@ -2391,9 +2411,8 @@ public sealed class FriendsAndPartyService : IDisposable
             mpvExe = UniversalPlatformResolver.ResolveToolExe("mpv");
         if (string.IsNullOrEmpty(mpvExe) || !File.Exists(mpvExe)) return false;
 
-        CinemaAndSystemService.EnsureMediaPlayersVrrOptOut();
         var args = new StringBuilder();
-        args.Append($"\"{targetFileOrUrl}\" --fullscreen --d3d11-flip=no --video-sync=audio --input-ipc-server=\\\\.\\pipe\\{PartyMpvPipeName}");
+        args.Append($"\"{targetFileOrUrl}\" --fullscreen {CinemaAndSystemService.PartyOptions(targetFileOrUrl)} --input-ipc-server=\\\\.\\pipe\\{PartyMpvPipeName}");
         if (startSec > 1.0)
             args.Append($" --start={startSec.ToString("0.##", CultureInfo.InvariantCulture)}");
         if (audioTrackId > 0)
@@ -2825,6 +2844,8 @@ public sealed class FriendsAndPartyService : IDisposable
     // =========================================================================
     public object SetLanBroadcastRelay(bool enabled, List<int>? customPorts)
     {
+        if(enabled && (_headlessTestMode || PcProfileManager.LocalOnly || !GetP2pServerEnabled()))
+            return new {ok=false,message="LAN relay requires an active desktop hosting session."};
         lock (_lock)
         {
             _cfg.LanBroadcastRelayEnabled = enabled;
@@ -3151,7 +3172,7 @@ public sealed class FriendsAndPartyService : IDisposable
             udp.EnableBroadcast = true;
             udp.Client.Bind(new IPEndPoint(IPAddress.Any, DiscoveryUdpPort));
         }
-        catch { return; }
+        catch { udp?.Dispose(); return; }
 
         _ = Task.Run(async () =>
         {
@@ -3234,7 +3255,7 @@ public sealed class FriendsAndPartyService : IDisposable
             schema = "ucc-friend-pack-v1",
             exportedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
             sharedBy = _cfg.DisplayNickname,
-            hostInviteUri = includeInviteLink ? BuildMyInviteUri() : "",
+            hostInviteUri = includeInviteLink ? BuildMyInviteUri(prepare:false) : "",
             recommendedUi = new
             {
                 experienceMode = "streamlined",

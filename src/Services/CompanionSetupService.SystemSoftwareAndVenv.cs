@@ -15,6 +15,8 @@ public sealed class SystemWingetUpgradeItem
     public string Category { get; set; } = "Apps & Utilities";
     public bool IsCompanion { get; set; }
     public string CompanionId { get; set; } = "";
+    public string? ExePath { get; set; }
+    public string ObservedExeVersion { get; set; } = "";
     public bool IsRunning { get; set; }
     public string RunningNote { get; set; } = "";
     public bool SafeAutoDefault => !IsRunning;
@@ -23,8 +25,6 @@ public sealed class SystemWingetUpgradeItem
 public sealed partial class CompanionSetupService
 {
     private readonly Lock _sysUpdLock = new();
-    private List<SystemWingetUpgradeItem>? _cachedSystemUpgrades;
-    private DateTime _cachedSystemUpgradesUtc = DateTime.MinValue;
     private bool _sysUpdJobRunning;
     private volatile bool _sysUpdCancelRequested;
     private string _sysUpdCurrentId = "";
@@ -466,7 +466,7 @@ public sealed partial class CompanionSetupService
         return "Apps & Utilities";
     }
 
-    private static (bool IsRunning, string Note) DetectIfWingetTargetRunning(string pkgId, string name, ISet<string>? runningProcs)
+    internal static (bool IsRunning, string Note) DetectIfWingetTargetRunning(string pkgId, string name, ISet<string>? runningProcs)
     {
         if (pkgId.Contains("UltimateControlCenter", StringComparison.OrdinalIgnoreCase))
             return (true, "Use UCC's In-App Self-Updater instead");
@@ -481,9 +481,14 @@ public sealed partial class CompanionSetupService
             ("Google.Chrome", "chrome", "Chrome is currently open"),
             ("Brave.Brave", "brave", "Brave is currently open"),
             ("Microsoft.Edge", "msedge", "Edge is currently open"),
+            ("shinchiro.mpv", "mpv", "mpv is currently playing or open"),
+            ("VideoLAN.VLC", "vlc", "VLC is currently playing or open"),
             ("Valve.Steam", "steam", "Steam is currently running"),
             ("OBSProject.OBSStudio", "obs64", "OBS Studio is currently running"),
             ("Microsoft.VisualStudioCode", "Code", "VS Code is currently open"),
+            ("EpicGames.EpicGamesLauncher", "EpicGamesLauncher", "Epic Games Launcher is running"),
+            ("Guru3D.RTSS", "RTSS", "RTSS is open"),
+            ("REALiX.HWiNFO", "HWiNFO64", "HWiNFO is open"),
             ("Adobe.Acrobat", "Acrobat", "Adobe Acrobat is currently open")
         };
 
@@ -518,109 +523,40 @@ public sealed partial class CompanionSetupService
 
     public async Task<object> ScanAllSystemWingetUpgradesAsync(bool forceRefresh = false)
     {
-        if (PcProfileManager.PortableIsolatedMode)
-        {
-            return new
-            {
-                ok = true,
-                wingetAvailable = FindWingetExe() != null,
-                scannedAt = DateTime.Now.ToString("HH:mm:ss"),
-                totalCount = 0,
-                safeCount = 0,
-                companionCount = 0,
-                runningCount = 0,
-                items = Array.Empty<SystemWingetUpgradeItem>(),
-                job = GetSystemWingetUpdateJobStatus()
-            };
-        }
-
-        lock (_sysUpdLock)
-        {
-            if (!forceRefresh && _cachedSystemUpgrades != null && (DateTime.UtcNow - _cachedSystemUpgradesUtc).TotalMinutes < 3)
-            {
-                var cached = _cachedSystemUpgrades;
-                return new
-                {
-                    ok = true,
-                    wingetAvailable = true,
-                    scannedAt = _cachedSystemUpgradesUtc.ToLocalTime().ToString("HH:mm:ss"),
-                    totalCount = cached.Count,
-                    safeCount = cached.Count(x => x.SafeAutoDefault),
-                    companionCount = cached.Count(x => x.IsCompanion),
-                    runningCount = cached.Count(x => x.IsRunning),
-                    items = cached,
-                    job = GetSystemWingetUpdateJobStatus()
-                };
-            }
-        }
-
-        string? wg = FindWingetExe();
-        if (wg == null)
-        {
-            return new
-            {
-                ok = false,
-                wingetAvailable = false,
-                message = "Windows Package Manager (winget.exe) was not found on this PC.",
-                totalCount = 0,
-                safeCount = 0,
-                companionCount = 0,
-                runningCount = 0,
-                items = Array.Empty<SystemWingetUpgradeItem>(),
-                job = GetSystemWingetUpdateJobStatus()
-            };
-        }
-
-        string stdout = await Task.Run(() =>
-        {
-            try
-            {
-                var psi = new ProcessStartInfo(wg, "upgrade --include-unknown --accept-source-agreements --disable-interactivity")
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    StandardOutputEncoding = Encoding.UTF8
-                };
-                using var p = Process.Start(psi);
-                if (p == null) return "";
-                string s = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(18000);
-                return s;
-            }
-            catch
-            {
-                return "";
-            }
-        });
-
-        var compMap = BuildDefs()
-            .Where(d => !string.IsNullOrWhiteSpace(d.WingetId))
-            .GroupBy(d => d.WingetId!, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => (g.First().Id, g.First().Category), StringComparer.OrdinalIgnoreCase);
-
-        var runningSet = CaptureRunningProcessNamesFast();
-        var parsed = ParseAllWingetUpgradeRows(stdout, compMap, runningSet);
-
-        lock (_sysUpdLock)
-        {
-            _cachedSystemUpgrades = parsed;
-            _cachedSystemUpgradesUtc = DateTime.UtcNow;
-        }
-
+        var report = await Task.Run(() => ReadOffers(forceRefresh));
+        var parsed = DescribePackageRows(report);
         return new
         {
-            ok = true,
-            wingetAvailable = true,
-            scannedAt = DateTime.Now.ToString("HH:mm:ss"),
-            totalCount = parsed.Count,
-            safeCount = parsed.Count(x => x.SafeAutoDefault),
+            ok = true, scanStatus = report.Status, report.CheckedAtUtc, report.Message,
+            wingetAvailable = report.Status != "missing",
+            scannedAt = report.CheckedAtUtc.ToLocalTime().ToString("HH:mm:ss"),
+            totalCount = parsed.Count, safeCount = parsed.Count(x => x.SafeAutoDefault),
             companionCount = parsed.Count(x => x.IsCompanion),
-            runningCount = parsed.Count(x => x.IsRunning),
-            items = parsed,
-            job = GetSystemWingetUpdateJobStatus()
+            runningCount = parsed.Count(x => x.IsRunning), items = parsed, job = GetSystemWingetUpdateJobStatus()
         };
+    }
+
+    private List<SystemWingetUpgradeItem> DescribePackageRows(CompanionReview.Report report)
+    {
+        var defs = BuildDefs().Where(d => !string.IsNullOrWhiteSpace(d.WingetId))
+            .GroupBy(d => d.WingetId!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var running = CaptureRunningProcessNamesFast();
+        return report.Rows.Where(x => x.Source == "winget").Select(x =>
+        {
+            defs.TryGetValue(x.Id, out var companion);
+            var (open, note) = DetectIfWingetTargetRunning(x.Id, x.Name, running);
+            string? exe = companion?.LocateExe();
+            if (!string.IsNullOrEmpty(exe) && running.Contains(Path.GetFileNameWithoutExtension(exe)))
+                (open, note) = (true, "The selected executable is running.");
+            return new SystemWingetUpgradeItem
+            {
+                PackageId = x.Id, Name = x.Name, InstalledVersion = x.Installed, AvailableVersion = x.Offered,
+                Source = x.Source, Category = companion?.Category ?? ClassifyWingetPackageCategory(x.Id, x.Name),
+                ExePath = exe, ObservedExeVersion = SelectedFileVersion(exe),
+                IsCompanion = companion != null, CompanionId = companion?.Id ?? "", IsRunning = open, RunningNote = note
+            };
+        }).OrderByDescending(x => x.IsCompanion).ThenBy(x => x.IsRunning).ThenBy(x => x.Name).ToList();
     }
 
     public object GetSystemWingetUpdateJobStatus()
@@ -655,71 +591,28 @@ public sealed partial class CompanionSetupService
         return new { ok = true, message = "Stopping system update queue after current package finishes." };
     }
 
-    public async Task<object> StartSystemWingetUpdateJobAsync(List<string>? packageIds = null, bool includeRunning = false)
+    internal async Task<object> StartSystemWingetUpdateJobAsync(List<CompanionReview.Approval> approved, bool includeRunning = false)
     {
+        if (approved.Count == 0) return new { ok = false, message = "Review package versions first." };
         string? wg = FindWingetExe();
-        if (wg == null)
-            return new { ok = false, message = "winget.exe is not available on this Windows installation." };
-
+        if (wg == null) return new { ok = false, message = "WinGet unavailable." };
+        var report = await Task.Run(() => ReadOffers(true));
+        if (report.Status != "ok") return new { ok = false, message = report.Message };
+        var available = DescribePackageRows(report);
+        var queue = new List<SystemWingetUpgradeItem>();
+        foreach (var choice in approved)
+        {
+            var row = available.SingleOrDefault(x => x.PackageId.Equals(choice.Id, StringComparison.OrdinalIgnoreCase));
+            if (row == null || choice.Id.Contains("UltimateControlCenter", StringComparison.OrdinalIgnoreCase) ||
+                !CompanionReview.SameExecutable(choice, row.ExePath, row.ObservedExeVersion) ||
+                CompanionReview.Decision(choice.Id, choice.Installed, choice.Offered, row.PackageId,
+                    row.InstalledVersion, row.AvailableVersion, row.IsRunning && (!includeRunning || row.IsCompanion)) != "ready")
+                return new { ok = false, message = $"{choice.Id} changed or is running. Please rescan. No updates started." };
+            queue.Add(row);
+        }
         lock (_sysUpdLock)
         {
-            if (_sysUpdJobRunning)
-                return new { ok = false, alreadyRunning = true, message = $"System app update queue is already running ({_sysUpdCurrentName}).", job = GetSystemWingetUpdateJobStatus() };
-        }
-
-        List<SystemWingetUpgradeItem> available;
-        lock (_sysUpdLock)
-        {
-            available = _cachedSystemUpgrades?.ToList() ?? new List<SystemWingetUpgradeItem>();
-        }
-        if (available.Count == 0)
-        {
-            await ScanAllSystemWingetUpgradesAsync(forceRefresh: true);
-            lock (_sysUpdLock)
-            {
-                available = _cachedSystemUpgrades?.ToList() ?? new List<SystemWingetUpgradeItem>();
-            }
-        }
-
-        List<SystemWingetUpgradeItem> queue;
-        if (packageIds != null && packageIds.Count > 0)
-        {
-            var wanted = new HashSet<string>(packageIds.Where(x => !string.IsNullOrWhiteSpace(x)), StringComparer.OrdinalIgnoreCase);
-            queue = available.Where(x => wanted.Contains(x.PackageId)).ToList();
-            foreach (var rawId in wanted)
-            {
-                if (!queue.Any(q => q.PackageId.Equals(rawId, StringComparison.OrdinalIgnoreCase)))
-                {
-                    queue.Add(new SystemWingetUpgradeItem
-                    {
-                        PackageId = rawId,
-                        Name = rawId,
-                        InstalledVersion = "Installed",
-                        AvailableVersion = "Latest"
-                    });
-                }
-            }
-        }
-        else
-        {
-            queue = available.Where(x => includeRunning || !x.IsRunning).ToList();
-        }
-
-        if (queue.Count == 0)
-        {
-            return new
-            {
-                ok = true,
-                started = false,
-                count = 0,
-                message = available.Count > 0
-                    ? "All non-running Windows apps are already up to date (close running apps or tick 'Include Running Apps' to upgrade open apps)."
-                    : "All installed Windows apps reported by winget are already on their latest versions!"
-            };
-        }
-
-        lock (_sysUpdLock)
-        {
+            if (_sysUpdJobRunning) return new { ok = false, message = "An update is already active." };
             _sysUpdJobRunning = true;
             _sysUpdCancelRequested = false;
             _sysUpdCurrentId = queue[0].PackageId;
@@ -746,23 +639,9 @@ public sealed partial class CompanionSetupService
                         _sysUpdLogs.Add($"[{i + 1}/{queue.Count}] Upgrading {item.Name} ({item.InstalledVersion} -> {item.AvailableVersion})...");
                     }
 
-                    bool useWingetSrc = !string.Equals(item.Source, "msstore", StringComparison.OrdinalIgnoreCase);
-                    var (exit, lastLine) = await RunWingetOneSystemPkgAsync(wg, item.PackageId, useWingetSrc);
-                    if (exit != 0 && !IsAlreadyInstalledOrNoUpgradeExit(exit) && useWingetSrc)
-                    {
-                        var retry = await RunWingetOneSystemPkgAsync(wg, item.PackageId, useWingetSource: false);
-                        exit = retry.ExitCode;
-                        if (!string.IsNullOrWhiteSpace(retry.LastLine)) lastLine = retry.LastLine;
-                    }
-
-                    bool ok = exit == 0 || IsAlreadyInstalledOrNoUpgradeExit(exit);
-                    string msg = exit == 0
-                        ? $"Upgraded {item.Name} to {item.AvailableVersion}"
-                        : (IsAlreadyInstalledOrNoUpgradeExit(exit)
-                            ? $"{item.Name} is already on the latest applicable build"
-                            : $"winget exited ({exit}): {lastLine}");
-
-                    if (exit == 0)
+                    var tool = item.IsCompanion ? BuildDefs().FirstOrDefault(d => d.Id == item.CompanionId) : null;
+                    var (exit, ok, msg, packageOk, exeOk) = await ApplyVerifiedPackageAsync(wg, approved[i], item.PackageId, item.Name, includeRunning, tool);
+                    if (packageOk)
                     {
                         UnifiedChangeLedger.RecordChange(
                             "Windows Software Updater",
@@ -778,6 +657,8 @@ public sealed partial class CompanionSetupService
                         {
                             Id = item.PackageId,
                             Name = item.Name,
+                            PackageVerified = packageOk,
+                            ExecutableVerified = exeOk,
                             Ok = ok,
                             ExitCode = exit,
                             Message = msg
@@ -794,7 +675,7 @@ public sealed partial class CompanionSetupService
                     _sysUpdCurrentId = "";
                     _sysUpdCurrentName = "";
                     _sysUpdFinishedUtc = DateTime.UtcNow;
-                    _cachedSystemUpgrades = null;
+                    _lastPackages = null;
                     _sysUpdLogs.Add("Windows software update queue finished.");
                 }
                 InvalidateReadinessCache();
@@ -811,7 +692,7 @@ public sealed partial class CompanionSetupService
         };
     }
 
-    private async Task<(int ExitCode, string LastLine)> RunWingetOneSystemPkgAsync(string wingetExe, string packageId, bool useWingetSource)
+    private async Task<(int ExitCode, string LastLine)> RunWingetOneSystemPkgAsync(string wingetExe, string packageId, string version)
     {
         var psi = new ProcessStartInfo
         {
@@ -827,11 +708,10 @@ public sealed partial class CompanionSetupService
         psi.ArgumentList.Add(packageId);
         psi.ArgumentList.Add("--exact");
         psi.ArgumentList.Add("--silent");
-        if (useWingetSource)
-        {
-            psi.ArgumentList.Add("--source");
-            psi.ArgumentList.Add("winget");
-        }
+        psi.ArgumentList.Add("--version");
+        psi.ArgumentList.Add(version);
+        psi.ArgumentList.Add("--source");
+        psi.ArgumentList.Add("winget");
         psi.ArgumentList.Add("--accept-source-agreements");
         psi.ArgumentList.Add("--accept-package-agreements");
         psi.ArgumentList.Add("--disable-interactivity");

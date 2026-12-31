@@ -321,7 +321,7 @@ const duplicateMergedSavings = computed(() => Math.max(0, rawPool.value.filter(g
 const nonHiddenGames = computed(() => store.games.filter(g => !g.isHidden));
 const installedCount = computed(() => nonHiddenGames.value.filter(g => g.isInstalled !== false).length);
 const cloudCount = computed(() => nonHiddenGames.value.filter(g => g.isInstalled === false).length);
-const steamCount = computed(() => nonHiddenGames.value.filter(g => g.source === 'Steam' || g.steamAppId).length);
+const steamCount = computed(() => nonHiddenGames.value.filter(g => g.verifiedSteamInstall || (!g.isInstalled && g.source === 'Steam')).length);
 const epicCount = computed(() => nonHiddenGames.value.filter(g => (g.source || '').toLowerCase().includes('epic')).length);
 const gogCount = computed(() => nonHiddenGames.value.filter(g => (g.source || '').toLowerCase().includes('gog')).length);
 const ubiCount = computed(() => nonHiddenGames.value.filter(g => (g.source || '').toLowerCase().includes('ubisoft')).length);
@@ -345,7 +345,7 @@ const filteredGames = computed(() => {
     if (filter.value === 'weekend' && !g.shelfBeatWeekend) return false;
     if (filter.value === 'crt_arcade' && !g.shelfCrtArcade) return false;
     if (filter.value === 'couch_coop' && !g.shelfCouchCoop) return false;
-    if (filter.value === 'steam' && g.source !== 'Steam' && !g.steamAppId && !allSrc.includes('steam')) return false;
+    if (filter.value === 'steam' && !(g.verifiedSteamInstall || (!g.isInstalled && g.source === 'Steam'))) return false;
     if (filter.value === 'epic' && !allSrc.includes('epic')) return false;
     if (filter.value === 'gog' && !allSrc.includes('gog')) return false;
     if (filter.value === 'ubisoft' && !allSrc.includes('ubisoft')) return false;
@@ -589,7 +589,7 @@ function openGameQuickMenu(evt, g) {
     subtitle: `${g.source || 'PC'}${g.playtimeHours > 0 ? ` • ${g.playtimeHours}h` : ''}`,
     actions: [
       inst
-        ? { label: 'Auto-Tune & Play Now', icon: 'play', hue: 'emerald', run: () => quickAutoTuneAndLaunch('game', g) }
+        ? { label: 'Play with Experience settings', icon: 'play', hue: 'emerald', run: () => quickAutoTuneAndLaunch('game', g) }
         : { label: `Install via ${g.source || 'Store'}`, icon: 'download', hue: 'emerald', run: () => installOwnedGame(g) },
       !inst ? { label: 'Download via Hydra (No Launcher)', icon: 'download', hue: 'cyan', run: () => jumpToHydraDownload(g.name) } : null,
       g.sharedTargetId && mergeDuplicates.value ? { label: g._copies ? 'Split identical launch targets' : 'Group identical launch targets', icon: 'layers', hue: 'cyan', run: () => changeGrouping(g.sharedTargetId, !!g._copies) } : null,
@@ -928,7 +928,7 @@ async function scanCustomFolder() {
             <BreezeIcon name="download" :size="13" /> Download via Hydra
           </button>
           <button v-else-if="detailsActiveGame.isInstalled !== false" class="btn btn-emerald" @click="quickAutoTuneAndLaunch('game', detailsActiveGame)">
-            <BreezeIcon name="play" :size="13" /> Auto-Tune &amp; Play ({{ detailsActiveGame.source }})
+            <BreezeIcon name="play" :size="13" /> Play ({{ detailsActiveGame.source }})
           </button>
           <template v-else>
             <button class="btn btn-emerald" @click="installOwnedGame(detailsActiveGame)">
@@ -1143,7 +1143,7 @@ async function scanCustomFolder() {
           >
             <div class="poster-wrap" style="cursor:pointer;" @click="bulkMode && !g._isAddedOnly ? toggleSelect(g.id) : (g._isDownloadingOnly ? switchTab('tab-downloads') : (g._isAddedOnly ? jumpToHydraDownload(g.name) : (store.gameStudioId = g.id)))">
               <div v-if="!g._isAddedOnly && !bulkMode" class="poster-quick-dock" @click.stop>
-                <button v-if="g.isInstalled !== false" class="btn btn-sm btn-emerald" title="Auto-Tune &amp; Play Now" @click="quickAutoTuneAndLaunch('game', g)"><BreezeIcon name="play" :size="12" /></button>
+                <button v-if="g.isInstalled !== false" class="btn btn-sm btn-emerald" title="Play with Experience settings" @click="quickAutoTuneAndLaunch('game', g)"><BreezeIcon name="play" :size="12" /></button>
                 <button v-else class="btn btn-sm btn-cyan" title="Download via Hydra (24 Sources)" @click="jumpToHydraDownload(g.name)"><BreezeIcon name="download" :size="12" /></button>
                 <button class="btn btn-sm btn-pink" title="Play Together With Friends" @click="openWatchOrPlayTogether('game', g)"><BreezeIcon name="users" :size="12" /></button>
                 <button class="btn btn-sm btn-teal" title="Hardware Auto-Tune Recipe" @click="openAutoTuneModal('game', g)"><BreezeIcon name="sliders" :size="12" /></button>
@@ -1212,7 +1212,7 @@ async function scanCustomFolder() {
                 <button class="btn btn-sm btn-cyan" @click="store.gameStudioId = g.id" title="Open 4-Tab Game Dossier"><BreezeIcon name="settings" :size="13" /></button>
               </div>
               <div v-else-if="g.isInstalled !== false" class="btn-row">
-                <button class="btn btn-sm btn-emerald" style="flex:1;" title="Auto-Tune Display, HDR, GPU & EQ + Launch!" @click="quickAutoTuneAndLaunch('game', g)"><BreezeIcon name="play" :size="12" /> Play</button>
+                <button class="btn btn-sm btn-emerald" style="flex:1;" title="Play with current session settings" @click="quickAutoTuneAndLaunch('game', g)"><BreezeIcon name="play" :size="12" /> Play</button>
                 <button class="btn btn-sm btn-pink" title="Play Together With Friends (LAN Relay / Parity Check / Couch Stream)" @click="openWatchOrPlayTogether('game', g)"><BreezeIcon name="users" :size="12" /></button>
                 <button class="btn btn-sm btn-teal" title="Add to Collection / Custom Labels" @click="openCollectionPicker('game', { itemId: g.id, title: g.name, subtitle: g.source || 'PC', coverUrl: gameCoverUrl(g), source: 'game' })"><BreezeIcon name="tag" :size="12" /></button>
                 <button class="btn btn-sm btn-lime" title="Open 4-Tab Game Dossier (Graphics, HDR, Mods, Workshop, Controller &amp; Drive Move)" @click="store.gameStudioId = g.id"><BreezeIcon name="settings" :size="13" /></button>

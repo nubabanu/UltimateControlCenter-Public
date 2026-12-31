@@ -2,17 +2,17 @@
 
 const RELEASE_META = {
   ok: true,
-  version: "10.51.7",
-  tag: "v10.51.7",
-  publishedAt: "2026-12-31T18:22:20Z",
-  downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v10.51.7/UltimateControlCenter-v10.51.7-Clean-Friend-Portable.zip",
-  sha256: "2728c6b9a6a58845a8b25daa41702315195c37190a3d11bc41fa7a2b1e23c048",
-  exeSha256: "38f323fea507615f2d57be87d147e7352978c80a086f9c01198733d3199cd93e",
+  version: "11.0.0",
+  tag: "v11.0.0",
+  publishedAt: "2026-12-31T23:09:06Z",
+  downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v11.0.0/UltimateControlCenter-v11.0.0-Clean-Friend-Portable.zip",
+  sha256: "0f5d631708ce30d3e90618d93b0e6917272b6d37da3b87cd3b433b524918862b",
+  exeSha256: "6b50ea6a29602f409fb18f3dca0085cbf1cbdf0341e9858c6de113be41b9a95a",
   primaryDomain: "https://ucc.zuhal.dev",
   secondaryDomain: "https://ucc.zuhalkaradavut.me",
   fallbackOrigin: "https://ucc-party-relay.sicimzuhal.workers.dev",
   portalUrl: "https://ucc.zuhal.dev",
-  notes: "Ultimate Control Center v10.51.7 Standard Edition for Windows x64."
+  notes: "Ultimate Control Center v11.0.0 Standard Edition for Windows x64."
 };
 
 function getRoomStub(ns, name) {

@@ -23,7 +23,7 @@ public sealed class PcProfile
     public string WorkspaceDir { get; set; } = "";
     public string DownloadsDir { get; set; } = "";
     public string MusicLibraryDir { get; set; } = "";
-    public bool QbitNoSeedAutoRemove { get; set; } = true;
+    public bool QbitNoSeedAutoRemove { get; set; }
 
     // Game Vaults & Media Roots
     public string PrimaryGameVault { get; set; } = "";
@@ -153,9 +153,12 @@ public static class PcProfileManager
     public static PcProfile Current { get; private set; } = new();
     public static string ProfilePath { get; private set; } = "";
     public static bool PortableIsolatedMode { get; private set; }
+    internal static bool SuppressHosting { get; set; }
+    internal static bool LocalOnly => PortableIsolatedMode || SuppressHosting;
 
+    private static readonly string SandboxRoot=Path.Combine(Path.GetTempPath(),"UCC-Tests",Guid.NewGuid().ToString("N"));
     internal static string ResolveGameToolsRoot(string? gameToolsOverride, bool isolatedMode) =>
-        FirstNonEmpty(gameToolsOverride, Environment.GetEnvironmentVariable("UCC_GAMETOOLS_DIR"),
+        isolatedMode?FirstNonEmpty(gameToolsOverride,SandboxRoot):FirstNonEmpty(gameToolsOverride, Environment.GetEnvironmentVariable("UCC_GAMETOOLS_DIR"),
             ResolveAdjacentGameToolsDirFromBaseDirectory(isolatedMode),
             Path.Combine(UniversalPlatformResolver.MyDocumentsDir, "GameTools"));
 
@@ -181,7 +184,7 @@ public static class PcProfileManager
 
         string wsDir = FirstNonEmpty(
             workspaceOverride,
-            Environment.GetEnvironmentVariable("UCC_WORKSPACE_DIR"),
+            isolatedMode?gtDir:Environment.GetEnvironmentVariable("UCC_WORKSPACE_DIR"),
             (!portableMarker && Directory.Exists(Path.Combine(user, "Downloads", "TheUltimateGamingSetup")))
                 ? Path.Combine(user, "Downloads", "TheUltimateGamingSetup")
                 : gtDir);
@@ -189,17 +192,12 @@ public static class PcProfileManager
         Directory.CreateDirectory(gtDir);
         ProfilePath = FirstNonEmpty(profileOverride, Path.Combine(gtDir, "pc-profile.json"));
 
-        PcProfile? loaded = null;
-        if (File.Exists(ProfilePath))
-        {
-            try
-            {
-                loaded = JsonSerializer.Deserialize<PcProfile>(File.ReadAllText(ProfilePath), JsonOpts);
-            }
-            catch { }
-        }
-
-        bool isFirstWrite = loaded == null;
+        var read=LoadProfileFile(ProfilePath);
+        var loaded=read.Content;
+        ProfileState=read.State;
+        LastSaveError="";
+        _recoveryStamp=read.Revision;
+        bool isFirstWrite = loaded == null && ProfileState=="new";
         var profile = loaded ?? new PcProfile();
         if (portableMarker) profile.PortableUsbMode = true;
 
@@ -260,7 +258,7 @@ public static class PcProfileManager
         ExpandToolAndRootTokensInPlace(profile);
         Current = profile;
 
-        if (isFirstWrite || steamIdHealed || bcastHealed || gtRelocated || volumeHealed || extraVaultsCleaned || localAiCmdHealed)
+        if (!ReadOnly && (isFirstWrite || steamIdHealed || bcastHealed || gtRelocated || volumeHealed || extraVaultsCleaned || localAiCmdHealed))
         {
             Save(profile);
         }
@@ -393,8 +391,7 @@ public static class PcProfileManager
         FillMissingWithAutoDetect(fresh, PortableIsolatedMode);
         ExpandToolAndRootTokensInPlace(fresh);
         Save(fresh);
-        Current = fresh;
-        return fresh;
+        return Current;
     }
 
     public static void RefreshInstalledTools()
@@ -472,15 +469,101 @@ public static class PcProfileManager
         return null;
     }
 
-    public static void Save(PcProfile profile)
+    private static readonly Lock ProfileWriteLock=new();
+    public static string ProfileState {get;private set;}="new";
+    public static string LastSaveError {get;private set;}="";
+    public static bool ReadOnly=>ProfileState is "backup" or "unreadable";
+    private static string _recoveryStamp="";
+
+    internal static bool ValidProfile(PcProfile? p)=>p!=null && p.ExtraGameVaults!=null && p.FilmRoots!=null &&
+        p.SeriesRoots!=null && p.KnownVolumeGuids!=null && p.MovieDriveRoots!=null && p.ExtraFilmVaults!=null &&
+        p.ManualWakeAllowedDrives!=null && p.ManualSleepingPaths!=null && p.ProtectedPaths!=null &&
+        p.EmulatorRoots!=null && p.ExtraAiModelDirs!=null;
+
+    internal static (PcProfile? Content,string State,string Revision) LoadProfileFile(string path)
     {
-        try
+        static (PcProfile? Profile,string Stamp) TryRead(string file)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(ProfilePath)!);
-            File.WriteAllText(ProfilePath, JsonSerializer.Serialize(profile, JsonOpts), new UTF8Encoding(false));
-            Current = profile;
+            string stamp="unreadable";
+            try
+            {
+                string text=File.ReadAllText(file);
+                stamp=AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(text));
+                var item=JsonSerializer.Deserialize<PcProfile>(text,JsonOpts);
+                if(ValidProfile(item))return (item,stamp);
+            }
+            catch(FileNotFoundException){return (null,"new");}
+            catch(DirectoryNotFoundException){return (null,"new");}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException){}
+            return (null,stamp);
         }
-        catch { }
+        var original=TryRead(path);
+        if(original.Profile!=null)return (original.Profile,"ready",original.Stamp);
+        var backup=TryRead(path+".prev");
+        if(backup.Profile!=null)return (backup.Profile,"backup",original.Stamp+"."+backup.Stamp);
+        return (null,original.Stamp=="new" && backup.Stamp=="new"?"new":"unreadable",original.Stamp);
+    }
+
+    public static bool Save(PcProfile profile)
+    {
+        lock(ProfileWriteLock)
+        {
+            if(ReadOnly || !ValidProfile(profile))
+            {
+                LastSaveError="Profile cannot be saved. Check the original file and its .prev backup.";
+                return false;
+            }
+            try
+            {
+                var old=LoadProfileFile(ProfilePath);
+                if(old.State is "unreadable" or "backup" || ProfileState=="ready" && old.State=="new")
+                {
+                    ProfileState="unreadable";
+                    LastSaveError="Profile missing or unreadable. Original files preserved. Reopen UCC to check for recovery.";
+                    return false;
+                }
+                string text=JsonSerializer.Serialize(profile,JsonOpts);
+                AtomicJsonStore.WriteText(ProfilePath,text);
+                if(!string.Equals(File.ReadAllText(ProfilePath),text,StringComparison.Ordinal))throw new IOException();
+                ProfileState="ready";
+                LastSaveError="";
+                Current=profile;
+                return true;
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
+            {
+                LastSaveError="Could not verify the saved profile. Check free space and write access. "+e.GetType().Name;
+                return false;
+            }
+        }
+    }
+
+    public static object RestoreProfileBackup()
+    {
+        lock(ProfileWriteLock)
+        {
+            var current=LoadProfileFile(ProfilePath);
+            if(ProfileState!="backup" || current.State!="backup" || current.Content==null || current.Revision!=_recoveryStamp)
+                return new {ok=false,message="Profile or backup changed. Reopen UCC to review again."};
+            try
+            {
+                string file=ProfilePath+".preserved-"+Guid.NewGuid().ToString("N");
+                if(File.Exists(ProfilePath))File.Copy(ProfilePath,file,overwrite:false);
+                string text=File.ReadAllText(ProfilePath+".prev");
+                if(!current.Revision.EndsWith("."+AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(text)),StringComparison.Ordinal) ||
+                    !ValidProfile(JsonSerializer.Deserialize<PcProfile>(text,JsonOpts)))
+                    throw new InvalidDataException();
+                AtomicJsonStore.WriteText(ProfilePath,text);
+                if(!string.Equals(File.ReadAllText(ProfilePath),text,StringComparison.Ordinal))throw new IOException();
+                ProfileState="ready";
+                LastSaveError="";
+                return new {ok=true,message="Profile restored. Reopen UCC to refresh all services."};
+            }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+            {
+                return new {ok=false,message="Restore could not be verified. Check the files before retrying."};
+            }
+        }
     }
 
     public static bool IsPrivateLanIpv4(string? ip, bool excludeVirtualBoxHostOnly = true)
@@ -631,6 +714,8 @@ public static class PcProfileManager
 
         if (isolatedMode)
         {
+            if (string.IsNullOrWhiteSpace(p.SteamRoot))
+                p.SteamRoot = Path.Combine(p.GameToolsDir, "Steam");
             if (string.IsNullOrWhiteSpace(p.PrimaryGameVault))
                 p.PrimaryGameVault = Path.Combine(p.GameToolsDir, "Games");
             if (string.IsNullOrWhiteSpace(p.PrimaryFilmDir))

@@ -7,11 +7,17 @@ namespace UltimateControlCenter.Services;
 public sealed record AvGamePlan(string Mode,string Strategy,string Reason,int TargetFps,string Pacing,
     string Priority,string UnityArguments,bool Unity,string Gpu,bool Allowed);
 public sealed record AvSessionReading(string Key,string State,int Pid,string Display,string Power,string Priority,
-    string Pace,DateTime AtUtc);
+    string Pace,DateTime AtUtc,AvProfile? Settings=null,AvScreen? Screen=null,int ObservedCap=0,DateTime ImageStartUtc=default,string ActualPriority="");
 
 public static class GameSessionOptimizer
 {
     internal static volatile AvSessionReading? Last;
+    private static bool? InspectFlag(System.Text.Json.Nodes.JsonNode? value) =>
+        value is System.Text.Json.Nodes.JsonValue scalar && scalar.TryGetValue<bool>(out var result)?result:null;
+    internal static bool IsLegacy(System.Text.Json.Nodes.JsonObject? item) =>
+        InspectFlag(item?["avLegacy"]) ?? (item?["api"]?.ToString()?.ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9");
+    internal static bool IsCompetitive(System.Text.Json.Nodes.JsonObject? item) =>
+        InspectFlag(item?["avCompetitive"]) ?? (InspectFlag(item?["isEsports480"])==true);
     private static readonly Lock PolicyLock=new();
     private static DateTime _modified;
     private static UniversalAutoOptimizerConfig? _global;
@@ -44,24 +50,31 @@ public static class GameSessionOptimizer
     {
         if(p.UnityDisplay=="1080p")return (1920,1080);
         if(screen.Width>0 && screen.Height>0)return (screen.Width,screen.Height);
-        return screen.Mode=="FHD480"?(1920,1080):(3840,2160);
+        return (0,0);
     }
-    public static int SuggestedCap(int hz)=>hz switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(hz*.96))};
+    public static int SuggestedCap(int hz)=>SuggestedCap((double)hz);
+    public static int SuggestedCap(double refresh)
+    {
+        if(!double.IsFinite(refresh) || refresh is <2 or >1000)return 0;
+        int rounded=(int)Math.Round(refresh);
+        int safe=rounded switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(refresh*.96))};
+        return Math.Min((int)Math.Floor(refresh),safe);
+    }
     public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy)
     {
         if(!p.Valid())throw new InvalidDataException("Invalid game session settings.");
         bool allow=enabled && p.Session!="off";
         bool speed=allow && (p.Session=="responsive" || p.Session=="auto" && (competitive || p.Quality=="high_fps"));
         string strategy=!allow?"off":speed?"responsive":"balanced";
-        int hz=Math.Max(1,screen.Hz);
-        int target=p.TargetFps>0?Math.Min(hz,p.TargetFps):SuggestedCap(hz);
-        string pacing=!allow?"off":hookDisabled?"hook-disabled":!p.PaceSession?"keep":legacy && p.TargetFps==0?"legacy-keep":"existing-rtss";
+        double actual=screen.Refresh;
+        int target=p.TargetFps>0?Math.Min((int)Math.Floor(actual),p.TargetFps):legacy?0:SuggestedCap(actual);
+        string pacing=!allow?"off":hookDisabled?"hook-disabled":!p.PaceSession?"keep":legacy && p.TargetFps==0?"legacy-keep":target==0?"unknown-refresh":"existing-rtss";
         string args="";
         if(allow && unity && p.UnityDisplay!="keep")
         {
             var size=PixelSize(p,screen);
             args=p.UnityDisplay=="borderless"?"-screen-fullscreen 1 -window-mode borderless":
-                $"-screen-width {size.Width} -screen-height {size.Height}";
+                size.Width>0 && size.Height>0?$"-screen-width {size.Width} -screen-height {size.Height}":"";
         }
         string reason=!enabled?"excluded-or-disabled":!allow?"manual-off":speed?competitive?"competitive":"high-fps":
             legacy?"preserve-engine-timing":"steady-frame-times";
@@ -73,8 +86,18 @@ public static class GameSessionOptimizer
             || args.Contains("-window-mode",StringComparison.OrdinalIgnoreCase) || args.Contains("-popupwindow",StringComparison.OrdinalIgnoreCase))return args;
         return string.IsNullOrWhiteSpace(args)?plan.UnityArguments:args+" "+plan.UnityArguments;
     }
+    internal static bool DisplayEligible(AvScreen display,bool refresh=false) =>
+        HardwareAndTvService.DisplayHealth(display.Hz,HardwareAndTvService.DisplayDrivers(refresh))=="ready";
+    internal static AvProfile CheckedProfile(AvProfile profile,AvScreen display) =>
+        DisplayEligible(display)?CinemaAndSystemService.PowerPolicy(profile,
+            System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus==System.Windows.Forms.PowerLineStatus.Offline)
+            :profile with {Session="off",Gpu="keep",PaceSession=false};
+    internal static AvProfile ProcessPolicy(AvProfile saved,string file,int pid) =>
+        saved.Session!="off" && GameCapProfiles.OverrideFor(file,pid) is int temporary ?
+            saved with {PaceSession=true,TargetFps=temporary}:saved;
+
     internal static AvProfile Settings(string file,AvScreen display)
-        =>CinemaAndSystemService.ActiveGameRules(file,display);
+        =>CheckedProfile(CinemaAndSystemService.ActiveGameRules(file,display),display);
     internal static string LaunchOptions(string file,string name,string args)
     {
         try
@@ -101,7 +124,7 @@ public static class GameSessionOptimizer
 // RTSS persists profile changes even when they are requested for one session.
 internal static class SessionCapRecovery
 {
-    internal sealed record Entry(string Exe,int Original,int Temporary);
+    internal sealed record Entry(string Exe,int Original,int Temporary,string FilePath="");
     internal static string Journal=>Path.Combine(ProcessRunner.GameToolsDir,"ControlCenter","av-recovery","session-cap.json");
     internal static bool Stage(string path,Entry item)
     {
@@ -110,7 +133,7 @@ internal static class SessionCapRecovery
         AtomicJsonStore.WriteJson(path,item,UccJson.Web);
         return JsonSerializer.Deserialize<Entry>(File.ReadAllText(path),UccJson.Web)==item;
     }
-    internal static bool Recover(string path,Func<string,int?> read,Func<string,int,int,bool> restore)
+    internal static bool Recover(string path,Func<string,int?> read,Func<string,int,int,bool> restore,Func<Entry,bool>? eligible=null)
     {
         try
         {
@@ -119,6 +142,7 @@ internal static class SessionCapRecovery
             if(prior==null || string.IsNullOrWhiteSpace(prior.Exe) || Path.GetFileName(prior.Exe)!=prior.Exe
                 || !prior.Exe.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) || prior.Original is <1 or >1000
                 || prior.Temporary<1 || prior.Temporary>=prior.Original)return false;
+            if(eligible!=null && !eligible(prior))return false;
             var current=read(prior.Exe);
             if(current==null)return false;
             if(current==prior.Temporary && (!restore(prior.Exe,prior.Original,prior.Temporary) ||
@@ -131,7 +155,9 @@ internal static class SessionCapRecovery
     }
     internal static bool Recover()=>Recover(Journal,
         exe=>GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(exe,out int value)?value:null,
-        (exe,value,expected)=>GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,value,false,expected));
+        (exe,value,expected)=>GameMetricsOverlayService.TryApplyRtssFramerateLimitDirect(exe,value,false,expected),
+        entry=>entry.FilePath=="" ? GameCapProfiles.Count(entry.Exe)==1 :
+            entry.Exe.Equals(Path.GetFileName(entry.FilePath),StringComparison.OrdinalIgnoreCase) && GameCapProfiles.Unique(entry.FilePath));
 }
 
 // One lease per foreground process. On focus loss, restore only settings which are still ours.
@@ -149,8 +175,10 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     private Process? _process;
     private string _file="",_key="",_display="";
     private AvGamePlan? _plan;
+    private AvProfile? _settings;
+    private AvScreen? _screen;
     private bool _speed,_priority;
-    private int _cap;
+    private int _cap,_observed;
     private long _retryAfter;
     private bool _restored=SessionCapRecovery.Recover();
     private void TryRecover()
@@ -173,13 +201,32 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             if(!allow || pid<=0 || !Path.IsPathFullyQualified(file) || !GameSessionOptimizer.Allowed(name,file))
             {Release();return;}
             TryRecover();
-            var display=CinemaAndSystemService.ScreenNow();
-            var settings=GameSessionOptimizer.Settings(file,display);
+            var display=CinemaAndSystemService.ProcessScreen(pid);
+            var drivers=HardwareAndTvService.DisplayDrivers();
+            if(drivers.Any(d=>d.Code>0 && d.Code!=22))
+            {
+                GameIncident.ObserveFault(file,drivers);
+                Release();
+                return;
+            }
+            if(GameIncident.For(file)!=null){Release();return;}
+            var settings=GameSessionOptimizer.ProcessPolicy(GameSessionOptimizer.Settings(file,display),file,pid);
             var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(Path.GetFileName(file));
             var plan=GameSessionOptimizer.Build(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy);
             if(!plan.Allowed){Release();return;}
-            if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan &&
-               (_retryAfter==0 || Environment.TickCount64<_retryAfter))return;
+            if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan && _screen==display && _settings==settings &&
+               (_retryAfter==0 || Environment.TickCount64<_retryAfter))
+            {
+                if(GameSessionOptimizer.Last is {State:"foreground"} last && last.Pid==pid && last.Key==_key)
+                {
+                    bool high=ReadPower(_process,out var live) && (live.ControlMask&Speed)!=0 && (live.StateMask&Speed)==0;
+                    bool priorityOk=_process.PriorityClass.ToString()==last.ActualPriority;
+                    bool capOk=_observed<=0 || GameCapProfiles.Active(file,pid,_observed);
+                    GameSessionOptimizer.Last=last with {AtUtc=DateTime.UtcNow,Power=high?last.Power:"not-verified",
+                        Priority=priorityOk?last.Priority:"changed",Pace=capOk?last.Pace:"unverified-cap",ObservedCap=capOk?_observed:0};
+                }
+                return;
+            }
             Release();
             _file=file;
             _key=CinemaAndSystemService.AvKey("game",file);
@@ -188,6 +235,8 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             var process=_process;
             if(!string.Equals(process.MainModule?.FileName,file,StringComparison.OrdinalIgnoreCase)){Release();return;}
             _plan=plan;
+            _settings=settings;
+            _screen=display;
             _retryAfter=0;
             string power="unavailable",priority="unchanged",pace=plan.Pacing;
             if(ReadPower(process,out _before))
@@ -206,6 +255,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                 _priority=true;
                 priority=process.PriorityClass.ToString();
             }
+            if(pace=="existing-rtss" && !GameCapProfiles.Unshared(file,pid))pace="shared-or-unknown-profile";
             if(pace=="existing-rtss")
             {
                 pace=_restored?"no-eligible-profile":"pending-cap-recovery";
@@ -215,9 +265,10 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                 {
                     int cap=Math.Min(old,plan.TargetFps);
                     pace="kept-existing";
+                    _observed=cap;
                     if(cap!=old)
                     {
-                        if(SessionCapRecovery.Stage(SessionCapRecovery.Journal,new(exe,old,cap)))
+                        if(SessionCapRecovery.Stage(SessionCapRecovery.Journal,new(exe,old,cap,file)))
                         {
                             _cap=cap;
                             _restored=false;
@@ -227,8 +278,14 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                     }
                 }
             }
-            if(pace is "no-eligible-profile" or "unverified-cap" or "pending-cap-recovery")_retryAfter=Environment.TickCount64+15000;
-            GameSessionOptimizer.Last=new(_key,"foreground",pid,_display,power,priority,pace,DateTime.UtcNow);
+            if(pace is "keep" or "legacy-keep" && hook==true && GameCapProfiles.Unshared(file,pid) &&
+                ActiveProcessSnapshotService.IsProcessRunning("RTSS") &&
+                GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(Path.GetFileName(file),out int present) &&
+                present is >0 and <=1000)_observed=present;
+            if(_observed>0 && !GameCapProfiles.Active(file,pid,_observed))pace="unverified-cap";
+            if(pace is "no-eligible-profile" or "pending-cap-recovery" or "shared-or-unknown-profile")_retryAfter=Environment.TickCount64+15000;
+            GameSessionOptimizer.Last=new(_key,"foreground",pid,_display,power,priority,pace,DateTime.UtcNow,settings,display,
+                pace=="unverified-cap"?0:_observed,process.StartTime.ToUniversalTime(),process.PriorityClass.ToString());
             runner.Log("AV",$"{name} • {_display} • {plan.Strategy} • QoS {power} • priority {priority} • pacing {pace}");
         }
         catch(Exception ex)
@@ -270,7 +327,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
         GameSessionOptimizer.Last=new(_key,ok?"released":"check-restore",p.Id,_display,"released","released",
             ok?"released":"check-settings",DateTime.UtcNow);
         if(!ok)runner.Log("AV","Session cleanup could not be verified. Check the original profile.");
-        p.Dispose();_process=null;_cap=0;_speed=false;_priority=false;_plan=null;
+        p.Dispose();_process=null;_cap=_observed=0;_speed=false;_priority=false;_plan=null;_settings=null;_screen=null;
     }
     public void Dispose()=>Release();
 }

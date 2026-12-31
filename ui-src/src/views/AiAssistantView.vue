@@ -102,8 +102,7 @@ async function saveVoicePrefs(patch) {
   if ('autoSpeakAiChatReplies' in patch) autoSpeakReplies.value = !!patch.autoSpeakAiChatReplies;
   if ('autoStopMicOnSilence' in patch) autoStopSilence.value = !!patch.autoStopMicOnSilence;
   try {
-    const baseCfg = voiceStatus.value?.config || {};
-    const r = await api('/api/ecosystem/remote-voice/config', { ...baseCfg, ...patch });
+    const r = await api('/api/ecosystem/remote-voice/config', patch);
     if (r?.ok) voiceStatus.value = r;
   } catch {}
 }

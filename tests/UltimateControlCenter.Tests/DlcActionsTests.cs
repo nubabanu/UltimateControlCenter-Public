@@ -23,6 +23,33 @@ public sealed class DlcActionsTests : IDisposable
         _service = new DlcAndIntegrityService(new ProcessRunner(), _root) { DispatchOverride = _sent.Add };
     }
     [Fact]
+    public void ReviewedBatchCarriesInstallationAndNeverClaimsInstalled()
+    {
+        string selected = Path.Combine(_root, "second", "steamapps", "common", "Example");
+        string manifest = "\"appid\" \"42\" \"installdir\" \"Example\"";
+        Assert.False(DlcAndIntegrityService.MatchesSteamManifest(Path.Combine(_root, "first"), manifest, "42", selected));
+        Assert.True(DlcAndIntegrityService.MatchesSteamManifest(Path.Combine(_root, "second"), manifest, "42", selected));
+        var entry = new DlcAndIntegrityService.SteamRequest("100", "42", selected);
+        var reply = Json(_service.RequestFreeListings([entry]));
+        var delivery = reply.GetProperty("results")[0];
+        Assert.Equal("42", delivery.GetProperty("Parent").GetString());
+        Assert.Equal(selected, delivery.GetProperty("GameDir").GetString());
+        Assert.Equal("Requested", delivery.GetProperty("State").GetString());
+        Assert.Contains("unverified", delivery.GetProperty("Detail").GetString());
+        Assert.False(Ok(Json(_service.CheckDelivery("42","100"))));
+    }
+
+    [Fact]
+    public void MetadataPagesIncludeListing121()
+    {
+        var ids = Enumerable.Range(1,121).Select(i=>i.ToString()).ToList();
+        Assert.Equal("1", DlcAndIntegrityService.MetadataPage(ids,0,40).First());
+        Assert.Equal("41", DlcAndIntegrityService.MetadataPage(ids,40,40).First());
+        Assert.Equal("121", Assert.Single(DlcAndIntegrityService.MetadataPage(ids,120,40)));
+        Assert.Equal("121", Assert.Single(DlcAndIntegrityService.MetadataPage(ids,120,120)));
+    }
+
+    [Fact]
     public void StoreOnlyPolicyBlocksIndividualAndBatchRequests()
     {
         _service.DlcPolicy(true);

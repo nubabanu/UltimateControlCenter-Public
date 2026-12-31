@@ -43,7 +43,8 @@ public static class EcosystemHubEndpoints
             string? dlUrl = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("downloadUrl", out var d) ? d.GetString() : null;
             string? sha = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("expectedSha256", out var s) ? s.GetString() : null;
             bool dry = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("dryRunOnly", out var dr) && dr.ValueKind == JsonValueKind.True;
-            return MaintenanceCenter.InstallerResponse(response, await svc.ApplyStagedUpdateAsync(zipPath, dlUrl, sha, dry, ct));
+            string? offerId = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("offerId", out var o) ? o.GetString() : null;
+            return MaintenanceCenter.InstallerResponse(response, await svc.ApplyStagedUpdateAsync(zipPath, dlUrl, sha, dry, ct, offerId));
         });
 
         app.MapPost("/api/ecosystem/updater/rollback", (HttpResponse response, SentryTelemetryAndUpdaterService svc) =>

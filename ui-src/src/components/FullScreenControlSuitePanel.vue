@@ -11,7 +11,7 @@ const monitors = ref([]);
 const nightLight = ref({ active: false, scheduleEnabled: false, startHour: 21, startMin: 0, endHour: 7, endMin: 0, strengthPct: 32 });
 const gpuColor = ref({ supported: false, monitorName: '', brightness: 0, contrast: 100, saturation: 100, hue: 0, colorTemp: 6500 });
 const oledCare = ref({ supported: false, registers: {} });
-const powerAndVrr = ref({ vrrEnabled: true, sleepMinutes: 0, currentWallpaper: '', isOledBlackWallpaper: false, canRestoreWallpaper: false });
+const powerAndVrr = ref({ vrrEnabled: null, sleepMinutes: 0, currentWallpaper: '', isOledBlackWallpaper: false, canRestoreWallpaper: false });
 
 async function refresh(includeDdc = true) {
   loading.value = true;
@@ -71,7 +71,8 @@ async function applySdrWhite(m) {
   busy.value = true;
   try {
     const r = await api('/api/display/full/sdr-white', { gdiName: m.gdiName, nits: Number(m.draftSdrNits) });
-    notify(r?.message || 'Updated SDR Content Brightness.', !r?.ok);
+    notify(r?.message || 'Check Windows SDR white level.', !r?.ok);
+    await refresh(false);
   } finally {
     busy.value = false;
   }
@@ -82,7 +83,7 @@ async function applyAcm(m, enabled) {
   try {
     const r = await api('/api/display/full/acm', { gdiName: m.gdiName, enabled });
     notify(r?.message || 'Updated Windows ACM.', !r?.ok);
-    if (r?.ok) m.acmEnabled = enabled;
+    await refresh(false);
   } finally {
     busy.value = false;
   }
@@ -159,7 +160,7 @@ async function setVrr(enabled) {
   try {
     const r = await api('/api/display/full/vrr', { enabled });
     notify(r?.message || 'Updated Global VRR.', !r?.ok);
-    if (r?.ok) powerAndVrr.value.vrrEnabled = enabled;
+    await refresh(false);
   } finally {
     busy.value = false;
   }
@@ -210,10 +211,10 @@ onMounted(() => refresh(true));
           <div>
             <strong>{{ m.friendlyName }}</strong>
             <span class="badge badge-cyan" style="margin-left:6px;">{{ m.gdiName }} • {{ m.width }}×{{ m.height }} @ {{ m.hz }} Hz</span>
-            <span class="badge" :class="m.hdrEnabled ? 'badge-emerald' : 'badge-amber'" style="margin-left:6px;">{{ m.hdrEnabled ? 'HDR ON' : 'SDR' }}</span>
+            <span class="badge" :class="m.hdrEnabled ? 'badge-emerald' : 'badge-amber'" style="margin-left:6px;">{{ m.hdrEnabled==null ? 'Color mode unknown' : m.hdrEnabled ? 'HDR active' : m.wideActive ? 'Wide color active' : 'SDR' }}</span>
           </div>
           <label v-if="m.acmSupported" style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer;">
-            <span>Auto Color Mgmt (ACM)</span>
+            <span>Windows wide color preference</span>
             <input type="checkbox" :checked="m.acmEnabled" :disabled="busy" @change="applyAcm(m, $event.target.checked)" />
           </label>
         </div>
@@ -245,9 +246,10 @@ onMounted(() => refresh(true));
           <button class="btn btn-sm btn-teal" :disabled="busy" @click="applyDpi(m)">Apply Scale</button>
         </div>
 
-        <div v-if="m.hdrSupported" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+        <div v-if="m.hdrPreference!=null && m.hdrEnabled!==m.hdrPreference" class="setting-hint">The Windows HDR preference differs from the active mode. Refresh after changing displays.</div>
+        <div v-if="m.hdrEnabled" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
           <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:8px;flex:1;min-width:260px;">
-            <span>SDR Content Brightness (HDR): <strong>{{ m.draftSdrNits }} nits</strong></span>
+            <span>SDR content white · Windows {{ m.sdrWhiteNits == null ? 'unavailable' : m.sdrWhiteNits + ' nits' }} · target <strong>{{ m.draftSdrNits }} nits</strong></span>
             <input type="range" min="80" max="480" step="20" v-model.number="m.draftSdrNits" style="flex:1;max-width:220px;" />
           </label>
           <button class="btn btn-sm btn-emerald" :disabled="busy" @click="applySdrWhite(m)">Apply SDR Nits</button>
@@ -327,8 +329,8 @@ onMounted(() => refresh(true));
       <div style="padding:10px;border-radius:8px;background:var(--surface-row);display:flex;flex-direction:column;gap:8px;">
         <div class="setting-row">
           <div>
-            <div class="setting-label">Global Windows VRR / FreeSync Optimization (Games)</div>
-            <div class="setting-hint">Media players (mpv, VLC, MPC-HC64, Kodi) stay opted out so movies stay locked at native Hz with zero flicker</div>
+            <div class="setting-label">Windows VRR preference · {{ powerAndVrr.vrrEnabled == null ? 'Unconfirmed' : powerAndVrr.vrrEnabled ? 'On' : 'Off' }}</div>
+            <div class="setting-hint">Applies to supported games. Use the monitor or TV menu to confirm active VRR. Compare fixed refresh if dark scenes flicker.</div>
           </div>
           <label class="switch"><input type="checkbox" :checked="powerAndVrr.vrrEnabled" :disabled="busy" @change="setVrr($event.target.checked)" /><span class="slider-tog"></span></label>
         </div>

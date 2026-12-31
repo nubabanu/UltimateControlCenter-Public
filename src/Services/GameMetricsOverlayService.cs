@@ -142,6 +142,10 @@ public sealed class OverlayLiveSnapshot
     public string ActiveApi { get; set; } = "";
     public string GpuProfile { get; set; } = "";
     public string DisplayLabel { get; set; } = "";
+    internal FrameReading Reading {get;set;}
+    public string FrameSource {get;set;} = "";
+    public long MeasurementTick {get;set;}
+    public double MeasuredFps {get;set;}
     public int SessionFrames { get; set; }
     public double SessionSec { get; set; }
     public double LiveFps { get; set; }
@@ -266,6 +270,7 @@ public sealed class GameMetricsOverlayService : IDisposable
     private string _sessApi = "";
     private DateTime _sessStartUtc = DateTime.MinValue;
     private uint _lastRtssBufPos;
+    internal readonly FrameTrial Trial=new();
     private readonly List<double> _frameTimesMs = new(18000);
     private readonly Queue<double> _sparklineMs = new(128);
     private double _peakCpuT, _peakGpuT, _peakGpuHs, _peakGpuMem;
@@ -1141,7 +1146,7 @@ public sealed class GameMetricsOverlayService : IDisposable
     {
         if (ms == null || ms.Count == 0) return (0, 0, 0, 0);
         var asc = ms.OrderBy(x => x).ToList();
-        double Pick(double q) => Math.Round(asc[Math.Clamp((int)Math.Floor((asc.Count - 1) * q), 0, asc.Count - 1)], 2);
+        double Pick(double q) => Math.Round(asc[Math.Clamp((int)Math.Ceiling(asc.Count * q)-1, 0, asc.Count - 1)], 2);
         return (Pick(0.50), Pick(0.95), Pick(0.99), Pick(0.999));
     }
 
@@ -1563,6 +1568,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 _pmDetectedApi = "";
                 _pmPendingFramesMs.Clear();
                 _pmRollingWindowMs.Clear();
+                _pmRollingGpuBusyMs.Clear();
 
                 _ = Task.Run(() => ReadPresentMonStdoutLoopAsync(proc, gamePid));
                 _ = Task.Run(async () =>
@@ -1580,6 +1586,7 @@ public sealed class GameMetricsOverlayService : IDisposable
     private async Task ReadPresentMonStdoutLoopAsync(Process proc, int expectedPid)
     {
         int frameTimeCol = -1;
+        int pidColumn = -1;
         int gpuBusyCol = -1;
         int runtimeCol = -1;
         try
@@ -1595,9 +1602,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                 {
                     for (int i = 0; i < cols.Length; i++)
                     {
-                        string h = cols[i].Trim();
-                        if (h.Equals("FrameTime", StringComparison.OrdinalIgnoreCase)
-                            || h.Equals("MsBetweenPresents", StringComparison.OrdinalIgnoreCase))
+                        string h = cols[i].Trim().Trim('"');
+                        if(h.Equals("ProcessID",StringComparison.OrdinalIgnoreCase))
+                            pidColumn=i;
+                        else if(h.Equals("MsBetweenPresents", StringComparison.OrdinalIgnoreCase) ||
+                            frameTimeCol<0 && h.Equals("FrameTime",StringComparison.OrdinalIgnoreCase))
                         {
                             frameTimeCol = i;
                         }
@@ -1615,10 +1624,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     continue;
                 }
 
-                if (frameTimeCol >= cols.Length) continue;
-                if (!double.TryParse(cols[frameTimeCol].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double ftMs))
-                    continue;
-                if (ftMs <= 0.2 || ftMs >= 2000.0) continue;
+                if(!FrameTrial.ParseFrame(cols,pidColumn,frameTimeCol,expectedPid,out double ftMs))continue;
 
                 double gpuBusyMs = 0;
                 if (gpuBusyCol >= 0 && gpuBusyCol < cols.Length)
@@ -1636,11 +1642,11 @@ public sealed class GameMetricsOverlayService : IDisposable
 
                 lock (_pmLock)
                 {
-                    if (_presentMonTargetPid != expectedPid) break;
+                    if (_presentMonTargetPid != expectedPid || !ReferenceEquals(_presentMonProc,proc)) break;
                     _pmFramesObserved++;
                     if (!string.IsNullOrEmpty(apiPretty)) _pmDetectedApi = apiPretty;
                     _pmPendingFramesMs.Enqueue(ftMs);
-                    while (_pmPendingFramesMs.Count > 256) _pmPendingFramesMs.Dequeue();
+                    while (_pmPendingFramesMs.Count > 8192) _pmPendingFramesMs.Dequeue();
                     _pmRollingWindowMs.Enqueue(ftMs);
                     while (_pmRollingWindowMs.Count > 240) _pmRollingWindowMs.Dequeue();
                     if (gpuBusyMs > 0 && gpuBusyMs < 2000.0)
@@ -1661,7 +1667,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         string api;
         lock (_pmLock)
         {
-            if (_presentMonTargetPid != gamePid || _pmRollingWindowMs.Count == 0)
+            if (_presentMonTargetPid != gamePid || _pmPendingFramesMs.Count == 0 || _pmRollingWindowMs.Count == 0)
                 return (false, 0, 0, 0, 0, "", drained);
 
             while (_pmPendingFramesMs.Count > 0)
@@ -1702,6 +1708,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         _presentMonTargetPid = 0;
         _pmPendingFramesMs.Clear();
         _pmRollingWindowMs.Clear();
+        _pmRollingGpuBusyMs.Clear();
         _pmDetectedApi = "";
         if (proc != null)
         {
@@ -1723,7 +1730,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 enabled = _cfg.Enabled;
                 rtssMirror = _cfg.RtssMirror;
                 autoRec = _cfg.AutoRecordGames;
-                delayMs = enabled ? _cfg.PollMs : 1500;
+                delayMs = Trial.Armed?200:enabled ? _cfg.PollMs : 1500;
             }
 
             try
@@ -1748,7 +1755,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                         activePid = fg.pid;
                         activeExe = fg.exeName;
                         activeApi = "Win32/3D";
-                        if (!rtss.ok)
+                        if (!rtss.ok || Trial.Armed)
                         {
                             EnsurePresentMonSampler(activePid);
                             var pm = DrainPresentMonSample(activePid);
@@ -1779,6 +1786,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                 }
 
                 bool isGame = activePid > 0 && IsGameExe(activeExe);
+                var measurement=Trial.Observe(isGame?activePid:0,isRtssGame?"RTSS":"PresentMon",
+                    Environment.TickCount64,rtss.begin,rtss.end,rtss.dwFrames,activeNewFrames);
                 bool shouldSampleHw = enabled || isGame;
 
                 if (shouldSampleHw && (DateTime.UtcNow - _lastHwReadUtc).TotalMilliseconds >= 900)
@@ -1858,14 +1867,6 @@ public sealed class GameMetricsOverlayService : IDisposable
                             }
                         }
                     }
-                    else if (activeFrameMs > 0.3 && activeFrameMs < 2000)
-                    {
-                        _frameTimesMs.Add(activeFrameMs);
-                        if (activeFrameMs > curSpikeThresh) { _totalLiveStutters++; if (elapsedSessSec <= 60.0) _earlyStutters++; }
-                        if (_frameTimesMs.Count > 18000) _frameTimesMs.RemoveAt(0);
-                        _sparklineMs.Enqueue(activeFrameMs);
-                        while (_sparklineMs.Count > 120) _sparklineMs.Dequeue();
-                    }
 
                     // Always record GPU thermals/power/utilization & CPU utilization from merged Native ADL2/NVML + HWiNFO64 SM2
                     _peakGpuT = Math.Max(_peakGpuT, gpuTempEff ?? 0);
@@ -1897,7 +1898,7 @@ public sealed class GameMetricsOverlayService : IDisposable
 
                 double dur = _sessStartUtc > DateTime.MinValue ? (DateTime.UtcNow - _sessStartUtc).TotalSeconds : 0;
                 var m = ComputeMetrics(_frameTimesMs, dur);
-                double liveFps = isGame ? (activeLiveFps > 0 ? Math.Round(activeLiveFps, 0) : (m.avgFps > 0 ? Math.Round(m.avgFps, 0) : 0)) : 0;
+                double liveFps = isGame && activeLiveFps > 0 ? Math.Round(activeLiveFps, 0) : 0;
                 double liveFrameMs = isGame && activeFrameMs > 0 && activeFrameMs < 2000 ? Math.Round(activeFrameMs, 1) : 0;
 
                 // Evaluate real-time in-game safety & stutter alerts (quiet HUD banner + optional soft beep, 30s cooldown)
@@ -1951,6 +1952,10 @@ public sealed class GameMetricsOverlayService : IDisposable
                     ActiveApi = isGame ? activeApi : "",
                     GpuProfile = _cachedGpuProfile,
                     DisplayLabel = _cachedDisplay,
+                    Reading = measurement,
+                    FrameSource = measurement.Source??"",
+                    MeasurementTick = measurement.At,
+                    MeasuredFps = measurement.Fps,
                     SessionFrames = _frameTimesMs.Count,
                     SessionSec = Math.Round(dur, 0),
                     LiveFps = liveFps,
@@ -2193,30 +2198,33 @@ public sealed class GameMetricsOverlayService : IDisposable
         catch { _hwCache = default; }
     }
 
-    private (bool ok, int pid, string exeName, string api, double liveFps, double frameTimeMs, double low1, double low01, uint dwFrames, uint bufPos, List<double> newFrameTimesMs) ReadRtssForeground()
+    private (bool ok, int pid, string exeName, string api, double liveFps, double frameTimeMs, double low1, double low01, uint dwFrames, uint bufPos, uint begin, uint end, List<double> newFrameTimesMs) ReadRtssForeground()
     {
         var list = new List<double>();
         IntPtr hMap = OpenFileMappingW(FILE_MAP_READ, false, "RTSSSharedMemoryV2");
-        if (hMap == IntPtr.Zero) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, list);
+        if (hMap == IntPtr.Zero) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, list);
         IntPtr p = IntPtr.Zero;
         try
         {
             p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, UIntPtr.Zero);
-            if (p == IntPtr.Zero) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, list);
+            if (p == IntPtr.Zero) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, list);
             uint sig = (uint)Marshal.ReadInt32(p, 0);
-            if (sig != RTSS_SIG) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, list);
+            if (sig != RTSS_SIG) return (false, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, list);
 
             int appEntrySz = Marshal.ReadInt32(p, 8);
             int appArrOff = Marshal.ReadInt32(p, 12);
             int appArrLen = Marshal.ReadInt32(p, 16);
+            if(appEntrySz<5024 || appArrOff<=0 || appArrLen is <=0 or >4096)
+                return (true,0,"","",0,0,0,0,0,0,0,0,list);
             int fgIdx = Marshal.ReadInt32(p, 64);
+            GetWindowThreadProcessId(GetForegroundWindow(),out uint foregroundPid);
             uint nowTick = unchecked((uint)Environment.TickCount);
 
             bool IsActiveGameSlot(int o, out uint slotAgeMs)
             {
                 slotAgeMs = uint.MaxValue;
                 int pid0 = Marshal.ReadInt32(p, o);
-                if (pid0 <= 0) return false;
+                if (pid0 <= 0 || pid0!=foregroundPid) return false;
                 uint f0 = (uint)Marshal.ReadInt32(p, o + 264);
                 if ((f0 & 0xFFFF) == 0) return false;
                 uint ft0 = (uint)Marshal.ReadInt32(p, o + 280);
@@ -2225,7 +2233,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 uint rawAge = unchecked(nowTick - t10);
                 // Allow slight skew between timeGetTime() and GetTickCount()
                 uint age = rawAge > 0xFFFF0000u ? 0u : rawAge;
-                if (age > 6000u) return false;
+                if (age > 2500u) return false;
 
                 byte[] nb = new byte[260];
                 Marshal.Copy(IntPtr.Add(p, o + 4), nb, 0, 260);
@@ -2257,7 +2265,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     }
                 }
             }
-            if (chosenOff < 0) return (true, 0, "", "", 0, 0, 0, 0, 0, 0, list);
+            if (chosenOff < 0) return (true, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, list);
 
             int pid = Marshal.ReadInt32(p, chosenOff);
             byte[] nameBytes = new byte[260];
@@ -2284,7 +2292,6 @@ public sealed class GameMetricsOverlayService : IDisposable
             if (pid == _sessPid && bufPos != _lastRtssBufPos && bufPos < 1024 && _lastRtssBufPos < 1024)
             {
                 int delta = (int)((bufPos - _lastRtssBufPos + 1024) % 1024);
-                delta = Math.Min(delta, 128);
                 for (int k = delta; k >= 1; k--)
                 {
                     int idx = (int)((bufPos - k + 1024) % 1024);
@@ -2292,9 +2299,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                     if (sampleUs > 300 && sampleUs < 2_000_000) list.Add(sampleUs / 1000.0);
                 }
             }
-            return (true, pid, exeName, DecodeApi(flags), fps, ftMs, low1, low01, frames, bufPos, list);
+            if(Marshal.ReadInt32(p,chosenOff)!=pid || (uint)Marshal.ReadInt32(p,chosenOff+272)!=t1)
+                return (true,0,"","",0,0,0,0,0,0,0,0,[]);
+            return (true, pid, exeName, DecodeApi(flags), fps, ftMs, low1, low01, frames, bufPos, t0, t1, list);
         }
-        catch { return (false, 0, "", "", 0, 0, 0, 0, 0, 0, list); }
+        catch { return (false, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, list); }
         finally
         {
             if (p != IntPtr.Zero) UnmapViewOfFile(p);
@@ -2863,11 +2872,12 @@ public sealed class GameMetricsOverlayService : IDisposable
 
                 // Verify persistence via fresh LoadProfile + GetProfileProperty so read-only Program Files ACLs report accurately
                 hooks.LoadProfile(profile);
-                if (hooks.GetProfileProperty("FramerateLimit", out int readBack, sizeof(int)) != 0 && readBack == targetLimit)
+                if (hooks.GetProfileProperty("FramerateLimit", out int readBack, sizeof(int)) != 0 && readBack == targetLimit &&
+                    hooks.GetProfileProperty("FramerateLimitDenominator",out int actualDenominator,sizeof(int))!=0 && actualDenominator==1)
                     return true;
 
                 // Even if disk profile ACL prevented writing .cfg, check if Global/active hook state accepted setOk while RTSS is live
-                return string.IsNullOrEmpty(profile) && ActiveProcessSnapshotService.IsProcessRunning("RTSS");
+                return false;
             }
             catch
             {
@@ -2978,12 +2988,6 @@ public sealed class GameMetricsOverlayService : IDisposable
                 int val = enableHook ? 1 : 0;
                 hooks.LoadProfile(profile);
                 if (hooks.SetProfileProperty("EnableHooking", ref val, sizeof(int)) == 0) return false;
-                _ = hooks.SetProfileProperty("EnableOSD", ref val, sizeof(int));
-                if (!enableHook)
-                {
-                    int zero = 0;
-                    _ = hooks.SetProfileProperty("FramerateLimit", ref zero, sizeof(int));
-                }
                 hooks.SaveProfile(profile);
                 hooks.UpdateProfiles();
                 return ReadRtssProfileHookEnabled(profile) == enableHook;
@@ -3003,7 +3007,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                 var hooks = TryGetRtssHooksBindingsLocked();
                 if (hooks == null) return false;
                 hooks.LoadProfile(profile);
-                return hooks.GetProfileProperty("FramerateLimit", out fpsLimit, sizeof(int)) != 0;
+                return hooks.GetProfileProperty("FramerateLimitDenominator",out int denominator,sizeof(int))!=0 && denominator==1
+                    && hooks.GetProfileProperty("FramerateLimit", out fpsLimit, sizeof(int)) != 0;
             }
             catch
             {

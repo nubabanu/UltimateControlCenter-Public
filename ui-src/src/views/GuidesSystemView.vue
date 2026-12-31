@@ -180,10 +180,20 @@ async function loadPcProfile() {
   try {
     const r = await api('/api/system/profile');
     if (r?.ok && r.profile) {
-      pcProfileMeta.value = { profilePath: r.profilePath || '', isolatedMode: !!r.isolatedMode };
+      pcProfileMeta.value = { profilePath: r.profilePath || '', isolatedMode: !!r.isolatedMode, readOnly: !!r.readOnly, profileState: r.profileState, warning: r.warning };
       pcProfile.value = { ...r.profile };
     }
   } catch {}
+}
+
+async function restoreProfile() {
+  if (!(await askConfirm('Restore the last readable PC profile? UCC will preserve the damaged file alongside it.', 'Restore PC profile'))) return;
+  profileBusy.value = true;
+  try {
+    const r = await api('/api/system/profile/restore-backup', {});
+    notify(r?.message || 'Check the backup file.', !r?.ok);
+    await loadPcProfile();
+  } finally { profileBusy.value = false; }
 }
 
 async function savePcProfile() {
@@ -275,15 +285,19 @@ onMounted(() => {
           <span>Portable Machine Profile (<code>pc-profile.json</code>)</span>
           <div class="btn-row">
             <span class="badge badge-cyan">{{ pcProfile.machineName }}</span>
-            <button class="btn btn-sm btn-cyan" :disabled="profileBusy" @click="autodetectPcProfile">
+            <button class="btn btn-sm btn-cyan" :disabled="profileBusy || pcProfileMeta.readOnly" @click="autodetectPcProfile">
               {{ profileBusy ? '...' : 'Re-Auto-Detect' }}
             </button>
-            <button class="btn btn-sm btn-emerald" :disabled="profileBusy" @click="savePcProfile">
+            <button class="btn btn-sm btn-emerald" :disabled="profileBusy || pcProfileMeta.readOnly" @click="savePcProfile">
               Save Profile
             </button>
           </div>
         </div>
         <div class="card-sub">
+          <div v-if="pcProfileMeta.readOnly || pcProfileMeta.warning" role="alert" style="color:var(--amber);margin:8px 0">
+            {{ pcProfileMeta.warning || (pcProfileMeta.profileState === 'backup' ? 'Using the last readable backup. The original profile is untouched.' : 'The PC profile is unreadable. Saving is paused to protect your original file.') }}
+            <button v-if="pcProfileMeta.profileState === 'backup'" class="btn btn-sm" :disabled="profileBusy" @click="restoreProfile">Review restore</button>
+          </div>
           Hardware vaults, Steam ID &amp; LG TV network discovery stored in <code>{{ pcProfileMeta.profilePath }}</code> so the app runs cleanly on any Windows PC without hardcoded paths.
         </div>
         <div class="grid-2" style="margin-bottom:0;">

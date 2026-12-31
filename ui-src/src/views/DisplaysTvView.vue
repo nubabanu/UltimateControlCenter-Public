@@ -782,7 +782,7 @@ async function overlayUpdate(target, extra = {}) {
         <div class="setting-row">
           <div>
             <div class="setting-label">OLED Uniform Brightness (Anti-ABL Steady Desktop)</div>
-            <div class="setting-hint">ON = steady white windows on Desktop • OFF = full 1,300-nit HDR punch</div>
+            <div class="setting-hint">Uniform brightness reduces changes in large white areas and can limit peaks. Check the selected picture mode and use your measured calibration.</div>
           </div>
           <label class="switch"><input type="checkbox" :checked="ddc.OledUniformBrightness === 1" @change="setOledReg('OledUniformBrightness', $event.target.checked ? 1 : 0)" /><span class="slider-tog"></span></label>
         </div>

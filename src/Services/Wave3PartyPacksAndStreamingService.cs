@@ -122,6 +122,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         _runner = runner;
         _cloudParty = cloudParty;
         _friendsParty = friendsParty;
+        _friendsParty.SharingStopped += RequestStreamStop;
         _tasteSpace = tasteSpace;
         _ccDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
         Directory.CreateDirectory(_ccDir);
@@ -144,7 +145,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         try
         {
             if (_privateEngine != null) return _privateEngine;
-            using (var probe = new TcpListener(IPAddress.Any, 0))
+            using (var probe = new TcpListener(IPAddress.Loopback, 0))
             {
                 probe.Start();
                 _privateListenPort = ((IPEndPoint)probe.LocalEndpoint).Port;
@@ -159,8 +160,8 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
                 {
                     ["ipv4"] = new IPEndPoint(IPAddress.Any, _privateListenPort)
                 },
-                AllowPortForwarding = true,
-                AllowLocalPeerDiscovery = true,
+                AllowPortForwarding = false,
+                AllowLocalPeerDiscovery = false,
                 AutoSaveLoadDhtCache = false,
                 AutoSaveLoadFastResume = true,
                 MaximumConnections = 80,
@@ -262,10 +263,81 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         return eps;
     }
 
-    public async Task<object> HostPrivateSequentialWatchStreamAsync(string filePath, string? title = null, bool autoLaunchMpv = true, CancellationToken ct = default)
+    private readonly SemaphoreSlim _streamChange = new(1,1);
+    private CancellationTokenSource? _inFlight;
+    private volatile bool _streamDisposed;
+
+    private void RequestStreamStop() => _ = StopStreamsAsync();
+    public async Task<object> StopStreamsAsync()
     {
+        try { Volatile.Read(ref _inFlight)?.Cancel(); } catch(ObjectDisposedException) { }
+        await _streamChange.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await CloseEngineAsync().ConfigureAwait(false);
+            return new {ok=true,message="Stopped stream transfers. Files kept."};
+        }
+        catch(Exception ex){return new {ok=false,message=ex.Message};}
+        finally{ _streamChange.Release(); }
+    }
+
+    private async Task CloseEngineAsync()
+    {
+        var publishing=Interlocked.Exchange(ref _swarmAnnounceCts,null);
+        publishing?.Cancel();
+        publishing?.Dispose();
+        _streamSessions.Clear();
+        var engine=_privateEngine;
+        if(engine==null)return;
+        foreach(var manager in engine.Torrents.ToArray())
+        {
+            try { await manager.StopAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch(Exception ex) { _runner.Log("Watch Party","Stream stop",ex.Message); }
+        }
+        engine.Dispose();
+        _privateEngine=null;
+        _privateListenPort=0;
+    }
+
+    private async Task<object> BeginStreamAsync(Func<CancellationToken,Task<object>> begin,CancellationToken ct)
+    {
+        if(PcProfileManager.LocalOnly || _streamDisposed)
+            return new {ok=false,message="Network streaming requires a desktop sharing session."};
+        if(!await _streamChange.WaitAsync(0,ct))
+            return new {ok=false,message="Another stream change is in progress."};
+        bool clean=false;
+        using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            if (_streamDisposed || _privateEngine!=null)
+                return new {ok=false,message="Stop the existing stream first."};
+            clean=true;
+            Volatile.Write(ref _inFlight,lifetime);
+            var result=await begin(lifetime.Token).ConfigureAwait(false);
+            lifetime.Token.ThrowIfCancellationRequested();
+            var response=JsonSerializer.SerializeToElement(result);
+            if(response.TryGetProperty("ok",out var ok) && ok.ValueKind==JsonValueKind.True)clean=false;
+            return result;
+        }
+        catch(OperationCanceledException) {return new {ok=false,message="Stream cancelled."};}
+        catch(Exception ex){return new {ok=false,message=ex.Message};}
+        finally
+        {
+            Volatile.Write(ref _inFlight,null);
+            try { if(clean)await CloseEngineAsync().ConfigureAwait(false); }
+            finally{ _streamChange.Release(); }
+        }
+    }
+
+    public Task<object> HostPrivateSequentialWatchStreamAsync(string filePath, string? title = null, bool autoLaunchMpv = true, CancellationToken ct = default)
+        => BeginStreamAsync(cancel=>HostStreamAsync(filePath,title,autoLaunchMpv,cancel),ct);
+
+    private async Task<object> HostStreamAsync(string filePath,string? title,bool autoLaunchMpv,CancellationToken ct)
+    {
+        if(!_friendsParty.IsP2pServerRunning || !_friendsParty.GetP2pServerEnabled())
+            return new {ok=false,message="Enable Room Server in Friends & Party before hosting."};
         string cleanPath = (filePath ?? "").Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(cleanPath) || !File.Exists(cleanPath))
+        if (string.IsNullOrWhiteSpace(cleanPath) || !VideoExtRx().IsMatch(cleanPath) || !File.Exists(cleanPath))
             return new { ok = false, message = "Select an existing local .mkv / .mp4 video file to host Sequential Private Torrent Streaming." };
 
         var fi = new FileInfo(cleanPath);
@@ -319,6 +391,9 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             }
         }
 
+        ct.ThrowIfCancellationRequested();
+        if(!_friendsParty.IsP2pServerRunning || !_friendsParty.GetP2pServerEnabled())
+            return new {ok=false,message="Sharing has stopped."};
         var engine = await EnsurePrivateStreamEngineAsync();
         var existing = engine.Torrents.FirstOrDefault(t => t.InfoHashes == torrent.InfoHashes);
         if (existing != null)
@@ -371,7 +446,12 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         object? hostRes = null;
         if (autoLaunchMpv)
         {
+            ct.ThrowIfCancellationRequested();
             hostRes = await _friendsParty.StartWatchPartyHostAsync("custom", "", cleanPath, autoLaunchLocalMpv: true);
+            var response=JsonSerializer.SerializeToElement(hostRes);
+            if (!response.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True ||
+                !response.TryGetProperty("launchedMpv",out var mpv) || mpv.ValueKind!=JsonValueKind.True)
+                return new {ok=false,message="Playback was not confirmed. Closed the stream.",hostWatchParty=hostRes};
         }
 
         return new
@@ -385,7 +465,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             endpoints = myEndpoints,
             fileSizeMb = Math.Round(fi.Length / (1024.0 * 1024.0), 1),
             hostWatchParty = hostRes,
-            message = $"Hosting Private Sequential MonoTorrent Stream for '{displayTitle}' (Zero Public DHT • Room Swarm Registered on ucc.zuhal.dev)!"
+            message = $"Sharing '{displayTitle}' in this session. Reachability depends on your network."
         };
     }
 
@@ -432,10 +512,11 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         return null;
     }
 
-    public async Task<object> JoinSequentialTorrentWatchStreamAsync(string? magnetOrTorrentB64 = null, bool autoLaunchMpv = true, CancellationToken ct = default)
+    public Task<object> JoinSequentialTorrentWatchStreamAsync(string? magnetOrTorrentB64 = null, bool autoLaunchMpv = true, CancellationToken ct = default)
+        => BeginStreamAsync(cancel=>JoinStreamAsync(magnetOrTorrentB64,autoLaunchMpv,cancel),ct);
+
+    private async Task<object> JoinStreamAsync(string? magnetOrTorrentB64,bool autoLaunchMpv,CancellationToken ct)
     {
-        var engine = await EnsurePrivateStreamEngineAsync();
-        var myEndpoints = await CollectMySwarmEndpointsAsync(engine, ct);
 
         string input = (magnetOrTorrentB64 ?? "").Trim();
         string infoHash = "";
@@ -480,47 +561,29 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             torrentBytes = await TryFetchRemoteTorrentMetadataPackAsync(infoHash, tmetaPackId, ct);
         }
 
-        string stageDir = Path.Combine(_ccDir, "party-stream-staging");
+        Torrent? metadata = torrentBytes!=null ? await Torrent.LoadAsync(torrentBytes) :
+            input.EndsWith(".torrent",StringComparison.OrdinalIgnoreCase) && File.Exists(input)?await Torrent.LoadAsync(input):null;
+        if (metadata!=null && !metadata.Files.Any(f=>VideoExtRx().IsMatch(f.Path)))
+            return new {ok=false,message="This stream contains no playable video."};
+        MagnetLink? link=null;
+        if (metadata==null && (!input.StartsWith("magnet:",StringComparison.OrdinalIgnoreCase) || !MagnetLink.TryParse(input,out link)))
+            return new {ok=false,message="No playable stream was found. Check the room or choose a valid torrent."};
+        string resolvedHash=(metadata?.InfoHashes??link!.InfoHashes).V1OrV2.ToHex().ToLowerInvariant();
+        if (infoHash.Length!=0 && !string.Equals(infoHash,resolvedHash,StringComparison.OrdinalIgnoreCase))
+            return new {ok=false,message="The file does not match the selected stream."};
+        infoHash=resolvedHash;
+        title=metadata?.Name??link?.Name??title;
+        ct.ThrowIfCancellationRequested();
+        string stageDir=Path.Combine(_ccDir,"party-stream-staging");
         Directory.CreateDirectory(stageDir);
-        var tSettings = new TorrentSettingsBuilder
+        var tSettings=new TorrentSettingsBuilder
         {
-            CreateContainingDirectory = true,
-            AllowDht = torrentBytes == null, // Allow DHT only if user explicitly pasted an external public magnet
-            AllowPeerExchange = true,
-            MaximumConnections = 60
+            CreateContainingDirectory=true, AllowDht=false, AllowPeerExchange=false, MaximumConnections=60
         }.ToSettings();
-
-        TorrentManager mgr;
-        if (torrentBytes != null)
-        {
-            var t = await Torrent.LoadAsync(torrentBytes);
-            infoHash = t.InfoHashes.V1OrV2.ToHex().ToLowerInvariant();
-            title = t.Name;
-            var existing = engine.Torrents.FirstOrDefault(x => x.InfoHashes == t.InfoHashes);
-            if (existing != null) { try { await existing.StopAsync(); await engine.RemoveAsync(existing); } catch { } }
-            mgr = await engine.AddAsync(t, stageDir, tSettings);
-        }
-        else if (File.Exists(input) && input.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
-        {
-            var t = await Torrent.LoadAsync(input);
-            infoHash = t.InfoHashes.V1OrV2.ToHex().ToLowerInvariant();
-            title = t.Name;
-            var existing = engine.Torrents.FirstOrDefault(x => x.InfoHashes == t.InfoHashes);
-            if (existing != null) { try { await existing.StopAsync(); await engine.RemoveAsync(existing); } catch { } }
-            mgr = await engine.AddAsync(t, stageDir, tSettings);
-        }
-        else if (MagnetLink.TryParse(input, out var magnet))
-        {
-            infoHash = magnet.InfoHashes.V1OrV2.ToHex().ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(magnet.Name)) title = magnet.Name;
-            var existing = engine.Torrents.FirstOrDefault(x => x.InfoHashes == magnet.InfoHashes);
-            if (existing != null) { try { await existing.StopAsync(); await engine.RemoveAsync(existing); } catch { } }
-            mgr = await engine.AddAsync(magnet, stageDir, tSettings);
-        }
-        else
-        {
-            return new { ok = false, message = "No active Sequential Torrent stream found in the room (ask Host to start Sequential Torrent Stream, or paste a magnet/.torrent)." };
-        }
+        var engine=await EnsurePrivateStreamEngineAsync();
+        var myEndpoints=await CollectMySwarmEndpointsAsync(engine,ct);
+        TorrentManager mgr=metadata!=null ? await engine.AddAsync(metadata,stageDir,tSettings)
+            : await engine.AddAsync(link!,stageDir,tSettings);
 
         if (!string.IsNullOrWhiteSpace(infoHash))
         {
@@ -554,6 +617,8 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         if (!mgr.HasMetadata || mgr.Files.Count == 0)
             return new { ok = false, infoHash, message = "Waiting for torrent metadata from swarm peers — keep room open and retry in a few seconds." };
 
+        if (!mgr.Files.Any(f=>VideoExtRx().IsMatch(f.Path)))
+            return new {ok=false,message="Stream contains no playable video."};
         var videoFile = mgr.Files
             .OrderByDescending(f => VideoExtRx().IsMatch(f.Path) ? 1 : 0)
             .ThenByDescending(f => f.Length)
@@ -580,7 +645,9 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         bool launchedMpv = false;
         if (autoLaunchMpv && !PcProfileManager.PortableIsolatedMode)
         {
+            ct.ThrowIfCancellationRequested();
             launchedMpv = TryLaunchSequentialMpv(streamUrl, title);
+            if(!launchedMpv)return new {ok=false,message="mpv did not launch. Stream stopped."};
         }
 
         return new
@@ -595,7 +662,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             videoFileName = Path.GetFileName(videoFile.Path),
             videoSizeMb = Math.Round(videoFile.Length / (1024.0 * 1024.0), 1),
             message = launchedMpv
-                ? $"Streaming '{title}' sequentially via MonoTorrent straight into mpv (<40ms Watch-Party IPC sync)!"
+                ? $"Streaming '{title}' to mpv. Check synchronization during playback."
                 : $"Sequential MonoTorrent HTTP Range stream ready at {streamUrl}!"
         };
     }
@@ -613,11 +680,10 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             if (string.IsNullOrWhiteSpace(mpvExe))
                 return false;
 
-            CinemaAndSystemService.EnsureMediaPlayersVrrOptOut();
             var psi = new ProcessStartInfo
             {
                 FileName = mpvExe,
-                Arguments = $"--d3d11-flip=no --video-sync=audio --force-window=immediate --title=\"{title.Replace("\"", "'")} (UCC Sequential Watch Party)\" --input-ipc-server=\\\\.\\pipe\\ucc-mpv-party --cache=yes --demuxer-max-bytes=150MiB \"{streamUrl}\"",
+                Arguments = $"{CinemaAndSystemService.PartyOptions(null)} --force-window=immediate --title=\"{title.Replace("\"", "'")} (UCC Sequential Watch Party)\" --input-ipc-server=\\\\.\\pipe\\ucc-mpv-party --cache=yes --demuxer-max-bytes=150MiB \"{streamUrl}\"",
                 UseShellExecute = false,
                 CreateNoWindow = false
             };
@@ -710,7 +776,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             uploadRateKbps = Math.Round(s.Manager.Monitor.UploadRate / 1024.0, 1),
             peers = s.Manager.Peers.Seeds + s.Manager.Peers.Leechs
         }).ToList();
-        return new { ok = true, sessions = list };
+        return new { ok = true, running=_privateEngine!=null, sessions = list };
     }
 
     private static async Task InjectPeersIntoManagerAsync(TorrentManager mgr, IEnumerable<string> endpoints)
@@ -734,15 +800,16 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         try { _swarmAnnounceCts?.Cancel(); } catch { }
         var cts = new CancellationTokenSource();
         _swarmAnnounceCts = cts;
+        var token=cts.Token;
         _ = Task.Run(async () =>
         {
-            while (!cts.Token.IsCancellationRequested && mgr.State is not (TorrentState.Stopped or TorrentState.Error))
+            while (!token.IsCancellationRequested && mgr.State is not (TorrentState.Stopped or TorrentState.Error))
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(25), cts.Token);
-                    var myEps = await CollectMySwarmEndpointsAsync(engine, cts.Token);
-                    using var doc = await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash, myEps, null, cts.Token);
+                    await Task.Delay(TimeSpan.FromSeconds(25), token);
+                    var myEps = await CollectMySwarmEndpointsAsync(engine, token);
+                    using var doc = await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash, myEps, null, token);
                     if (doc != null && doc.RootElement.TryGetProperty("peers", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
                     {
                         var remote = new List<string>();
@@ -1408,19 +1475,9 @@ $@"ULTIMATE CONTROL CENTER {AppVersionInfo.DisplayVersion} — MICROSOFT DEFENDE
 
     public void Dispose()
     {
-        try { _swarmAnnounceCts?.Cancel(); } catch { }
-        if (_privateEngine != null)
-        {
-            try
-            {
-                foreach (var t in _privateEngine.Torrents.ToList())
-                {
-                    try { t.StopAsync().Wait(800); } catch { }
-                }
-                _privateEngine.Dispose();
-            }
-            catch { }
-        }
+        _streamDisposed=true;
+        _friendsParty.SharingStopped-=RequestStreamStop;
+        try { StopStreamsAsync().GetAwaiter().GetResult(); } catch { }
     }
 
     [GeneratedRegex(@"(?i)\.(mkv|mp4|webm|avi|m4v|mov)$")]

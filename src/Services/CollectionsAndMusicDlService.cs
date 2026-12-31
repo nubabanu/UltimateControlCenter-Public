@@ -15,6 +15,14 @@ public sealed class CollectionItemRef
 {
     public string Domain { get; set; } = "music"; // music | game | film | tv
     public string ItemId { get; set; } = "";
+    public string ExperienceKey { get; set; } = "";
+
+    internal bool Matches(string domain, string id, string key) =>
+        Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) &&
+        (domain == "music" && !string.IsNullOrEmpty(ExperienceKey) && !string.IsNullOrEmpty(key)
+            ? ExperienceKey.Equals(key, StringComparison.Ordinal)
+            : ItemId.Equals(id, StringComparison.OrdinalIgnoreCase));
+
     public string Title { get; set; } = "";
     public string Subtitle { get; set; } = "";
     public string CoverUrl { get; set; } = "";
@@ -147,6 +155,8 @@ public sealed partial class CollectionsAndMusicDlService
     private readonly Lock _libLock = new();
 
     public void AttachMetadataEnrichment(MetadataEnrichmentService svc) => _metaEnrich = svc;
+    internal static string EditionKey(string album,string file)=>
+        CinemaAndSystemService.AvKey("album",(Path.GetDirectoryName(file)??"")+"|"+album);
     public List<LocalMusicTrack> GetRawLocalTracks() => GetLocalLibrary(false);
     public void InvalidateLocalTracksCache()
     {
@@ -369,16 +379,30 @@ public sealed partial class CollectionsAndMusicDlService
             if (string.IsNullOrWhiteSpace(itemId))
                 return new { ok = false, message = "Missing itemId." };
 
+            string experienceKey = "";
+            if (domain == "music" && body.TryGetProperty("experienceKey", out var keyEl) && keyEl.ValueKind != JsonValueKind.Null)
+            {
+                if (keyEl.ValueKind != JsonValueKind.String)
+                    return new { ok = false, message = "Invalid recording identifier. Select the track again." };
+                experienceKey = (keyEl.GetString() ?? "").Trim().ToLowerInvariant();
+                if (experienceKey.Length != 0 && (experienceKey.Length != 30 || !experienceKey.StartsWith("music-", StringComparison.Ordinal)
+                    || !experienceKey.Skip(6).All(char.IsAsciiHexDigit)))
+                    return new { ok = false, message = "Invalid recording identifier. Select the track again." };
+            }
+            bool Matches(CollectionItemRef item) => item.Matches(domain, itemId, experienceKey);
+            if (domain == "music" && col.Items.Count(Matches) > 1)
+                return new { ok = false, message = "Several recordings match. Refresh and select a specific recording." };
+
             if (action == "remove")
             {
-                col.Items.RemoveAll(it => it.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) && it.ItemId.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+                col.Items.RemoveAll(Matches);
                 col.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 SaveStoreLocked();
                 return new { ok = true, collection = col, message = $"Removed from '{col.Name}'." };
             }
             if (action is "up" or "down")
             {
-                int idx = col.Items.FindIndex(it => it.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) && it.ItemId.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+                int idx = col.Items.FindIndex(Matches);
                 if (idx >= 0)
                 {
                     int target = action == "up" ? idx - 1 : idx + 1;
@@ -393,7 +417,7 @@ public sealed partial class CollectionsAndMusicDlService
             }
 
             // add (dedupe)
-            var existing = col.Items.FirstOrDefault(it => it.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) && it.ItemId.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+            var existing = col.Items.FirstOrDefault(Matches);
             if (existing != null)
                 return new { ok = true, collection = col, alreadyExists = true, message = $"Already inside '{col.Name}'." };
 
@@ -409,6 +433,7 @@ public sealed partial class CollectionsAndMusicDlService
             {
                 Domain = domain,
                 ItemId = itemId,
+                ExperienceKey = experienceKey,
                 Title = title,
                 Subtitle = subtitle,
                 CoverUrl = cover,
@@ -887,7 +912,7 @@ public sealed partial class CollectionsAndMusicDlService
             {
                 foreach (var dir in Directory.EnumerateDirectories(LibraryRootDir))
                 {
-                    string albName = Path.GetFileName(dir);
+                    string albName = Path.GetFullPath(dir);
                     var files = Directory.EnumerateFiles(dir).ToList();
                     var audioStems = files
                         .Where(f => AudioExts.Contains(Path.GetExtension(f)))
@@ -913,15 +938,16 @@ public sealed partial class CollectionsAndMusicDlService
         catch { }
 
         var albums = tracks
-            .GroupBy(t => t.Album, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(t => EditionKey(t.Album,t.FilePath), StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
                 string? folder = Path.GetDirectoryName(g.First().FilePath);
-                incompleteByAlbum.TryGetValue(g.Key, out var inc);
+                incompleteByAlbum.TryGetValue(folder??"", out var inc);
                 var firstWithMeta = g.Select(x => _metaEnrich?.GetMusicMetaEntry(x.Artist, x.Title)).FirstOrDefault(m => m != null);
                 return new
                 {
-                    album = g.Key,
+                    editionKey=g.Key,
+                    album = g.First().Album,
                     artist = g.Select(x => x.Artist).FirstOrDefault(a => !string.IsNullOrWhiteSpace(a)) ?? "Local Artist",
                     folderPath = folder ?? "",
                     trackCount = g.Count(),
@@ -955,6 +981,8 @@ public sealed partial class CollectionsAndMusicDlService
                 t.Format,
                 t.Quality,
                 t.FilePath,
+                editionKey=EditionKey(t.Album,t.FilePath),
+                experienceKey=CinemaAndSystemService.AvKey("music",t.FilePath),
                 instrumentalPath = t.InstrumentalPath,
                 t.CoverPath,
                 t.SourceUrl,
@@ -1029,7 +1057,9 @@ public sealed partial class CollectionsAndMusicDlService
         {
             var col = _store.Collections.FirstOrDefault(c => c.Id.Equals(colId, StringComparison.OrdinalIgnoreCase));
             if (col == null) return;
-            if (col.Items.Any(i => i.Domain.Equals(item.Domain, StringComparison.OrdinalIgnoreCase) && i.ItemId.Equals(item.ItemId, StringComparison.OrdinalIgnoreCase)))
+            if (item.Domain == "music" && item.Source == "local" && Path.IsPathFullyQualified(item.QueryOrPath))
+                item.ExperienceKey = CinemaAndSystemService.AvKey("music", item.QueryOrPath);
+            if (col.Items.Any(i => i.Matches(item.Domain, item.ItemId, item.ExperienceKey)))
                 return;
             item.AddedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             col.Items.Add(item);
@@ -2042,7 +2072,8 @@ public sealed partial class CollectionsAndMusicDlService
             {
                 var tr = lib.FirstOrDefault(x => x.Id.Equals(tid, StringComparison.OrdinalIgnoreCase));
                 if (tr == null) continue;
-                if (col.Items.Any(i => i.Domain == "music" && i.ItemId == tid)) continue;
+                string recordingKey = CinemaAndSystemService.AvKey("music", tr.FilePath);
+                if (col.Items.Any(i => i.Matches("music", tid, recordingKey))) continue;
 
                 string trTitleKey = NormalizeCollectionTrackKey(tr.Title);
                 var existingPlaceholder = col.Items.FirstOrDefault(i =>
@@ -2056,6 +2087,7 @@ public sealed partial class CollectionsAndMusicDlService
                 if (existingPlaceholder != null)
                 {
                     existingPlaceholder.ItemId = tid;
+                    existingPlaceholder.ExperienceKey = recordingKey;
                     existingPlaceholder.Title = tr.Title;
                     existingPlaceholder.Subtitle = resolvedSubtitle;
                     if (!string.IsNullOrEmpty(resolvedCover)) existingPlaceholder.CoverUrl = resolvedCover;
@@ -2069,6 +2101,7 @@ public sealed partial class CollectionsAndMusicDlService
                 {
                     Domain = "music",
                     ItemId = tid,
+                    ExperienceKey = recordingKey,
                     Title = tr.Title,
                     Subtitle = resolvedSubtitle,
                     CoverUrl = resolvedCover,

@@ -1,4 +1,5 @@
 <script setup>
+import { confirmPlayback, needsWindowsMix } from '../composables/confirmPlayback';
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
 import {
   store, api, notify, filmPosterUrl, setAmbientAura, loadFilms,
@@ -440,7 +441,7 @@ function openFilmQuickMenu(evt, f) {
     title: f.title,
     subtitle: `${f.year || 'Film'}${f.runtimeMin ? ` • ${f.runtimeMin}m` : ''}`,
     actions: [
-      { label: f.resumeAt && f.watchStatus !== 'finished' ? `Resume (${f.resumeAt})` : 'Auto-Tune & Play Now', icon: 'play', hue: 'emerald', run: () => quickAutoTuneAndLaunch('film', f) },
+      { label: f.resumeAt && f.watchStatus !== 'finished' ? `Resume (${f.resumeAt})` : 'Play with Experience settings', icon: 'play', hue: 'emerald', run: () => quickAutoTuneAndLaunch('film', f) },
       { label: 'Watch Together With Friends', icon: 'users', hue: 'pink', run: () => openWatchOrPlayTogether('film', f) },
       { label: 'Stream Wirelessly to Smart TV', icon: 'wifi', hue: 'indigo', run: () => castMediaToSmartTv(f.filePath, f.title, 'video') },
       { label: 'Custom Auto-Tune Recipe', icon: 'sliders', hue: 'cyan', run: () => openAutoTuneModal('film', f) },
@@ -484,7 +485,7 @@ watch([search, genreSel, runtimeSel, collectionSel, labelSel, sortSel, filter], 
 const cinForm = ref({
   cinemaPlayer: 'mpv',
   mpvUpscaler: 'FSRCNNX_x2_16-0-4-1',
-  mpvInverseToneMapping: false,
+  outputRoles: { headphones: '', secondHeadphones: '', speakers: '', tv: '' },
   visualProfile: 'Reference35mm',
   textureFormat: 16,
   hdrDisplayNits: 1200,
@@ -500,47 +501,73 @@ const cinForm = ref({
   dualSubMode: 'off',
   subtitlesMode: 'auto',
   autoFetchSubOnPlay: true,
+  translateMissingSubtitles: false,
   audioSyncDelayMs: 0,
   audioTarget: 'Desk'
 });
 const wave4DefaultSecSub = ref('off');
+const cinemaDevices = ref([]);
+const cinemaRoles = { headphones: 'Headphones 1', secondHeadphones: 'Headphones 2', speakers: 'Room speakers', tv: 'TV speakers' };
+const cinemaBase = ref(null);
+const savingCinema = ref(false);
+const syncMpc = ref(false);
+const cloneSettings = value => JSON.parse(JSON.stringify(value));
+const cinemaDelta = computed(() => {
+  if (!cinemaBase.value) return {};
+  const data = { ...cinForm.value, dualSubMode: wave4DefaultSecSub.value || 'off' };
+  const diff = Object.fromEntries(Object.entries(data).filter(([k, v]) =>
+    JSON.stringify(v) !== JSON.stringify(cinemaBase.value[k])));
+  if (syncMpc.value) diff.copyLanguagesToMpc = true;
+  return diff;
+});
+const cinemaChanges = computed(() => Object.keys(cinemaDelta.value).length);
+const endpointName = id => id ? (cinemaDevices.value.find(d => d.id === id)?.name || 'Disconnected device') : 'Auto';
+async function refreshCinemaDevices() {
+  const latest = await api('/api/cinema/settings').catch(() => null);
+  if (!latest) return notify('Could not check connected outputs.', true);
+  cinemaDevices.value = latest.audioOutputs || [];
+}
+
+function readCinemaForm(s, fallback) {
+  store.cinemaSettings = s;
+  if (!s) return;
+  cinemaDevices.value = s.audioOutputs || [];
+  wave4DefaultSecSub.value = s.dualSubExplicit || s.dualSubMode && s.dualSubMode !== 'off'
+    ? s.dualSubMode || 'off' : fallback || 'off';
+
+  cinForm.value = {
+    cinemaPlayer: s.cinemaPlayer === 'mpchc' ? 'mpchc' : 'mpv',
+    mpvUpscaler: s.mpvUpscaler || 'FSRCNNX_x2_16-0-4-1',
+    outputRoles: { headphones: '', secondHeadphones: '', speakers: '', tv: '', ...(s.outputRoles || {}) },
+    visualProfile: s.activeVisualProfile === 'Restoration4K' ? 'Restoration4K' : 'Reference35mm',
+    textureFormat: s.mpcvr.textureFormat,
+    hdrDisplayNits: s.mpcvr.hdrDisplayNits,
+    hdrOsdBrightness: s.mpcvr.hdrOsdBrightness,
+    hdrPreferDoVi: !!s.mpcvr.hdrPreferDoVi,
+    colorHex: (s.subtitlesAndOsd.colorHex || '#c8c8c8').toLowerCase(),
+    fontSize: s.subtitlesAndOsd.fontSize,
+    autoDownload: !!s.subtitlesAndOsd.autoDownload,
+    preferredAudioLang: s.preferredAudioLang || 'de',
+    secondaryAudioLang: s.secondaryAudioLang || 'en',
+    preferredSubLang: s.preferredSubLang || 'de',
+    secondarySubLang: s.secondarySubLang || 'en',
+    dualSubMode: wave4DefaultSecSub.value,
+    subtitlesMode: s.subtitlesMode === 'off' ? 'off' : 'auto',
+    autoFetchSubOnPlay: s.autoFetchSubOnPlay !== false,
+    translateMissingSubtitles: !!s.translateMissingSubtitles,
+    audioSyncDelayMs: s.subtitlesAndOsd.audioSyncDelayMs ?? s.audioSyncDelayMs ?? 0,
+    audioTarget: s.lavAudio.hdmiAtmosBitstream ? 'TV' : 'Desk'
+  };
+  cinemaBase.value = cloneSettings(cinForm.value);
+  syncMpc.value = false;
+}
 
 onMounted(async () => {
   const [s, w4] = await Promise.all([
-    api('/api/cinema/settings'),
+    api('/api/cinema/settings').catch(() => null),
     api('/api/wave4/status').catch(() => null)
   ]);
-  store.cinemaSettings = s;
-  if (w4?.config?.defaultSecondarySubLang) {
-    wave4DefaultSecSub.value = w4.config.defaultSecondarySubLang;
-  }
-  if (s) {
-    if (!w4?.config?.defaultSecondarySubLang && s.dualSubMode) {
-      wave4DefaultSecSub.value = s.dualSubMode;
-    }
-    cinForm.value = {
-      cinemaPlayer: s.cinemaPlayer === 'mpchc' ? 'mpchc' : 'mpv',
-      mpvUpscaler: s.mpvUpscaler || 'FSRCNNX_x2_16-0-4-1',
-      mpvInverseToneMapping: !!s.mpvInverseToneMapping,
-      visualProfile: s.activeVisualProfile === 'Restoration4K' ? 'Restoration4K' : 'Reference35mm',
-      textureFormat: s.mpcvr.textureFormat,
-      hdrDisplayNits: s.mpcvr.hdrDisplayNits,
-      hdrOsdBrightness: s.mpcvr.hdrOsdBrightness,
-      hdrPreferDoVi: !!s.mpcvr.hdrPreferDoVi,
-      colorHex: (s.subtitlesAndOsd.colorHex || '#c8c8c8').toLowerCase(),
-      fontSize: s.subtitlesAndOsd.fontSize,
-      autoDownload: !!s.subtitlesAndOsd.autoDownload,
-      preferredAudioLang: s.preferredAudioLang || 'de',
-      secondaryAudioLang: s.secondaryAudioLang || 'en',
-      preferredSubLang: s.preferredSubLang || 'de',
-      secondarySubLang: s.secondarySubLang || 'en',
-      dualSubMode: s.dualSubMode || wave4DefaultSecSub.value || 'off',
-      subtitlesMode: s.subtitlesMode === 'off' ? 'off' : 'auto',
-      autoFetchSubOnPlay: s.autoFetchSubOnPlay !== false,
-      audioSyncDelayMs: s.subtitlesAndOsd.audioSyncDelayMs ?? s.audioSyncDelayMs ?? 0,
-      audioTarget: s.lavAudio.hdmiAtmosBitstream ? 'TV' : 'Desk'
-    };
-  }
+  readCinemaForm(s, w4?.config?.defaultSecondarySubLang);
   await nextTick();
   setupCinemaInfiniteScroll();
 });
@@ -647,23 +674,39 @@ const filteredFilms = computed(() => {
 });
 
 async function saveEngine() {
-  cinForm.value.dualSubMode = wave4DefaultSecSub.value || 'off';
-  const [r] = await Promise.all([
-    api('/api/cinema/settings', cinForm.value),
-    api('/api/wave4/config', { defaultSecondarySubLang: wave4DefaultSecSub.value || 'off' }).catch(() => null)
-  ]);
-  if (store.cinemaSettings) {
-    store.cinemaSettings.preferredAudioLang = cinForm.value.preferredAudioLang;
-    store.cinemaSettings.secondaryAudioLang = cinForm.value.secondaryAudioLang;
-    store.cinemaSettings.preferredSubLang = cinForm.value.preferredSubLang;
-    store.cinemaSettings.secondarySubLang = cinForm.value.secondarySubLang;
-    store.cinemaSettings.dualSubMode = cinForm.value.dualSubMode;
-    store.cinemaSettings.autoDownload = cinForm.value.autoDownload;
-    store.cinemaSettings.audioSyncDelayMs = cinForm.value.audioSyncDelayMs;
-    store.cinemaSettings.subtitlesMode = cinForm.value.subtitlesMode;
-    store.cinemaSettings.autoFetchSubOnPlay = cinForm.value.autoFetchSubOnPlay;
-  }
-  notify(r.message, !r.ok);
+  if (savingCinema.value || !cinemaChanges.value) return;
+  const delta = cloneSettings(cinemaDelta.value);
+  const external = ['visualProfile','textureFormat','hdrDisplayNits','hdrOsdBrightness','hdrPreferDoVi',
+    'colorHex','fontSize','audioSyncDelayMs','audioTarget','autoDownload','copyLanguagesToMpc'];
+  const changes = Object.entries(delta).flatMap(([key, value]) => {
+    const old = cinemaBase.value[key];
+    if (key === 'outputRoles') return Object.entries(value)
+      .filter(([role, id]) => id !== old[role])
+      .map(([role, id]) => cinemaRoles[role] + ' · ' + endpointName(old[role]) + ' → ' + endpointName(id));
+    if (key === 'copyLanguagesToMpc') return ['Copy current language preferences to MPC-HC'];
+    const label = key.replace(/[A-Z]/g, c => ' ' + c.toLowerCase());
+    return [(external.includes(key) ? 'MPC-HC · ' : 'UCC · ') + label + ' · ' + old + ' → ' + value];
+  });
+  const hardware = Object.keys(delta).some(k => external.includes(k));
+  if (delta.visualProfile) changes.push('MPC-HC · scaling, dithering and pre/post shaders will change as a group.');
+  if (delta.audioTarget) changes.push('MPC-HC · AC-3, E-AC-3, TrueHD and DTS bitstream flags change together.');
+  if (!await askConfirm({
+    title: hardware ? 'Review permanent player settings' : 'Review UCC playback preferences',
+    message: changes.join('\n'), confirmLabel: 'Save changes', hue: 'teal'
+  })) return;
+  savingCinema.value = true;
+  try {
+    const r = await api('/api/cinema/settings', delta);
+    if (!r?.ok) return notify(r?.message || 'No settings saved.', true);
+    const latest = await api('/api/cinema/settings');
+    const before = wave4DefaultSecSub.value;
+    readCinemaForm(latest, before);
+    const mismatched = Object.keys(delta).filter(k => k !== 'copyLanguagesToMpc' &&
+      JSON.stringify(cinemaBase.value?.[k]) !== JSON.stringify(delta[k]));
+    if (!latest || mismatched.length) return notify('Could not confirm all changes. Check ' + (mismatched.join(', ') || 'Cinema settings'), true);
+    notify(r.message);
+  } catch (e) { notify(e.message || 'Check the current player settings before retrying.', true); }
+  finally { savingCinema.value = false; }
 }
 
 async function batchFetchMissingSubs() {
@@ -730,7 +773,8 @@ async function toggleFlag(f, flag, ev) {
 }
 
 async function playFilm(path, profile = 'Auto', player = 'SmartCinema') {
-  const r = await api('/api/cinema/play', { path, profile, player });
+  if (!(await confirmPlayback(player))) return;
+  const r = await api('/api/cinema/play', { confirmWindowsMix: needsWindowsMix(player), path, profile, player });
   notify(r.message, !r.ok);
 }
 
@@ -875,14 +919,14 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
 
     <GlassStudioRibbon
       ribbon-id="cinema_engine_studio"
-      title="4K HDR Cinema Engine, Subtitles &amp; Instant Video Streamer"
+      title="Playback, subtitles &amp; streaming"
       icon="film"
       hue="teal"
       :default-open="false"
       :pills="[
-        { text: cinForm.cinemaPlayer === 'mpv' ? 'mpv Neural 4K' : 'MPC-HC64', cls: 'badge-teal' },
+        { text: cinForm.cinemaPlayer === 'mpv' ? 'mpv' : 'MPC-HC64', cls: 'badge-teal' },
         { text: `Sub: ${(cinForm.preferredSubLang || 'en').toUpperCase()}`, cls: 'badge-cyan' },
-        { text: `${cinForm.hdrDisplayNits || 1000} nits`, cls: 'badge-gold' }
+        { text: 'MPC-HC · ' + cinForm.hdrDisplayNits + ' nits', cls: 'badge-gold' }
       ]"
     >
     <div class="grid-2">
@@ -904,21 +948,21 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
       </div>
 
       <div class="card accent-teal">
-        <div class="card-title"><span>Global Cinema Engine (mpv Neural 4K + MPC-HC64)</span></div>
+        <div class="card-title"><span>Playback preferences · Movies and TV</span></div>
         <div class="grid-2" style="grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
           <div>
             <div class="setting-hint">Playback Engine</div>
             <select class="select" v-model="cinForm.cinemaPlayer" style="width:100%;">
-              <option value="mpv">mpv v0.42 Neural 4K (10-bit PQ + FP16)</option>
+              <option value="mpv">mpv · Per-title picture &amp; sound</option>
               <option value="mpchc">MPC-HC64 + MPC-VR (Jinc2m Fallback)</option>
             </select>
           </div>
           <div>
-            <div class="setting-hint">Neural 4K Upscaler (mpv)</div>
+            <div class="setting-hint">mpv · Upscaling when needed</div>
             <select class="select" v-model="cinForm.mpvUpscaler" style="width:100%;">
-              <option value="FSRCNNX_x2_16-0-4-1">FSRCNNX x2 16 + KrigBilateral (Default · Live-Action 4K D3D11)</option>
-              <option value="ArtCNN_C4F32">ArtCNN C4F32 + KrigBilateral (Vulkan CNN · ~10s 1st Load)</option>
-              <option value="EWA_Lanczos">EWA Lanczos Sharp + KrigBilateral (Fastest)</option>
+              <option value="FSRCNNX_x2_16-0-4-1">FSRCNNX ×2 when installed · D3D11</option>
+              <option value="ArtCNN_C4F32">ArtCNN when installed · Vulkan</option>
+              <option value="EWA_Lanczos">EWA Lanczos</option>
             </select>
           </div>
           <div>
@@ -929,7 +973,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             </select>
           </div>
           <div>
-            <div class="setting-hint">Precision &amp; Peak Nits</div>
+            <div class="setting-hint">MPC-HC · Precision and target nits</div>
             <div class="btn-row">
               <select class="select" v-model.number="cinForm.textureFormat">
                 <option :value="16">16-Bit Float (FP16)</option>
@@ -939,7 +983,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             </div>
           </div>
           <div>
-            <div class="setting-hint">OLED Subtitle Color &amp; Size</div>
+            <div class="setting-hint">MPC-HC · Subtitle color and size</div>
             <div class="btn-row">
               <input type="color" v-model="cinForm.colorHex" style="width:30px;height:28px;border:none;background:none;cursor:pointer;" />
               <button class="btn btn-sm btn-gold" @click="cinForm.colorHex = '#c8c8c8'">Silver</button>
@@ -948,16 +992,16 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             </div>
           </div>
           <div>
-            <div class="setting-hint">HDR Subtitle Nits &amp; Output</div>
+            <div class="setting-hint">MPC-HC · Subtitle level and HDMI</div>
             <div class="btn-row">
               <select class="select" v-model.number="cinForm.hdrOsdBrightness">
-                <option :value="1">Eye-Safe (~150 nits)</option>
-                <option :value="2">Extra Dark (~100 nits)</option>
+                <option :value="1">Medium</option>
+                <option :value="2">Dim</option>
                 <option :value="0">Bright White</option>
               </select>
               <select class="select" v-model="cinForm.audioTarget">
-                <option value="Desk">HeSuVi 7.1</option>
-                <option value="TV">TV Atmos</option>
+                <option value="Desk">Decode to PCM</option>
+                <option value="TV">Bitstream to decoder</option>
               </select>
             </div>
           </div>
@@ -984,10 +1028,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
           </label>
         </div>
         <div class="btn-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:6px;">
-          <label style="font-size:12px;display:flex;align-items:center;gap:5px;" title="Expands SDR films toward target peak nits via libplacebo inverse tone-mapping (press H mid-movie in mpv to toggle live)">
-            <input type="checkbox" v-model="cinForm.mpvInverseToneMapping" />
-            <span>SDR→HDR (mpv, hotkey <code>H</code>)</span>
-          </label>
+          <span class="card-sub">For mpv, set SDR → HDR, peak brightness and audio delay per display in Picture &amp; sound. Auto preserves SDR.</span>
           <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
             <span>Default Sub:</span>
             <select class="select" v-model="cinForm.preferredSubLang" style="padding:3px 6px;font-size:11.5px;">
@@ -1009,16 +1050,30 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
               <option v-for="l in SUB_LANGS" :key="`dual-${l.code}`" :value="l.code">{{ l.label }}</option>
             </select>
           </label>
-          <label style="font-size:12px;display:flex;align-items:center;gap:5px;" title="Global audio lip-sync delay offset in milliseconds (negative = advance audio, positive = delay audio)">
-            <span>Audio Sync Delay (ms):</span>
+          <label style="font-size:12px;display:flex;align-items:center;gap:5px;" title="MPC-HC audio lip-sync delay offset in milliseconds (negative = advance audio, positive = delay audio)">
+            <span>MPC-HC · Audio delay (ms)</span>
             <input type="number" step="25" min="-5000" max="5000" class="input" v-model.number="cinForm.audioSyncDelayMs" style="width:78px;padding:3px 6px;font-size:11.5px;" />
           </label>
         </div>
         <div class="btn-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px;">
-          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.hdrPreferDoVi" /> Prefer Dolby Vision RPU</label>
-          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.autoDownload" /> Auto-Download Subtitles</label>
-          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.autoFetchSubOnPlay" /> Auto-Fetch Missing .SRT on Play</label>
-          <button class="btn btn-sm btn-emerald" @click="saveEngine">Save Engine, Audio &amp; Text</button>
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.hdrPreferDoVi" /> MPC-HC · Prefer Dolby Vision RPU</label>
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.autoDownload" /> MPC-HC · Auto-download subtitles</label>
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" v-model="cinForm.autoFetchSubOnPlay" /> Search for missing subtitles online at play</label>
+          <label style="font-size:12px;"><input type="checkbox" v-model="cinForm.translateMissingSubtitles" /> Allow subtitle text to be sent for online translation if a language is missing</label>
+          <label style="font-size:12px;"><input type="checkbox" v-model="syncMpc" /> Copy language order to MPC-HC</label>
+        </div>
+        <div class="btn-row" style="align-items:end;flex-wrap:wrap;gap:8px;margin-top:12px;">
+          <div style="width:100%" class="card-sub">TV playback outputs for this PC · A two-output scene mirrors all sound on its first device until the film closes. Windows defaults stay unchanged.</div>
+          <label v-for="(label, role) in cinemaRoles" :key="role" style="display:grid;min-width:145px;flex:1;gap:4px;font-size:12px;">
+            {{ label }}
+            <select class="select" v-model="cinForm.outputRoles[role]" style="max-width:100%;width:100%;">
+              <option value="">Auto · unique match</option>
+              <option v-if="cinForm.outputRoles[role] && !cinemaDevices.some(d => d.id === cinForm.outputRoles[role])" :value="cinForm.outputRoles[role]" disabled>Saved device offline</option>
+              <option v-for="d in cinemaDevices" :key="d.id" :value="d.id">{{ d.name }} · {{ d.channels }} ch{{ d.muted ? ' · muted' : '' }}</option>
+            </select>
+          </label>
+          <button class="btn btn-sm" @click="refreshCinemaDevices">Refresh outputs</button>
+          <button class="btn btn-sm btn-emerald" :disabled="savingCinema || !cinemaChanges" @click="saveEngine">{{ savingCinema ? 'Verifying…' : 'Review changes (' + cinemaChanges + ')' }}</button>
         </div>
       </div>
     </div>
@@ -1204,7 +1259,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
       >
         <div class="poster-wrap" style="cursor:pointer;" @click="bulkFilmMode && !f._isAddedOnly ? toggleFilmSelect(f.id, $event) : (f._isDownloadingOnly ? switchTab('tab-downloads') : (f._isAddedOnly ? (subTab = 'discover') : (store.filmDossierId = f.id)))">
           <div v-if="!f._isAddedOnly && !bulkFilmMode" class="poster-quick-dock" @click.stop>
-            <button class="btn btn-sm btn-emerald" title="Auto-Tune &amp; Play Now" @click="quickAutoTuneAndLaunch('film', f)"><BreezeIcon name="play" :size="12" /></button>
+            <button class="btn btn-sm btn-emerald" title="Play with Experience settings" @click="quickAutoTuneAndLaunch('film', f)"><BreezeIcon name="play" :size="12" /></button>
             <button class="btn btn-sm btn-pink" title="Watch Together With Friends" @click="openWatchOrPlayTogether('film', f)"><BreezeIcon name="users" :size="12" /></button>
             <button class="btn btn-sm btn-indigo" title="Stream Wirelessly to Smart TV" @click="castMediaToSmartTv(f.filePath, f.title, 'video')"><BreezeIcon name="wifi" :size="12" /></button>
             <button class="btn btn-sm btn-cyan" title="Custom Auto-Tune Recipe" @click="openAutoTuneModal('film', f)"><BreezeIcon name="sliders" :size="12" /></button>
@@ -1275,13 +1330,13 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             <button v-if="f._savedId" class="btn btn-sm btn-rose" title="Remove from Library" @click="removeFromSavedLibrary('film', f._savedId)"><BreezeIcon name="x" :size="12" /></button>
           </div>
           <div v-else class="btn-row">
-            <button class="btn btn-sm btn-emerald" style="flex:1;" :title="f.resumeAt && f.watchStatus !== 'finished' ? `Resume from ${f.resumeAt} (cross-engine mpv / MPC-HC64)` : 'Auto-Optimal Shader, FP16 HDR & Subtitles!'" @click="quickAutoTuneAndLaunch('film', f)">
+            <button class="btn btn-sm btn-emerald" style="flex:1;" :title="f.resumeAt && f.watchStatus !== 'finished' ? `Resume from ${f.resumeAt} (cross-engine mpv / MPC-HC64)` : 'Play with current picture and sound settings'" @click="quickAutoTuneAndLaunch('film', f)">
               <BreezeIcon name="play" :size="12" /> {{ f.resumeAt && f.watchStatus !== 'finished' ? `Resume` : 'Play' }}
             </button>
             <button class="btn btn-sm btn-indigo" title="Stream Movie Wirelessly to Any Smart TV over Wi-Fi (Zero HDMI Cable Needed!)" @click="castMediaToSmartTv(f.filePath, f.title, 'video')">Wi-Fi</button>
             <button class="btn btn-sm btn-pink" title="Watch Together With Friends (Zero-Download Stream or Dual-Local 4K HDR mpv Sync)" @click="openWatchOrPlayTogether('film', f)"><BreezeIcon name="users" :size="12" /></button>
-            <button class="btn btn-sm btn-cyan" title="TV Display + Built-in Speakers (800 nits)" @click="playFilm(f.filePath, 'Auto', 'TvSpeakersCinema')"><BreezeIcon name="tv" :size="13" /></button>
-            <button class="btn btn-sm btn-purple" title="TV Display + 2 Headphones" @click="playFilm(f.filePath, 'Auto', 'CoupleCouchTv')"><BreezeIcon name="headphones" :size="13" /></button>
+            <button class="btn btn-sm btn-cyan" title="Play on TV · TV speakers · mpv" @click="playFilm(f.filePath, 'Auto', 'TvSpeakersCinema')"><BreezeIcon name="tv" :size="13" /></button>
+            <button class="btn btn-sm btn-purple" title="Play on TV · mirror Windows audio to two headsets · mpv" @click="playFilm(f.filePath, 'Auto', 'CoupleCouchTv')"><BreezeIcon name="headphones" :size="13" /></button>
             <button class="btn btn-sm btn-teal" title="Add to Collection / Custom Labels" @click="openCollectionPicker('film', { itemId: f.id, title: f.title, subtitle: f.year ? String(f.year) : 'Film', coverUrl: filmPosterUrl(f), source: 'film' })"><BreezeIcon name="tag" :size="12" /></button>
             <button v-if="f.driveBadge === 'Downloads'" class="btn btn-sm btn-amber" title="Move from Downloads into Films Library Folder" @click="moveFilmToLibrary(f)">Move</button>
             <button class="btn btn-sm btn-gold" title="Cast, Roles, Notes, Scores & Subtitles" @click="store.filmDossierId = f.id"><BreezeIcon name="info" :size="13" /></button>
@@ -1348,9 +1403,9 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             <p style="font-size:13px;color:var(--text-muted);line-height:1.5;margin-bottom:12px;">{{ rouletteWinner.plot || '' }}</p>
             <div class="btn-row" style="flex-wrap:wrap;">
               <button class="btn btn-cyan" @click="playFilm(rouletteWinner.filePath, 'Auto', 'TvSpeakersCinema'); rouletteWinner = null">TV + TV Speakers</button>
-              <button class="btn btn-emerald" @click="playFilm(rouletteWinner.filePath, 'Auto', 'TvPlusSpeakersCinema'); rouletteWinner = null">TV + Room Speakers</button>
-              <button class="btn btn-purple" @click="playFilm(rouletteWinner.filePath, 'Auto', 'CoupleCouchTv'); rouletteWinner = null">TV + 2 Headphones</button>
-              <button class="btn btn-gold" @click="quickAutoTuneAndLaunch('film', rouletteWinner); rouletteWinner = null">Auto-Optimal Play Here</button>
+              <button class="btn btn-emerald" @click="playFilm(rouletteWinner.filePath, 'Auto', 'TvPlusSpeakersCinema'); rouletteWinner = null">TV + Room speakers · Mirror</button>
+              <button class="btn btn-purple" @click="playFilm(rouletteWinner.filePath, 'Auto', 'CoupleCouchTv'); rouletteWinner = null">TV + 2 headphones · Mirror</button>
+              <button class="btn btn-gold" @click="quickAutoTuneAndLaunch('film', rouletteWinner); rouletteWinner = null">Play here</button>
               <button class="btn btn-pink" @click="spinRoulette">Spin Again!</button>
             </div>
           </div>

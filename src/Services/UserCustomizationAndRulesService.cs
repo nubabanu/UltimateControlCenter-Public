@@ -117,13 +117,14 @@ public sealed class CustomOptimizationTweak
 
 public sealed class BackgroundServicesMatrixConfig
 {
-    public bool BootPinUccToIgpu { get; set; } = true;
+    public int StartupChoicesVersion { get; set; }
+    public bool BootPinUccToIgpu { get; set; }
     public bool BootRealtekMultiStream { get; set; } = false;
-    public bool BootAudioSanitizer { get; set; } = true;
-    public bool BootAutoHdrConflictGuard { get; set; } = true;
+    public bool BootAudioSanitizer { get; set; }
+    public bool BootAutoHdrConflictGuard { get; set; }
     public bool BootAutoPrewarmCaches { get; set; } = true;
     public bool StartupMetadataAutoEnrich { get; set; } = true;
-    public bool WindowsLoginAutoStart { get; set; } = false;
+    public bool WindowsLoginAutoStart { get; set; } = true;
     public bool OledBurnInShield { get; set; } = false;
     public bool PerGameAutoPilotEqHz { get; set; } = true;
     public bool ControllerCouchListener { get; set; } = true;
@@ -248,6 +249,7 @@ public sealed class UserCustomizationAndRulesService : IDisposable
     private bool _engineStarted;
     private bool _prevGameActive;
     private bool _prevOnBattery;
+    private bool _processSnapshotReady;
     private HashSet<string> _prevProcessNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _ruleLastFiredUtc = new(StringComparer.OrdinalIgnoreCase);
     private string _cachedMoboVendor = "";
@@ -428,6 +430,13 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                 var loaded = JsonSerializer.Deserialize<UserCustomizationRootState>(raw, JsonOpts);
                 if (loaded is { Initialized: true })
                 {
+                    loaded.Services ??= new();
+                    if(loaded.Services.StartupChoicesVersion<11)
+                    {
+                        loaded.Services.BootPinUccToIgpu=loaded.Services.BootRealtekMultiStream=false;
+                        loaded.Services.BootAudioSanitizer=loaded.Services.BootAutoHdrConflictGuard=false;
+                        loaded.Services.StartupChoicesVersion=11;
+                    }
                     if (EnsureNonEmptyCollections(loaded))
                         SaveStateLocked(loaded);
                     return loaded;
@@ -473,16 +482,17 @@ public sealed class UserCustomizationAndRulesService : IDisposable
             },
             Services = new BackgroundServicesMatrixConfig
             {
-                BootPinUccToIgpu = true,
-                BootRealtekMultiStream = isOwner,
-                BootAudioSanitizer = true,
-                BootAutoHdrConflictGuard = true,
+                StartupChoicesVersion = 11,
+                BootPinUccToIgpu = false,
+                BootRealtekMultiStream = false,
+                BootAudioSanitizer = false,
+                BootAutoHdrConflictGuard = false,
                 StartupMetadataAutoEnrich = true,
-                WindowsLoginAutoStart = isOwner,
+                WindowsLoginAutoStart = true,
                 OledBurnInShield = hasOled,
                 PerGameAutoPilotEqHz = true,
                 ControllerCouchListener = true,
-                P2pPartyServerEnabled = isOwner, // Opt-in on friends' PCs so zero uninvited Windows Firewall prompt!
+                P2pPartyServerEnabled = false, // Opt-in on friends' PCs so zero uninvited Windows Firewall prompt!
                 AutoLaunchHwInfo = isOwner,
                 PassiveGameSessionTracker = true,
                 AchievementTrophyWatcher = true,
@@ -876,19 +886,36 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         return (added, updated, total);
     }
 
-    private static void ApplyUccIgpuPinRegistry(bool pinToIgpu)
+    internal static bool ApplyUccIgpuPinRegistry(bool pinToIgpu)
     {
+        if (PcProfileManager.LocalOnly) return false;
         try
         {
             string exe = Environment.ProcessPath ?? "";
-            if (string.IsNullOrEmpty(exe)) return;
+            if (string.IsNullOrEmpty(exe)) return false;
             using var gp = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
+            using var owned = Registry.CurrentUser.CreateSubKey(@"Software\UltimateControlCenter\OwnedGpuPreference");
+            const string igpu = "GpuPreference=1;";
+            object? previous = gp.GetValue(exe);
             if (pinToIgpu)
-                gp.SetValue(exe, "GpuPreference=1;", RegistryValueKind.String);
-            else
-                gp.DeleteValue(exe, throwOnMissingValue: false);
+            {
+                if (previous is string value && value == igpu) return true;
+                if (previous!=null) return false;
+                gp.SetValue(exe, igpu, RegistryValueKind.String);
+                if (gp.GetValue(exe) as string != igpu) return false;
+                owned.SetValue(exe, igpu, RegistryValueKind.String);
+                return true;
+            }
+            if (owned.GetValue(exe) as string != igpu) return true;
+            if (previous as string == igpu)
+            {
+                gp.DeleteValue(exe, throwOnMissingValue:false);
+                if (gp.GetValue(exe)!=null) return false;
+            }
+            owned.DeleteValue(exe, throwOnMissingValue:false);
+            return true;
         }
-        catch { }
+        catch {return false;}
     }
 
     public object UpdateBackgroundServicesMatrixPatch(JsonElement body)
@@ -939,6 +966,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         bool setMouseChord = HasStr("couchMouseChord", out string vMouseChord);
         bool setMicChord = HasStr("couchMicMuteChord", out string vMicChord);
 
+        if (setPinIgpu && live.BootPinUccToIgpu!=vPinIgpu && !ApplyUccIgpuPinRegistry(vPinIgpu))
+            return new {ok=false,message="GPU preference unchanged. Check Windows Graphics settings or whether this is an isolated session."};
         if (setPinIgpu) live.BootPinUccToIgpu = vPinIgpu;
         if (setRealtek) live.BootRealtekMultiStream = vRealtek;
         if (setSanitizer) live.BootAudioSanitizer = vSanitizer;
@@ -964,36 +993,21 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         }
 
         // Delegate ONLY the fields explicitly changed in this call to their owning authoritative subsystems
-        if (setPinIgpu) ApplyUccIgpuPinRegistry(vPinIgpu);
         if (setRealtek && vRealtek) { try { _audio?.EnsureRealtekMultiStreamEnabled(force: true); } catch { } }
         if (setSanitizer && vSanitizer) { try { _audio?.SanitizeBootAudioHealthNonDestructive(); } catch { } }
         if (setAutoHdr) { try { _hdrGuard?.SetAutoHdrGuardOnBoot(vAutoHdr); } catch { } }
         if (setAutoStart)
         {
-            if (_watchers != null)
-            {
-                try { _watchers.SetAutoStartEnabled(vAutoStart); } catch { }
-            }
-            else
-            {
-                try
-                {
-                    using var runKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-                    if (vAutoStart)
-                    {
-                        string exe = Environment.ProcessPath ?? "";
-                        if (!string.IsNullOrEmpty(exe))
-                            runKey.SetValue("UltimateControlCenter", NativeAutomationWatchersService.BuildAutoStartCommand(exe), RegistryValueKind.String);
-                    }
-                    else
-                    {
-                        runKey.DeleteValue("UltimateControlCenter", throwOnMissingValue: false);
-                    }
-                }
-                catch { }
-            }
+            if(_watchers==null)return new {ok=false,message="Sign-in service is unavailable."};
+            var login=_watchers.SetAutoStartEnabled(vAutoStart);
+            if(!JsonSerializer.SerializeToElement(login).GetProperty("ok").GetBoolean())return login;
         }
-        if (setP2p) { try { _friendsParty?.SetP2pServerEnabled(vP2p); } catch { } }
+        if (setP2p && _friendsParty!=null && _friendsParty.GetP2pServerEnabled()!=vP2p)
+        {
+            var changed=JsonSerializer.SerializeToElement(_friendsParty.SetP2pServerEnabled(vP2p));
+            if (!changed.TryGetProperty("ok",out var success) || success.ValueKind!=JsonValueKind.True)
+                return new {ok=false,message="Room Server could not be changed. Check Friends & Party."};
+        }
         if (setHwInfo) { try { _gameOverlay?.SetAutoLaunchHwInfo(vHwInfo); } catch { } }
         if (setPassive) { try { _playniteParity?.SetPassiveSessionTrackingEnabled(vPassive); } catch { } }
         if (setMeta) { try { _metaEnrich?.SetAutoEnrichOnStartup(vMeta); } catch { } }
@@ -1075,7 +1089,7 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         return new { ok = true, message = "Deleted custom optimization.", dashboard = GetFullDashboard() };
     }
 
-    public async Task<object> ExecuteCustomTweakActionAsync(string id, string mode)
+    public async Task<object> ExecuteCustomTweakActionAsync(string id, string mode, bool interactive = true)
     {
         CustomOptimizationTweak? twk;
         lock (_lock)
@@ -1097,6 +1111,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         ExecResult res;
         if (twk.RequiresAdmin && mode is "apply" or "undo" or "rollback")
         {
+            if (!interactive)
+                return new {ok=false,message=$"Admin action deferred. Open Customizations and select {mode} on {twk.Title}."};
             // Elevated PowerShell execution with clean temp .ps1 (avoids base64 -EncodedCommand AV heuristics)
             string tmpDir = Path.Combine(Path.GetTempPath(), "UCC-Scripts");
             Directory.CreateDirectory(tmpDir);
@@ -1234,7 +1250,7 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                     engineOn = _state.Services.CustomAutomationRulesEngine;
                     activeRules = engineOn ? _state.AutomationRules.Where(r => r.Enabled).ToList() : new();
                 }
-                if (!engineOn || activeRules.Count == 0) continue;
+                if (!engineOn || activeRules.Count == 0) { _processSnapshotReady=false; continue; }
 
                 var overlaySnap = _gameOverlay?.GetLiveSnapshot();
                 bool gameNow = overlaySnap?.IsGameActive == true;
@@ -1247,6 +1263,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                 HashSet<string> curProcs = needProcList
                     ? new HashSet<string>(ActiveProcessSnapshotService.Shared.GetSnapshot(1200).Stems, StringComparer.OrdinalIgnoreCase)
                     : _prevProcessNames;
+                if(needProcList && !_processSnapshotReady)_prevProcessNames=curProcs;
+                _processSnapshotReady=needProcList;
 
                 foreach (var rule in activeRules)
                 {
@@ -1378,11 +1396,10 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                 }
                 break;
             case "apply_tweak":
-                await ExecuteCustomTweakActionAsync(val, "apply");
-                return $"Applied Tweak '{val}'";
             case "undo_tweak":
-                await ExecuteCustomTweakActionAsync(val, "undo");
-                return $"Rolled Back Tweak '{val}'";
+                var outcome=await ExecuteCustomTweakActionAsync(val, rule.ActionType=="apply_tweak"?"apply":"undo",interactive:false);
+                var result=JsonSerializer.SerializeToElement(outcome);
+                return result.TryGetProperty("message",out var message)?message.ToString():"See action history.";
             case "run_script":
                 if (!string.IsNullOrEmpty(val))
                 {
@@ -1444,7 +1461,7 @@ public sealed class UserCustomizationAndRulesService : IDisposable
             }).ToList()
             : new List<OccasionPreset>();
 
-        string inviteUri = includePartyInvite && _friendsParty != null ? _friendsParty.BuildMyInviteUri() : "";
+        string inviteUri = includePartyInvite && _friendsParty != null ? _friendsParty.BuildMyInviteUri(prepare:false) : "";
 
         // Include unified v10+ ecosystem sections (Hydra custom catalog sources, Dynamic Smart Collections & LAN relay ports) with zero secrets/personal paths!
         string ccDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
@@ -2066,7 +2083,7 @@ $@"ULTIMATE CONTROL CENTER {AppVersionInfo.DisplayVersion} — FRIEND PORTABLE Q
         string? friendName = null,
         string? preferredUiLang = null,
         bool includeFriendPack = true,
-        bool mintScopedToken = true,
+        bool mintScopedToken = false,
         CancellationToken ct = default)
     {
         string tempWorkDir = Path.Combine(Path.GetTempPath(), $"ucc_sfe_build_{Guid.NewGuid():N}");
@@ -2132,31 +2149,14 @@ $@"ULTIMATE CONTROL CENTER {AppVersionInfo.DisplayVersion} — FRIEND PORTABLE Q
                     includeTweaks: true,
                     includeLinksAndIndexers: true,
                     includeAutomationRules: true,
-                    includePartyInvite: true);
+                    includePartyInvite: false);
                 var expEl = JsonSerializer.SerializeToElement(exported, JsonOpts);
                 if (expEl.TryGetProperty("pack", out var pkEl) && pkEl.ValueKind == JsonValueKind.Object)
                 {
                     friendPackNode = JsonNode.Parse(pkEl.GetRawText());
-                    if (pkEl.TryGetProperty("partyInviteUri", out var piEl) && piEl.ValueKind == JsonValueKind.String)
-                    {
-                        string rawPartyUri = (piEl.GetString() ?? "").Trim();
-                        if (rawPartyUri.StartsWith("ucc-party://", StringComparison.OrdinalIgnoreCase))
-                        {
-                            p2pInviteUri = scopedTokenMinted && !string.IsNullOrWhiteSpace(friendToken)
-                                ? Regex.Replace(rawPartyUri, @"([?&]key=)[^&]+", $"$1{Uri.EscapeDataString(friendToken)}", RegexOptions.IgnoreCase)
-                                : rawPartyUri;
-                        }
-                        else if (string.IsNullOrWhiteSpace(cloudInviteUri) && rawPartyUri.StartsWith("ucc-cloud://", StringComparison.OrdinalIgnoreCase) && !mintScopedToken)
-                        {
-                            cloudInviteUri = rawPartyUri;
-                        }
-                    }
-
-                    // Ensure the embedded Friend Pack never exposes the unrevocable master key when a scoped token was minted
-                    if (friendPackNode is JsonObject fpObj && scopedTokenMinted)
-                    {
-                        fpObj["partyInviteUri"] = !string.IsNullOrWhiteSpace(p2pInviteUri) ? p2pInviteUri : cloudInviteUri;
-                    }
+                    // Never embed the private room's general invitation in a portable build.
+                    if (friendPackNode is JsonObject fpObj)
+                        fpObj["partyInviteUri"] = scopedTokenMinted ? cloudInviteUri : "";
                 }
             }
 

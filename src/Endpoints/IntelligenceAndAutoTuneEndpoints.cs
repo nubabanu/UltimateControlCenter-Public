@@ -86,7 +86,7 @@ public static class IntelligenceAndAutoTuneEndpoints
             bool? autoOn = body.TryGetProperty("autoRestoreOnExit", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False ? a.GetBoolean() : null;
             bool restoreNow = body.TryGetProperty("restoreNow", out var r) && r.ValueKind == JsonValueKind.True;
             bool clear = body.TryGetProperty("clear", out var c) && c.ValueKind == JsonValueKind.True;
-            return Results.Json(await autoOpt.ControlSessionRestoreAsync(autoOn, restoreNow, clear));
+            return Results.Json(await autoOpt.ControlSessionRestoreAsync(autoOn, restoreNow, clear, body.TryGetProperty("id",out var id) && id.ValueKind==JsonValueKind.String?id.GetString():null));
         });
 
         // 2. Zero-Distraction Notification & Popup Control Deck (In-App + Windows 11 + Game Bar + AMD + Banners)

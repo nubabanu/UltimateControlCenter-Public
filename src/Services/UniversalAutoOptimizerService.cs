@@ -14,10 +14,19 @@ namespace UltimateControlCenter.Services;
 
 public sealed class UniversalAutoOptimizerConfig
 {
+    public int TuningChoicesVersion { get; set; }
+    internal void MigrateChoices()
+    {
+        if(TuningChoicesVersion>=11)return;
+        AutoOptimizeNewGamesOnScan=PreLaunchDllAndEngineHealer=AutoUnpackDormantSfxFolders=false;
+        FriendPcOsMutationsApproved=AutoMonitorMaxRefreshOnHotplug=AutoAudioHijackGuardOnHotplug=AutoPeripheralRawInputOnHotplug=false;
+        TuningChoicesVersion=11;
+    }
+
     // Master & Background Toggles (all user-configurable!)
     public bool Enabled { get; set; } = true;
-    public bool AutoOptimizeNewGamesOnScan { get; set; } = true;
-    public bool PreLaunchDllAndEngineHealer { get; set; } = true;
+    public bool AutoOptimizeNewGamesOnScan { get; set; }
+    public bool PreLaunchDllAndEngineHealer { get; set; }
 
     // Per-Game Optimizations
     public bool PinAllGamesToDiscreteGpu { get; set; } = true;
@@ -25,17 +34,17 @@ public sealed class UniversalAutoOptimizerConfig
     public bool Enable4GbLaaOnUnsignedX86 { get; set; } = true;
     public bool SkipSteamBinariesForLaa { get; set; } = true;
     public bool OptimizeUnityGfxJobs { get; set; } = true;
-    public bool AutoUnpackDormantSfxFolders { get; set; } = true;
+    public bool AutoUnpackDormantSfxFolders { get; set; }
 
     // Real-Time Future-Device Hotplug Guardian
-    public bool AutoMonitorMaxRefreshOnHotplug { get; set; } = true;
-    public bool AutoAudioHijackGuardOnHotplug { get; set; } = true;
-    public bool AutoPeripheralRawInputOnHotplug { get; set; } = true;
+    public bool AutoMonitorMaxRefreshOnHotplug { get; set; }
+    public bool AutoAudioHijackGuardOnHotplug { get; set; }
+    public bool AutoPeripheralRawInputOnHotplug { get; set; }
 
     // OS & Friend-PC Onboarding Policies
     public bool EnforceHighPerfPowerAndUsbNoSleep { get; set; } = true;
     public bool EnforceRawMouseInput { get; set; } = true;
-    public bool FriendPcOsMutationsApproved { get; set; } = true;
+    public bool FriendPcOsMutationsApproved { get; set; }
     public bool LaptopBatteryEcoAutopilot { get; set; } = true;
     public bool BluetoothStereoMicGuardEnabled { get; set; } = true;
     public bool AllowControllerHeadphoneJack { get; set; } = true;
@@ -183,15 +192,13 @@ public sealed class UniversalAutoOptimizerService : IDisposable
             if (!string.IsNullOrWhiteSpace(raw))
             {
                 var c = JsonSerializer.Deserialize<UniversalAutoOptimizerConfig>(raw, JsonOpts);
-                if (c != null) return c;
+                if (c != null) { c.MigrateChoices(); return c; }
             }
         }
         catch { }
-        var fresh = new UniversalAutoOptimizerConfig
-        {
-            FriendPcOsMutationsApproved = true
-        };
-        SaveJsonAtomic(_cfgPath, fresh);
+        var fresh = new UniversalAutoOptimizerConfig();
+        fresh.MigrateChoices();
+        if (!File.Exists(_cfgPath)) SaveJsonAtomic(_cfgPath, fresh);
         return fresh;
     }
 
@@ -336,9 +343,9 @@ public sealed class UniversalAutoOptimizerService : IDisposable
 
             if (snap.Enabled)
             {
-                if (snap.AutoMonitorMaxRefreshOnHotplug)
+                if (snap.FriendPcOsMutationsApproved && snap.AutoMonitorMaxRefreshOnHotplug)
                     CheckAndUpgradeDisplayRefreshRates("Startup Check");
-                if (snap.AutoAudioHijackGuardOnHotplug)
+                if (snap.FriendPcOsMutationsApproved && snap.AutoAudioHijackGuardOnHotplug)
                     CheckAndRestoreAudioDefaultsIfHijacked("Startup Check");
                 if (snap.AutoOptimizeNewGamesOnScan)
                     await OptimizeAllInstalledGamesAsync(onlyNewUnseenGames: true, unpackDormantSfx: false);
@@ -354,7 +361,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
                 if (!snap.Enabled) continue;
 
                 // Every 15s (<0.2 ms native CfgMgr32 call): detect newly plugged-in mouse, keyboard, controller, or wheel!
-                if (snap.AutoPeripheralRawInputOnHotplug)
+                if (snap.FriendPcOsMutationsApproved && snap.AutoPeripheralRawInputOnHotplug)
                     CheckUsbInputHotplugDelta(snap);
 
                 // Every ~5 minutes: check if Steam/Epic/GOG/Hydra finished installing a new game in the background!
@@ -413,7 +420,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
     private void OnWindowsDisplaySettingsChanged(object? sender, EventArgs e)
     {
         bool enabled;
-        lock (_lock) enabled = _cfg.Enabled && _cfg.AutoMonitorMaxRefreshOnHotplug;
+        lock (_lock) enabled = _cfg.Enabled && _cfg.FriendPcOsMutationsApproved && _cfg.AutoMonitorMaxRefreshOnHotplug;
         if (!enabled) return;
         if (DateTime.UtcNow < _suppressDisplayAutoUpgradeUntilUtc) return;
         if ((DateTime.UtcNow - _lastDisplayHotplugUtc).TotalSeconds < 4) return;
@@ -429,6 +436,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
         {
             await Task.Delay(1200); // let monitor EDID & Windows mode switch settle
             if (DateTime.UtcNow < _suppressDisplayAutoUpgradeUntilUtc) return;
+            lock(_lock)if(!_cfg.Enabled || !_cfg.FriendPcOsMutationsApproved || !_cfg.AutoMonitorMaxRefreshOnHotplug)return;
             CheckAndUpgradeDisplayRefreshRates("Display Hotplug");
         });
     }
@@ -436,7 +444,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
     private void TriggerAudioHotplugCheck(string trigger)
     {
         bool enabled;
-        lock (_lock) enabled = _cfg.Enabled && _cfg.AutoAudioHijackGuardOnHotplug;
+        lock (_lock) enabled = _cfg.Enabled && _cfg.FriendPcOsMutationsApproved && _cfg.AutoAudioHijackGuardOnHotplug;
         if (!enabled) return;
         if (DateTime.UtcNow < _intentionalAudioChangeUntilUtc) return;
         if ((DateTime.UtcNow - _lastAudioGuardFireUtc).TotalMilliseconds < 700) return;
@@ -446,6 +454,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
         {
             await Task.Delay(450);
             if (DateTime.UtcNow < _intentionalAudioChangeUntilUtc) return;
+            lock(_lock)if(!_cfg.Enabled || !_cfg.FriendPcOsMutationsApproved || !_cfg.AutoAudioHijackGuardOnHotplug)return;
             CheckAndRestoreAudioDefaultsIfHijacked(trigger);
         });
     }
@@ -543,6 +552,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
             {
                 incoming.ExcludedGames = new List<string>(_cfg.ExcludedGames);
             }
+            incoming.TuningChoicesVersion=11;
             _cfg = incoming;
             SaveConfigLocked();
         }
@@ -593,20 +603,14 @@ public sealed class UniversalAutoOptimizerService : IDisposable
 
         if (includeOsAndPower)
         {
-            // Explicit user-triggered Full Sweep counts as explicit approval on Friend PCs!
-            lock (_lock)
-            {
-                if (!_cfg.FriendPcOsMutationsApproved)
-                {
-                    _cfg.FriendPcOsMutationsApproved = true;
-                    SaveConfigLocked();
-                }
-            }
             var osRes = OptimizeOsPowerMouseAndHybridVram();
             summarySteps.AddRange(osRes);
         }
 
-        if (includeDevices)
+        bool canChangeDevices;
+        lock(_lock)canChangeDevices=_cfg.FriendPcOsMutationsApproved;
+        if(!canChangeDevices && includeDevices)summarySteps.Add("Device changes skipped. Approve Windows changes first.");
+        if (includeDevices && canChangeDevices)
         {
             var dispUpgrades = CheckAndUpgradeDisplayRefreshRates("Full Device Sweep");
             if (dispUpgrades.Count > 0)
@@ -652,11 +656,12 @@ public sealed class UniversalAutoOptimizerService : IDisposable
 
         var bat = UserCustomizationAndRulesService.ReadBatteryAndPowerState();
         bool skipPowerForLaptopBattery = cfg.LaptopBatteryEcoAutopilot && bat.HasBattery && bat.OnBattery;
-        bool osConsentOk = UserCustomizationAndRulesService.DetectIsOwnerRigFast() || cfg.FriendPcOsMutationsApproved;
+        bool osConsentOk = cfg.FriendPcOsMutationsApproved;
 
         if (!osConsentOk)
         {
-            notes.Add("Friend-PC Safe Mode: Skipped OS power/mouse changes until explicitly approved in Auto-Optimizer Studio");
+            notes.Add("Persistent Windows changes require approval in Auto-Optimizer Studio.");
+            return notes;
         }
         else if (skipPowerForLaptopBattery)
         {
@@ -730,9 +735,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
                     SaveLedgerLocked();
                 }
             }
-            using var expSer = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize");
-            expSer?.SetValue("StartupDelayInMSec", 0, RegistryValueKind.DWord);
-            notes.Add("Windows Game Mode ON + GameDVR Background Capture OFF + 0ms Explorer Startup Delay");
+            notes.Add("Windows Game Mode ON + GameDVR Background Capture OFF");
         }
         catch { }
 
@@ -764,7 +767,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
             lock (_lock) cfg = CloneConfig(_cfg);
             if (!cfg.Enabled) return;
             _ = OptimizeOsPowerMouseAndHybridVram();
-            if (cfg.AutoMonitorMaxRefreshOnHotplug)
+            if (cfg.FriendPcOsMutationsApproved && cfg.AutoMonitorMaxRefreshOnHotplug)
                 _ = CheckAndUpgradeDisplayRefreshRates("Boot Hardware Check");
         }
         catch { }
@@ -1655,7 +1658,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
         if (newlyAdded.Count == 0) return;
 
         // A new mouse, keyboard, controller, or wheel was just plugged in!
-        bool osConsentOk = UserCustomizationAndRulesService.DetectIsOwnerRigFast() || cfg.FriendPcOsMutationsApproved;
+        bool osConsentOk = cfg.FriendPcOsMutationsApproved;
         var bat = UserCustomizationAndRulesService.ReadBatteryAndPowerState();
         bool onLaptopBattery = cfg.LaptopBatteryEcoAutopilot && bat.HasBattery && bat.OnBattery;
 

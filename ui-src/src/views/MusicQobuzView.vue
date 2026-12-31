@@ -1,9 +1,16 @@
 <script setup>
+function showExperience(track){
+  const t=track || jukebox.album?.tracks?.[jukebox.trackIndex];
+  const file=t?.filePath || t?.path || t?.raw?.filePath || t?.raw?.path || '';
+  const id=t?.experienceKey || t?.raw?.experienceKey || '';
+  if (t && !id && !file) return notify('Choose an available local recording to review its settings.',true);
+  window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:'music',id,file,tab:0}}));
+}
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
   store, api, notify, ostCoverUrl, universalCoverUrl, setAmbientAura,
   loadMusicOverview, loadUniversalMusic, loadCollections, openCollectionPicker,
-  openAutoTuneModal, quickAutoTuneAndLaunch, switchTab,
+  openAutoTuneModal, switchTab,
   isInSavedLibrary, toggleSavedLibrary, removeFromSavedLibrary,
   getActiveMediaDownload, formatDownloadingBadge, getUnmatchedActiveDownloadsForDomain, pollDownloadsBadge
 } from '../stores/appStore';
@@ -296,10 +303,10 @@ const unifiedAlbums = computed(() => {
 
   for (const la of localAlbumsRaw.value) {
     list.push({
-      uid: `dl_${la.album}`,
+      uid: 'dl_'+(la.editionKey || la.album),
       kind: 'downloaded',
       priority: 0,
-      id: la.album,
+      id: la.editionKey || la.album,
       title: la.album,
       artist: la.artist || 'Downloaded Library',
       albumTitle: la.album,
@@ -488,6 +495,7 @@ const unifiedSongs = computed(() => {
       source: 'local',
       id: t.id,
       itemId: t.id,
+      experienceKey: t.experienceKey || '',
       filePath: t.filePath || t.path || '',
       instrumentalPath: t.instrumentalPath || '',
       title: t.title,
@@ -520,6 +528,7 @@ const unifiedSongs = computed(() => {
         source: 'ost',
         id: t.id,
         itemId: t.itemId,
+        experienceKey: t.experienceKey || '',
         albumId: t.albumId,
         trackIndex: t.trackIndex,
         filePath: t.filePath || t.path || '',
@@ -708,23 +717,26 @@ onUnmounted(() => {
   if (songsObserver) { songsObserver.disconnect(); songsObserver = null; }
 });
 
+function editionTracks(alb) {
+  const members=new Set(alb.raw?.trackIds || []);
+  if (alb.raw?.editionKey) return localTracks.value.filter(t=>t.editionKey===alb.raw.editionKey);
+  return localTracks.value.filter(t=>members.has(t.id));
+}
 function playUnifiedAlbum(alb) {
   if (alb.kind === 'downloaded') {
-    const tracks = localTracks.value.filter(t => t.album.toLowerCase() === alb.title.toLowerCase());
+    const tracks = editionTracks(alb);
     if (!tracks.length) return;
-    quickAutoTuneAndLaunch('music', alb.raw);
     playUniversalTrack(tracks[0], tracks, { id: alb.uid, gameName: alb.artist, albumTitle: alb.title, primaryFormat: alb.format, coverUrl: alb.coverUrl });
   } else if (alb.kind === 'playlist') {
     playCustomMusicAlbum(alb.raw, 0);
   } else {
-    quickAutoTuneAndLaunch('music', alb.raw);
     playOstAlbum(alb.id, 0);
   }
 }
 
 function inspectUnifiedAlbum(alb) {
   if (alb.kind === 'downloaded') {
-    const tracks = localTracks.value.filter(t => t.album.toLowerCase() === alb.title.toLowerCase());
+    const tracks = editionTracks(alb);
     localAlbumModal.value = { album: alb, tracks };
   } else if (alb.kind === 'playlist') {
     switchTab('tab-collections');
@@ -735,6 +747,7 @@ function inspectUnifiedAlbum(alb) {
 
 function mapSongToJukeboxTrack(s) {
   return {
+    experienceKey:s.experienceKey||s.raw?.experienceKey||'',
     id: s.id,
     itemId: s.itemId,
     albumId: s.albumId || '',
@@ -754,15 +767,14 @@ function mapSongToJukeboxTrack(s) {
 
 function playSongRow(song) {
   const all = filteredSongs.value;
-  const idx = all.findIndex(x => (song.uid && x.uid === song.uid) || x.id === song.id);
-  const start = idx >= 60 ? Math.max(0, idx - 30) : 0;
-  const windowSlice = all.length ? all.slice(start, start + 120) : [song];
-  const queue = windowSlice.map(mapSongToJukeboxTrack);
-  let chosen = queue.find(x => x.id === song.id && (song.trackIndex == null || x.trackIndex === (song.trackIndex ?? -1)));
-  if (!chosen) {
-    chosen = mapSongToJukeboxTrack(song);
-    queue.unshift(chosen);
-  }
+  let idx = all.indexOf(song);
+  if (idx < 0 && song.experienceKey) idx = all.findIndex(t => t.experienceKey === song.experienceKey);
+  if (idx < 0 && !song.experienceKey && song.uid) idx = all.findIndex(t => t.uid === song.uid);
+  const start = idx >= 60 ? idx - 30 : 0;
+  const queue = all.slice(start, start + 120).map(mapSongToJukeboxTrack);
+  const chosen = mapSongToJukeboxTrack(song);
+  if (idx < 0) queue.unshift(chosen);
+  else queue[idx - start] = chosen;
   playUniversalTrack(chosen, queue, { id: 'unified-songs', gameName: song.artist, albumTitle: song.album, primaryFormat: song.format, coverUrl: song.coverUrl });
 }
 
@@ -780,7 +792,7 @@ function resolveAlbumFolderPath(alb) {
   if (!alb) return '';
   if (alb.raw?.folderPath) return alb.raw.folderPath;
   if (alb.kind === 'downloaded') {
-    const trk = localTracks.value.find(t => (t.album || '').toLowerCase() === (alb.title || '').toLowerCase());
+    const trk = editionTracks(alb)[0];
     if (trk?.filePath) return trk.filePath.replace(/[\\/][^\\/]+$/, '');
   }
   return store.universalMusicLibrary?.libraryDir || '';
@@ -862,7 +874,7 @@ async function confirmPendingDelete() {
     if (r.ok) {
       await loadUniversalMusic(true);
       if (localAlbumModal.value) {
-        const left = localTracks.value.filter(t => t.album.toLowerCase() === localAlbumModal.value.album.title.toLowerCase());
+        const left = editionTracks(localAlbumModal.value.album);
         if (!left.length) localAlbumModal.value = null;
         else localAlbumModal.value = { ...localAlbumModal.value, tracks: left };
       }
@@ -1093,6 +1105,7 @@ async function rescanAllMusic() {
         </p>
       </div>
       <div class="btn-row" style="flex-wrap:wrap;">
+        <button class="btn btn-cyan" @click="showExperience()">Experience</button>
         <button class="btn btn-indigo" :class="subTab === 'library' ? 'tab-active' : 'tab-idle'" @click="subTab = 'library'">
           <BreezeIcon name="music" :size="13" /> My Music ({{ totalTrackCount }})
         </button>
@@ -1370,7 +1383,7 @@ async function rescanAllMusic() {
                 <div class="poster-sub">{{ pl.artistsPreview || 'Qobuz Synced Playlist' }}</div>
               </div>
               <div class="btn-row">
-                <button class="btn btn-sm btn-indigo" style="flex:1;" @click="quickAutoTuneAndLaunch('music', pl); musicAct('deepLink', { uri: pl.deepLink })"><BreezeIcon name="play" :size="12" /> Qobuz</button>
+                <button class="btn btn-sm btn-indigo" style="flex:1;" @click="musicAct('deepLink', { uri: pl.deepLink })"><BreezeIcon name="play" :size="12" /> Qobuz</button>
                 <button class="btn btn-sm btn-indigo" title="View Tracks" @click="openPlaylistTracks(pl)"><BreezeIcon name="list" :size="13" /></button>
                 <button class="btn btn-sm btn-rose" title="Hide Playlist" @click="hideQobuzPlaylist(pl.id, pl.name)"><BreezeIcon name="x" :size="12" /></button>
               </div>
@@ -1599,7 +1612,8 @@ async function rescanAllMusic() {
               <div v-else class="btn-row" style="gap:4px;">
                 <button class="btn btn-sm btn-emerald" @click="playSongRow(t)"><BreezeIcon name="play" :size="11" /> Play</button>
                 <button class="btn btn-sm btn-cyan" title="Analyze BPM / Key / Mood for this single track" @click="analyzeSingleSong(t)">BPM</button>
-                <button class="btn btn-sm btn-teal" title="Add to Custom Playlist" @click="openCollectionPicker('music', { itemId: t.itemId, title: t.title, subtitle: t.artist, coverUrl: t.coverUrl, source: t.source, trackIndex: t.trackIndex ?? -1, durationSec: t.durationSec || 0 })"><BreezeIcon name="plus" :size="11" /></button>
+                <button class="btn btn-sm btn-teal" title="Add to Custom Playlist" @click="openCollectionPicker('music', { itemId: t.itemId, experienceKey: t.experienceKey, title: t.title, subtitle: t.artist, coverUrl: t.coverUrl, source: t.source, trackIndex: t.trackIndex ?? -1, durationSec: t.durationSec || 0 })"><BreezeIcon name="plus" :size="11" /></button>
+                <button v-if="t.filePath || t.path || t.raw?.filePath || t.raw?.path" class="btn btn-sm btn-cyan" @click.stop="showExperience(t)">Experience</button>
                 <button class="btn btn-sm btn-indigo" title="Show Installed Track File in Explorer" @click="openMusicItemFolder(t.filePath || t.raw?.filePath || t.raw?.path)"><BreezeIcon name="folder" :size="11" /></button>
                 <button class="btn btn-sm btn-rose" title="Move Track to Recycle Bin" @click="t.kind === 'downloaded' ? askDeleteLocalTrack(t.raw) : askDeleteOstTrack(t)"><BreezeIcon name="trash" :size="11" /></button>
               </div>
@@ -1692,7 +1706,8 @@ async function rescanAllMusic() {
             </div>
             <div class="btn-row" style="gap:4px;">
               <button class="btn btn-sm btn-emerald" @click="playUniversalTrack(t, localAlbumModal.tracks)">Play</button>
-              <button class="btn btn-sm btn-indigo" title="Show Installed Track File in Explorer" @click="openMusicItemFolder(t.filePath || t.path)"><BreezeIcon name="folder" :size="11" /></button>
+              <button v-if="t.filePath || t.path || t.raw?.filePath || t.raw?.path" class="btn btn-sm btn-cyan" @click.stop="showExperience(t)">Experience</button>
+                <button class="btn btn-sm btn-indigo" title="Show Installed Track File in Explorer" @click="openMusicItemFolder(t.filePath || t.path)"><BreezeIcon name="folder" :size="11" /></button>
               <button class="btn btn-sm btn-rose" title="Move Track to Recycle Bin" @click="askDeleteLocalTrack(t)"><BreezeIcon name="trash" :size="11" /></button>
             </div>
           </div>
