@@ -152,7 +152,7 @@ public sealed partial class CinemaAndSystemService
     {
         if(sub==null)return null;
         string stamp=SidecarStamp(file,sub);
-        lock(AvLock)return ReadRules().Timing.TryGetValue(key,out var record)&&record.Stamp==stamp?record.Fit:null;
+        lock(AvLock)return ReadRules().Timing.TryGetValue(key,out var record)&&record.Stamp==stamp && record.Fit.Reason!="insufficient-reference"?record.Fit:null;
     }
     public async Task<CinemaTiming.Fit?> MeasureGermanAsync(string file,AvMedia media)
     {
@@ -162,7 +162,9 @@ public sealed partial class CinemaAndSystemService
         var cues=Wave4SemanticMediaAndHardwareService.ParseSrtCues(await File.ReadAllTextAsync(sidecar));
         var track=media.Subs.OrderBy(t=>t.Language is "de" or "ger" or "deu"?0:t.Language=="eng"?1:2).First();
         var reference=await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(_runner,file,track.Index,track.Codec=="hdmv_pgs_subtitle");
+        if(reference.Count==0)return null;
         var fit=CinemaTiming.Measure(cues.Select(x=>x.StartMs),reference);
+        if(fit.Reason=="insufficient-reference")return fit;
         if(stamp!=SidecarStamp(file,sidecar))return null;
         lock(AvLock)
         {

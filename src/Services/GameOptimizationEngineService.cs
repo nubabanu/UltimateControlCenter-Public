@@ -1024,6 +1024,8 @@ public sealed partial class GameOptimizationEngineService
                     string bakPath = Path.Combine(bkDir, bakName);
                     File.Copy(t.Path, bakPath, overwrite: true);
                     manifest.Files.Add(new BackupFileEntry(t.Path, bakPath));
+                    // Journal every completed backup before its corresponding write, even on a partial apply.
+                    AtomicJsonStore.WriteJson(Path.Combine(bkDir, "manifest.json"), manifest, JsonOpts);
                     File.WriteAllText(t.Path, nxt, new UTF8Encoding(false));
                 }
             }

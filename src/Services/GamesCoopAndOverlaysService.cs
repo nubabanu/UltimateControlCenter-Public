@@ -1053,7 +1053,8 @@ public sealed class GamesCoopAndOverlaysService
         var appGroups = games.Where(x => x["isInstalled"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true
                 && Path.IsPathFullyQualified(x["exe"]?.ToString()??""))
             .GroupBy(x=>x["exe"]!.ToString(),StringComparer.OrdinalIgnoreCase);
-        var installs=hdrList.Concat(skList).Concat(optiList).Concat(dxvkList).Where(m=>m["installed"]?.GetValue<bool>()==true).ToArray();
+        var installs=hdrList.Concat(skList).Concat(optiList).Where(m=>m["installed"]?.GetValue<bool>()==true)
+            .Concat(dxvkList.Where(m=>m["installed"]?.GetValue<bool>() ?? m["files_added"] is JsonArray)).ToArray();
         foreach(var group in appGroups)
         {
             var primary=group.OrderByDescending(g=>g["hasCustomRtss"]?.GetValue<bool>()==true)

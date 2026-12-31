@@ -2945,6 +2945,7 @@ end)
             string delayArgs = string.Concat(options.Select(opt => $" --{opt.Key}={opt.Value}"));
             if (outputs.Any(o=>o.Id==policy.Route) && WasapiRoute(policy.Route) is {} route)
                 delayArgs += " --audio-device=" + route;
+            else delayArgs += " --audio-device=auto";
             if (german != null && effDualSub == "off")
                 delayArgs += $" --sub-auto=no --sub-file=\"{german}\"";
             string native4KShaderOverride = ShaderPolicy(policy, media, activeScreen, playState.MpvUpscaler);
@@ -3231,7 +3232,8 @@ end)
                 if (refOnsets.Count >= 8)
                 {
                     var measuredFit = CinemaTiming.Measure(cues.Select(x=>x.StartMs), refOnsets);
-                    sync = new LinearSyncSolution(measuredFit.Speed, measuredFit.DelayMs, measuredFit.Reason, measuredFit.After,
+                    sync = new LinearSyncSolution(measuredFit.Reliable ? measuredFit.Speed : 1,
+                        measuredFit.Reliable ? measuredFit.DelayMs : 0, measuredFit.Reason, measuredFit.After,
                         measuredFit.After/(double)Math.Max(1,measuredFit.Samples),measuredFit.Reliable);
                     if (sync.HasChange)
                     {

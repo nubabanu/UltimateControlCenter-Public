@@ -121,8 +121,14 @@ public sealed partial class CinemaAndSystemService
             var error=StoreAv(request,key,mode,device);
             if(error!=null)return Error(error);
         }
-        var (profile,source,local)=ResolveRules(key,mode,device);
-        var revision=VersionOf(key,mode,device);
+        AvProfile profile;
+        string source,revision;
+        AvPolicyEntry? local;
+        lock(AvLock)
+        {
+            (profile,source,local)=ResolveRules(key,mode,device);
+            revision=Digest(new {key,mode,device,policy=profile,source,local});
+        }
         if(action is "preview" or "apply" or "live" or "restore")
         {
             if(request.Revision!=revision)return Error("Settings changed. Refresh first.");
@@ -134,7 +140,9 @@ public sealed partial class CinemaAndSystemService
         var media=film?await ProbeAvAsync(file):null;
         string? sub=film?GermanSidecar(file):null;
         var fit=action=="measure" && media!=null?await MeasureGermanAsync(file,media):KnownTiming(titleKey,file,sub);
-        var options=media!=null?AvOptions(media,selected,profile,fit,sub!=null):null;
+        var offsets=_currentOffsets;
+        if(!film || offsets==null || !ids.Contains(offsets.Pid) || !string.Equals(offsets.File,file,StringComparison.OrdinalIgnoreCase))offsets=null;
+        var options=media!=null?AvOptions(media,selected,profile,fit,sub!=null,offsets?.Subtitle??0,offsets?.Audio??0):null;
         if(options!=null)options["audio-device"]=outputs.Any(o=>o.Id==profile.Route)?WasapiRoute(profile.Route)??"auto":"auto";
         string? status=null;
         if(action=="live" && options!=null)
@@ -158,7 +166,7 @@ public sealed partial class CinemaAndSystemService
             plan=GamePlan(game,selected,profile,tuning,titleKey,request);
         }
         var snap=metrics.GetLiveSnapshot();
-        bool observed=game!=null && ids.Count>0 && snap.IsGameActive && string.Equals(Path.GetFileName(snap.ActiveExe),Path.GetFileName(file),StringComparison.OrdinalIgnoreCase);
+        bool observed=game!=null && ids.Contains(snap.ActiveProcessId) && snap.IsGameActive && string.Equals(Path.GetFileName(snap.ActiveExe),Path.GetFileName(file),StringComparison.OrdinalIgnoreCase);
         var evidence=game==null?null:new {
             exe=Path.GetFileName(file),engine=game["engine"],hdr=game["hdrStatus"],injections=game["avEvidence"],rtssHookOverride=game["avHookOverride"],
             rtssLimit=game["fpsCap"+selected.Mode],suggested=SuggestedCap(selected.Mode),customRtss=game["hasCustomRtss"],

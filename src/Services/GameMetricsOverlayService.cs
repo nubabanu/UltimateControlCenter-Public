@@ -127,6 +127,7 @@ public sealed class GamePerfRecord
 
 public sealed class OverlayLiveSnapshot
 {
+    public int ActiveProcessId { get; set; }
     public bool Visible { get; set; }
     public string Mode { get; set; } = "Full";
     public string Corner { get; set; } = "top-left";
@@ -1945,6 +1946,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     HwInfoSm2Expired = _hwSm2ExpiredCache,
                     IsGameActive = isGame,
                     ActiveApp = isGame ? PrettyGameName(activeExe) : "Desktop",
+                    ActiveProcessId = isGame ? activePid : 0,
                     ActiveExe = isGame ? activeExe : "",
                     ActiveApi = isGame ? activeApi : "",
                     GpuProfile = _cachedGpuProfile,

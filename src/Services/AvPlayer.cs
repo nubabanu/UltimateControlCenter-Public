@@ -97,6 +97,8 @@ public sealed partial class CinemaAndSystemService
         return !ack.Ok?"player-rejected":blocked?"different-track":"player-accepted";
     }
 
+    private sealed record PlaybackOffsets(string File,int Pid,int Subtitle,int Audio,long Generation);
+    private static volatile PlaybackOffsets? _currentOffsets;
     private static long _generation;
     private async Task FollowPlaybackAsync(string path,AvMedia media,AvScreen prior,string? subtitle,bool measure,int delay,int audio,CinemaTiming.Fit? alignment)
     {
@@ -113,13 +115,16 @@ public sealed partial class CinemaAndSystemService
             {
                 await Task.Delay(first?650:misses>0?1100:3200);
                 if(mine!=Interlocked.Read(ref _generation))break;
-                var read=await QueryMpvIpcPropertiesAsync(["path","current-tracks/sub"],700);
+                var read=await QueryMpvIpcPropertiesAsync(["path","current-tracks/sub","pid"],700);
                 if(read==null || !read.TryGetValue(1,out var file)||file.ValueKind!=JsonValueKind.String
                     || !string.Equals(file.GetString(),path,StringComparison.OrdinalIgnoreCase))
                 {
-                    if(++misses>=6)break;
+                    if(++misses>=(first?30:6))break;
                     continue;
                 }
+                if(mine!=Interlocked.Read(ref _generation))break;
+                if(read.TryGetValue(3,out var pid) && pid.ValueKind==JsonValueKind.Number && pid.TryGetInt32(out int process))
+                    _currentOffsets=new(path,process,delay,audio,mine);
                 misses=0;
                 first=false;
                 var now=ScreenNow();
@@ -151,7 +156,7 @@ public sealed partial class CinemaAndSystemService
                     }
                     else lastTrack=current;
                 }
-                if(!policy.Follow && !retimed && subtitle==null && policy.Timing!="manual")break;
+                if(!policy.Follow && !retimed && subtitle==null && policy.Timing!="manual" && audio==0 && delay==0)break;
                 if(policy.Follow && switchOutput)
                 {
                     var opts=AvOptions(media,now,policy,null,false,delay,audio);
@@ -165,5 +170,10 @@ public sealed partial class CinemaAndSystemService
             }
         }
         catch(Exception ex){_runner.Log("AV","Playback monitor paused • "+ex.GetType().Name);}
+        finally
+        {
+            var active=_currentOffsets;
+            if(active?.Generation==mine) Interlocked.CompareExchange(ref _currentOffsets,null,active);
+        }
     }
 }

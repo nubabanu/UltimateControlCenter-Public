@@ -67,7 +67,7 @@ export const EXTENDED_PHRASES_TR = {
   "Focus the running title within five seconds. Only its foreground window is sampled. The last two images stay in memory until you close this panel.": "Beş saniye içinde çalışan başlığa geçin. Yalnızca ön plandaki penceresi örneklenir. Son iki görüntü panel kapanana kadar bellekte kalır.",
   "Brightness jump threshold": "Parlaklık sıçrama eşiği",
   "Capture sample": "Örnek al",
-  "A dark capture may mean protected video. Cuts can trigger alerts. This cannot exclude fast flicker or certify HDR.": "Karanlık görüntü korumalı video olabilir. Sahne geçişleri uyarı verebilir. Hızlı titreme veya HDR bu yolla doğrulanamaz.",
+  "A dark capture may mean protected video. Cuts can trigger alerts. This cannot exclude fast flicker or certify HDR.": "Karanlık görüntü korumalı video olabilir. Sahne geçişleri uyarı verebilir. Hızlı titreme olasılığı dışlanamaz ve HDR doğrulanamaz.",
   "Dark or blocked": "Karanlık veya engelli",
   "Check brightness changes": "Parlaklık değişimlerini kontrol et",
   "Brightness jumps": "Parlaklık sıçramaları",

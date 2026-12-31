@@ -184,7 +184,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
               <p v-if="mode==='global'" class="warn">{{tr('Changes affect every title in this library without an override.')}}</p>
               <p v-if="mode && mode!=='global' && mode!==r.active.mode">{{tr('Offline preview. HDR will be checked when this display connects.')}}</p>
               <p v-if="missing.length" class="warn">{{tr('Missing injection file')}} · {{missing.join(', ')}}</p>
-              <template v-if="!tab">
+              <fieldset v-if="!tab" :disabled="busy">
                 <template v-if="film">
                   <div class="signal" v-if="r.media">
                     <b>{{r.media.width}}×{{r.media.height}} · {{r.media.transfer}} · {{r.media.primaries}} · {{r.media.pixelFormat}}</b>
@@ -236,7 +236,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   <button class="btn" :disabled="busy||changed||(film&&!r.live)" @click="run(film?'live':'preview')">{{tr(film?'Apply to mpv':'Preview changes')}}</button>
                 </footer>
                 <p v-if="film">{{tr('Start the film in mpv. Shader changes take effect on reopen. Other players keep their own settings.')}}</p>
-              </template>
+              </fieldset>
               <template v-else>
                 <div v-if="!film" class="av-row">
                   <button class="btn" :disabled="busy||changed" @click="run('preview')">{{tr('Preview changes')}}</button>
@@ -310,7 +310,8 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
 </template>
 
 <style scoped>
-.av-shade{position:fixed;inset:0;display:grid;place-items:center;z-index:2100;background:#03070bc9}
+fieldset{margin:0;padding:0;min-width:0;border:0}
+.av-shade{position:fixed;inset:0;display:grid;place-items:center;z-index:1290;background:#03070bc9}
 .av-window{display:flex;flex-direction:column;width:min(1240px,96vw);height:min(920px,94vh);background:var(--bg-card,#10171d);border:1px solid var(--border);border-radius:14px;overflow:hidden;color:var(--text-main);font-size:13px;line-height:1.55;box-shadow:0 12px 64px #0008}
 .av-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
 header.av-row{padding:14px 20px;margin:0;border-bottom:1px solid var(--border)}
