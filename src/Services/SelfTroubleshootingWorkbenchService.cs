@@ -619,6 +619,8 @@ public sealed class SelfTroubleshootingWorkbenchService
             hotkeyLoopAlive = hkDiag.LoopAlive,
             shortcuts = hkDiag.Statuses,
             failedHotkeyCount = hkDiag.Statuses.Count(s => s.Enabled && !s.Registered),
+            failedHotkeyDetails = string.Join(" · ", hkDiag.Statuses.Where(s => s.Enabled && !s.Registered)
+                .Select(s => $"{s.Label} ({s.Hotkey}) — {s.StatusNote}")),
             possibleHotkeyHolders = runningHotkeyHolders.DistinctBy(x => ((dynamic)x).name).ToList(),
             keyboardMedia = kbMedia,
             osInputReadBack = osInputProof
@@ -2167,9 +2169,9 @@ public sealed class SelfTroubleshootingWorkbenchService
                 id = "periph_hotkey_conflict",
                 severity = "warn",
                 category = "Peripherals & Hotkeys",
-                title = $"{failedHotkeys} Global Shortcut(s) Blocked by Another Background App",
-                whatHappened = $"Win32 RegisterHotKey reported {failedHotkeys} shortcut conflict(s).",
-                rootCause = "An external overlay (GeForce Experience, Radeon Hotkeys, PowerToys, or ShareX) registered the same key chord first.",
+                title = $"{failedHotkeys} global shortcut(s) unavailable",
+                whatHappened = inputTracerNode?["failedHotkeyDetails"]?.GetValue<string>() ?? "Shortcut registration failed.",
+                rootCause = "Check the binding in Customization & Automations. Windows may reserve this combination or another app may be using it.",
                 fixSource = "workbench",
                 fixAction = "rebind_global_hotkeys",
                 fixLabel = "1-Click Re-Register Shortcuts",

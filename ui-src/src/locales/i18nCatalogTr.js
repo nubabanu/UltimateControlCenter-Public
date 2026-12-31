@@ -2606,6 +2606,7 @@ export const EXTENDED_PHRASES_TR = {
   "Exa Neural Primary (+ Local Fallback)": "Önce Exa Neural (+ Yerel Yedek)",
   "EXACT COMPILED SYSTEM PROMPT": "DERLENMİŞ TAM SİSTEM KOMUTU (SYSTEM PROMPT)",
   "Exact or partial speaker/headset name": "Tam veya kısmi hoparlör/kulaklık adı",
+  "Assessment": "Değerlendirme",
   "Exact Root Cause:": "Kesin Kök Neden:",
   "Executable / .bat / .lnk": "Çalıştırılabilir Dosya / .bat / .lnk",
   "Executable Path (.exe)": "Çalıştırılabilir Dosya Yolu (.exe)",

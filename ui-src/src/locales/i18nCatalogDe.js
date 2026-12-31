@@ -2609,6 +2609,7 @@ export const EXTENDED_PHRASES_DE = {
   "Exa Neural Primary (+ Local Fallback)": "Exa Neural primär (+ Lokaler Fallback)",
   "EXACT COMPILED SYSTEM PROMPT": "EXAKT KOMPILIERTER SYSTEM-PROMPT",
   "Exact or partial speaker/headset name": "Vollständiger oder teilweiser Lautsprecher-/Headset-Name",
+  "Assessment": "Einschätzung",
   "Exact Root Cause:": "Genaue Ursache:",
   "Executable / .bat / .lnk": "Programmdatei / .bat / .lnk",
   "Executable Path (.exe)": "Programmpfad (.exe)",

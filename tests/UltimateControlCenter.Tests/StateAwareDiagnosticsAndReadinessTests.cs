@@ -8,6 +8,20 @@ namespace UltimateControlCenter.Tests;
 [Collection("PcProfileSerialTests")]
 public sealed class StateAwareDiagnosticsAndReadinessTests
 {
+    [Theory]
+    [InlineData("DWM.EXE", "")]
+    [InlineData("dwm.exe", @"C:\Windows\System32\dwm.exe")]
+    [InlineData("other.exe", @"C:\Windows\System32\other.exe")]
+    public void SystemComponentIsNeverTreatedAsAGame(string name, string path)
+    {
+        var classification = SystemCrashAndSelfDoctorService.ClassifyCrashTargetKind(name, path, DateTime.UtcNow);
+        Assert.Equal("windows_component", classification.TargetKind);
+        Assert.Equal("PC Stability", classification.Domain);
+        var record = SystemCrashAndSelfDoctorService.ClassifyApplicationCrash(name, path, "dwmcore.dll", "", "0x889800D2", classification.TargetKind, DateTime.UtcNow);
+        Assert.Empty(record.FixAction);
+        Assert.DoesNotContain("shader", record.Cause, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public void SmartCrashClassifier_SeparatesDevCli_OldAppBuilds_DesktopApps_AndRealGames()
     {

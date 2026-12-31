@@ -544,7 +544,7 @@ function healthImpactLabel(sev) {
               <strong>What happened:</strong> {{ f.whatHappened }}
             </div>
             <div style="font-size:12px;color:var(--text-cyan);">
-              <strong>Exact Root Cause:</strong> {{ f.exactCause }}
+              <strong>Assessment</strong> {{ f.exactCause }}
             </div>
           </div>
           <div class="btn-row" style="gap:6px;flex-wrap:wrap;">

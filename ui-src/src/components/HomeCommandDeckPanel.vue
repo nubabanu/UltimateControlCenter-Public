@@ -315,7 +315,7 @@ onUnmounted(() => {
                   <strong>What happened:</strong> {{ prob.whatHappened }}
                 </div>
                 <div v-if="prob.rootCause" style="font-size:11.5px;color:var(--text-cyan);">
-                  <strong>Exact Root Cause:</strong> {{ prob.rootCause }}
+                  <strong>Assessment</strong> {{ prob.rootCause }}
                 </div>
               </div>
 

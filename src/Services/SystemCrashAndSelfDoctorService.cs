@@ -313,7 +313,11 @@ public sealed class SystemCrashAndSelfDoctorService
         }
         gameCrashes = gameCrashes.OrderBy(c => c.HoursAgo).ToList();
 
-        foreach (var gc in gameCrashes.Where(c => c.HoursAgo <= 72 && !c.SupersededByNewerBuild && c.TargetKind != "dev_cli").Take(5))
+        var displayFaults = ScanDwmAndAmdKernelFaults();
+        foreach (var gc in gameCrashes.Where(c => c.HoursAgo <= 72 && !c.SupersededByNewerBuild && c.TargetKind != "dev_cli"
+            && !(c.TargetKind == "windows_component" && c.ExeName.Equals("dwm.exe", StringComparison.OrdinalIgnoreCase)
+                 && c.ExceptionCode.Equals("0x889800d2", StringComparison.OrdinalIgnoreCase)
+                 && displayFaults.DwmCount > 0)).Take(5))
         {
             string sev = gc.TargetKind == "desktop_app"
                 ? (gc.HoursAgo <= 24 ? "warn" : "info")
@@ -347,9 +351,7 @@ public sealed class SystemCrashAndSelfDoctorService
         if (kp41Last24h > 0)
         {
             var latestKp = sysEvents.FirstOrDefault(e => e.EventId is 41 or 6008);
-            string corrGame = latestKp?.Summary.Contains("While Launching", StringComparison.OrdinalIgnoreCase) == true
-                ? latestKp.Summary
-                : $"{kp41Last24h} Unexpected Whole-PC Crash / Reboot(s) in Last 24h (Event {latestKp?.EventId ?? 41})";
+            string corrGame = latestKp?.Summary ?? $"Unexpected shutdown (Event {latestKp?.EventId ?? 41})";
             rawFindings.Add(new DoctorFinding
             {
                 Id = $"sys_kp41_{latestKp?.Time ?? "recent"}".Replace(' ', '_'),
@@ -358,9 +360,9 @@ public sealed class SystemCrashAndSelfDoctorService
                 Title = corrGame,
                 Timestamp = latestKp?.Time ?? "",
                 WhatHappened = $"Windows recorded {kp41Last24h} ungraceful whole-PC shutdown/reboot(s) in the last 24 hours (latest: {latestKp?.Time}).",
-                ExactCause = latestKp?.RootCause ?? "Sudden GPU/PCIe hang, RDNA2 HAGS + DX12 exclusive-fullscreen deadlock, severe RAM/commit exhaustion, or GPU undervolt/OC transient spike.",
-                FixAction = !string.IsNullOrEmpty(latestKp?.FixAction) ? latestKp!.FixAction : "gpu_safe_and_clear_shaders",
-                FixLabel = !string.IsNullOrEmpty(latestKp?.FixLabel) ? latestKp!.FixLabel : "1-Click Safe Quiet GPU + Clear Shader Cache",
+                ExactCause = latestKp?.RootCause ?? "Windows recorded an unclean shutdown. Cause unknown.",
+                FixAction = "",
+                FixLabel = "",
                 DismissLabel = "Acknowledge Reboot"
             });
         }
@@ -416,7 +418,7 @@ public sealed class SystemCrashAndSelfDoctorService
         }
 
         // 2b. Universal Black-Screen, Display-Drop, RDNA2 HAGS & Live DWM/RAM Commit Leak Audit
-        AuditBlackScreenGpuAndMemoryHealth(rawFindings, gameCrashes, sysEvents, kp41Last24h, tdrLast24h, memExhaustLast72h, watchdogDumps14d);
+        AuditBlackScreenGpuAndMemoryHealth(rawFindings, gameCrashes, sysEvents, kp41Last24h, tdrLast24h, memExhaustLast72h, watchdogDumps14d, displayFaults);
 
         // 3. Silent Audio Hijack & Equalizer APO Endpoint Hook Audit
         var audioDiag = AuditAudioAndApoHooks(rawFindings);
@@ -460,7 +462,7 @@ public sealed class SystemCrashAndSelfDoctorService
 
         var findings = rawFindings.Where(f => !ackMap.ContainsKey(f.Id)).ToList();
         var acknowledgedFindings = rawFindings.Where(f => ackMap.ContainsKey(f.Id)).ToList();
-        int realActiveGameCrashes = gameCrashes.Count(c => !c.SupersededByNewerBuild && c.TargetKind != "dev_cli" && !c.Acknowledged);
+        int realActiveGameCrashes = gameCrashes.Count(c => !c.SupersededByNewerBuild && c.TargetKind == "game" && !c.Acknowledged);
         int devOrSupersededCrashes = gameCrashes.Count - realActiveGameCrashes;
 
         var lastBist = _bist?.GetLastReportSnapshot();
@@ -562,6 +564,10 @@ public sealed class SystemCrashAndSelfDoctorService
                 return ("ucc_resolved_build", "App Update (Resolved)", true);
             return ("ucc_current_build", "App Self-Health", false);
         }
+
+        if (stem.Equals("dwm", StringComparison.OrdinalIgnoreCase) || ep.Contains(@"\Windows\System32\", StringComparison.OrdinalIgnoreCase)
+            || ep.Contains(@"\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase))
+            return ("windows_component", "PC Stability", false);
 
         if (DevAndCliToolCrashExes.Contains(en)
             || stem.StartsWith("verify_", StringComparison.OrdinalIgnoreCase)
@@ -717,6 +723,9 @@ public sealed class SystemCrashAndSelfDoctorService
         string kind = targetKind ?? ClassifyCrashTargetKind(exeName, exePath, DateTime.UtcNow, currentAppBuildUtc).TargetKind;
         string gameDir = "";
         try { if (!string.IsNullOrEmpty(exePath)) gameDir = Path.GetDirectoryName(exePath) ?? ""; } catch { }
+
+        if (kind == "windows_component")
+            return ($"Windows component {exeName} failed in {modName} ({hexCode}). Check nearby System events. The crash record alone cannot identify the cause.", "", "", new());
 
         // 0a) Older UltimateControlCenter build before current binary update -> Resolved automatically!
         if (kind == "ucc_resolved_build")
@@ -965,53 +974,13 @@ public sealed class SystemCrashAndSelfDoctorService
                         try { if (props.Count > 0 && props[0]?.Value != null) bugCode = Convert.ToInt32(props[0].Value); } catch { }
                     }
 
-                    var (corrGameName, corrGameRoot, corrIsDx12Gpu) = CorrelateGameNearReboot(localTime, lastPlayedMap, recentGameCrashes);
-                    string summary = !string.IsNullOrWhiteSpace(corrGameName)
-                        ? $"Unexpected Whole-PC Reboot While Launching '{corrGameName}' (Event {id})"
-                        : (id == 6008
-                            ? "Unexpected System Shutdown / Hard Freeze Reboot (EventLog 6008)"
-                            : (bugCode == 0
-                                ? "Kernel-Power 41 (BugcheckCode = 0: Sudden hardware reset without BSOD)"
-                                : $"Kernel-Power 41 (BSOD BugCheck 0x{bugCode:X})"));
-
-                    var (gpuName, isRdna12, hagsOn, mpoDisabled, tdrDelay, _) = ReadLiveGpuDisplayStabilityState();
-                    string cause;
-                    string fixAct = "gpu_safe_and_clear_shaders";
-                    string fixLbl = "1-Click Safe Quiet GPU + Clear Shader Cache";
-
+                    var (corrGameName, _, _) = CorrelateGameNearReboot(localTime, lastPlayedMap, recentGameCrashes);
+                    string summary = $"Unexpected shutdown (Event {id})";
+                    string cause = bugCode != 0
+                        ? $"Windows recorded bugcheck 0x{bugCode:X}. " + ExplainBugcheckCode(bugCode)
+                        : "Windows did not record a stop code in this event. Check nearby hardware and display events.";
                     if (!string.IsNullOrWhiteSpace(corrGameName))
-                    {
-                        var reasons = new List<string>();
-                        if (corrIsDx12Gpu) reasons.Add($"{corrGameName} recorded a D3D12 DXGI_ERROR_DEVICE_REMOVED GPUCrash");
-                        if (isRdna12 && hagsOn) reasons.Add($"HAGS (HwSchMode=2) is forced ON on {gpuName} (known RDNA2 DWM memory leak + DX12 fullscreen reboot trigger)");
-                        if (!mpoDisabled || tdrDelay < 8) reasons.Add("Windows MPO is active and 2s default TDR timeout has no DX12 shader-compile cushion");
-                        if (string.Equals(_hwTv.GetCurrentGpuProfile(), "Tuned", StringComparison.OrdinalIgnoreCase))
-                            reasons.Add("GPU Max OC / Undervolt profile was active during uncapped startup transient load");
-                        cause = $"Whole-PC crash correlated with launching '{corrGameName}': " + string.Join("; ", reasons) + ".";
-                        if (isRdna12 && hagsOn)
-                        {
-                            fixAct = "fix_rdna2_hags_and_black_screen_shield";
-                            fixLbl = "1-Click Disable RDNA2 HAGS + Apply Black-Screen & DX12 Shield (UAC)";
-                        }
-                        else
-                        {
-                            fixAct = "fix_black_screen_shield";
-                            fixLbl = "1-Click Apply Black-Screen & DX12 TDR Shield (UAC)";
-                        }
-                    }
-                    else
-                    {
-                        cause = bugCode != 0
-                            ? ExplainBugcheckCode(bugCode)
-                            : (isRdna12 && hagsOn
-                                ? $"Hard freeze/reboot without BSOD — HAGS (HwSchMode=2) is enabled on {gpuName} alongside GPU OC/undervolt or RAM commit exhaustion."
-                                : "Hardware reset or kernel display hang before Windows could write a BSOD — check GPU undervolt/OC transient spike, HAGS/MPO black-screen freeze, or CPU Curve Optimizer.");
-                        if (isRdna12 && hagsOn)
-                        {
-                            fixAct = "fix_rdna2_hags_and_black_screen_shield";
-                            fixLbl = "1-Click Disable RDNA2 HAGS + Apply Black-Screen Shield (UAC)";
-                        }
-                    }
+                        cause += $" Nearby game activity ({corrGameName}) does not establish a cause.";
 
                     events.Add(new SystemStabilityEventDto
                     {
@@ -1022,8 +991,8 @@ public sealed class SystemCrashAndSelfDoctorService
                         Severity = remediatedByShield ? "info" : (hoursAgo <= 36 ? "critical" : "warn"),
                         Summary = remediatedByShield ? $"[Shield Applied ✓] {summary}" : summary,
                         RootCause = cause,
-                        FixAction = remediatedByShield ? "" : fixAct,
-                        FixLabel = remediatedByShield ? "" : fixLbl
+                        FixAction = "",
+                        FixLabel = ""
                     });
                 }
                 else if (id is 4101 or 4109 && prov.Equals("Display", StringComparison.OrdinalIgnoreCase))
@@ -2797,7 +2766,7 @@ public sealed class SystemCrashAndSelfDoctorService
         int kp41Last24h,
         int tdrLast24h,
         int memExhaustLast72h,
-        int watchdogDumps14d)
+        int watchdogDumps14d, (int, string, int, string) displayFaults)
     {
         var (gpuName, isRdna12, hagsOn, mpoDisabled, tdrDelay, anyUlps) = ReadLiveGpuDisplayStabilityState();
         bool hasRecentGpuCrash = kp41Last24h > 0 || tdrLast24h > 0 || watchdogDumps14d > 0
@@ -2994,7 +2963,7 @@ public sealed class SystemCrashAndSelfDoctorService
         }
 
         // Detect DWM composition crash loops (dwmcore.dll 0x889800d2) in last 7 days
-        var (dwm0x8898Count, latestDwm0x8898Time, amdBsodA000Count, latestAmdBsodTime) = ScanDwmAndAmdKernelFaults();
+        var (dwm0x8898Count, latestDwm0x8898Time, amdBsodA000Count, latestAmdBsodTime) = displayFaults;
         if (dwm0x8898Count > 0)
         {
             bool recentDwm = dwm0x8898Count >= 3 || (DateTime.TryParse(latestDwm0x8898Time, out var ddt) && (DateTime.Now - ddt).TotalHours <= 36);
@@ -3006,13 +2975,9 @@ public sealed class SystemCrashAndSelfDoctorService
                 Title = $"Desktop Window Manager Crash Loop (dwm.exe • 0x889800d2 • {dwm0x8898Count}× in 7d)",
                 Timestamp = latestDwm0x8898Time,
                 WhatHappened = $"Windows logged {dwm0x8898Count} dwm.exe / dwmcore.dll composition crash(es) with exit code 0x889800d2 (latest: {latestDwm0x8898Time}).",
-                ExactCause = "GPU driver / Windows DWM composition conflict — commonly triggered by an unstable AMD driver build, HAGS (HwSchMode=2), or forcing OverlayTestMode=5 on newer Windows 11 builds.",
-                FixAction = (isRdna12 && hagsOn)
-                    ? "fix_rdna2_hags_and_black_screen_shield"
-                    : (mpoDisabled ? "fix_restore_mpo_default" : "gpu_safe_stock"),
-                FixLabel = (isRdna12 && hagsOn)
-                    ? "1-Click Disable RDNA2 HAGS + Shield (UAC)"
-                    : (mpoDisabled ? "1-Click Restore Default Windows MPO (UAC)" : "1-Click Switch GPU to Factory Stock (Safe)")
+                ExactCause = "Windows desktop composition failed. Compare display-driver events and change history at the same time. The event alone cannot establish a cause.",
+                FixAction = "",
+                FixLabel = ""
             });
         }
 
