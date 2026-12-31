@@ -28,7 +28,7 @@ Invoke-UccTool 'dotnet' @('publish','src/UltimateControlCenter.csproj','-c','Rel
 Invoke-UccTool 'pwsh' @('-NoProfile','-File','scripts/Test-ReleasePurity.ps1','-PublishedDir',$publish)
 $exe = Join-Path $publish 'UltimateControlCenter.exe'
 $meta = (Get-Item -LiteralPath $exe).VersionInfo
-if ($meta.ProductName -ne 'Ultimate Control Center' -or $meta.FileVersion -ne "$version.0" -or
+if ($meta.ProductName -ne 'Ultimate Control Center' -or $meta.FileVersion -ne "$version.0" -or $meta.ProductVersion -cne $version -or
     (Get-Content "$publish/wwwroot/ucc-edition.txt" -Raw).Trim() -ne 'Standard') { throw 'Edition or version mismatch.' }
 $bad = Get-ChildItem -LiteralPath $publish -Recurse -File | Where-Object {
     $_.Name -match '\.(dpapi|pdb|log|sqlite|db)$|(^pc-profile|^user-customization|^bundled-friend-onboarding|^self-updater-config)\.json|^\.env' -or
