@@ -2770,6 +2770,9 @@ end)
         if (!File.Exists(videoFile))
             return new { ok = false, message = $"Video file not found: {videoFile}" };
 
+        if(EmptyMatroskaHeader(videoFile))
+            return new {ok=false,message="Empty MKV header. Restore the original from a verified backup before playback. No media or subtitle changes were made."};
+
         // Resolve resume timestamp BEFORE updating state (hash normalized real videoFile path!)
         var playState = LoadCinemaUserState();
         string normVideoPath = NormalizeCatalogJunctionPath(videoFile);

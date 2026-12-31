@@ -69,8 +69,8 @@ async function run(action='inspect'){
   const turn=generation;
   msg.value='';
   try{
-    if(['apply','restore','reset'].includes(action) && !await askConfirm({
-      title:tr(action==='reset'?'Remove this override?':action==='apply'?'Apply the listed changes?':'Restore the latest game backup?'),
+    if(['apply','restore','reset','unity-apply','unity-restore'].includes(action) && !await askConfirm({
+      title:tr(action==='unity-apply'?'Apply Unity resolution?':action==='unity-restore'?'Restore Unity resolution?':action==='reset'?'Remove this override?':action==='apply'?'Apply the listed changes?':'Restore the latest game backup?'),
       message:current.value.name+' · '+(mode.value||tr('All displays'))+' · '+current.value.file,danger:true}))return;
     if(action==='capture'){
       for(let n=5;n>0;n--){
@@ -85,7 +85,7 @@ async function run(action='inspect'){
       msg.value='';
       return;
     }
-    const next=await send(action,{profile:action==='save'?p.value:null,note:r.value?.plan?.token});
+    const next=await send(action,{profile:action==='save'?p.value:null,note:action.startsWith('unity-')?r.value?.evidence?.unity?.revision:r.value?.plan?.token});
     if(turn!==generation)return;
     r.value=next;
     p.value=JSON.parse(JSON.stringify(next.profile));
@@ -124,7 +124,7 @@ async function batch(list,again=false){
         state=result.state;
         good=['sample-decoded','executable-present'].includes(state);
         if(result.sample?.width)state+=' · '+result.sample.width+'×'+result.sample.height+' · '+result.sample.transfer;
-        if(result.gameEvidence?.some(m=>m.files.some(f=>!f.present))){state+=' · '+tr('Missing injection file');good=false;}
+        if(result.gameEvidence?.some(m=>m.files.some(f=>f.state==='missing'))){state+=' · '+tr('Missing injection file');good=false;}
       }catch(e){state=e.message;}
       log.value[x.id]={state,good,file:x.file,time:new Date().toLocaleString()};
       persist();
@@ -132,7 +132,9 @@ async function batch(list,again=false){
   }finally{running.value=false;}
 }
 const audio=computed(()=>r.value?.outputs?.filter(o=>o.inUse).map(o=>o.name).join(' • '));
-const missing=computed(()=>r.value?.evidence?.injections?.flatMap(m=>m.files.filter(f=>!f.present).map(f=>f.name))||[]);
+const missing=computed(()=>r.value?.evidence?.injections?.flatMap(m=>m.files.filter(f=>f.state==='missing').map(f=>f.name))||[]);
+const exceptions=computed(()=>r.value?.evidence?.injections?.flatMap(m=>m.files.filter(f=>f.disabled||f.replacement).map(f=>f.name+' → '+(f.replacement||tr('Disabled'))))||[]);
+const unity=computed(()=>r.value?.evidence?.unity);
 const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
 </script>
 
@@ -179,16 +181,27 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                     <option v-for="o in r.outputs" :key="o.id" :value="o.id">{{o.primary?'● ':''}}{{o.name}}</option>
                   </select>
                 </label>
-                <span>{{tr('Inherited from')}} · {{r.source}}</span>
+                <span>{{tr('Profile source')}} · {{r.source}}</span>
               </div>
               <p v-if="mode==='global'" class="warn">{{tr('Changes affect every title in this library without an override.')}}</p>
               <p v-if="mode && mode!=='global' && mode!==r.active.mode">{{tr('Offline preview. HDR will be checked when this display connects.')}}</p>
               <p v-if="missing.length" class="warn">{{tr('Missing injection file')}} · {{missing.join(', ')}}</p>
+              <p v-if="exceptions.length">{{tr('Recorded mod files')}} · {{exceptions.join(', ')}} · {{tr('Disk evidence only')}}</p>
+              <p v-if="r.media?.state==='empty-mkv-header'" class="warn">{{tr('Empty MKV header. Restore the original from a verified backup.')}}</p>
               <fieldset v-if="!tab" :disabled="busy">
                 <template v-if="film">
                   <div class="signal" v-if="r.media">
                     <b>{{r.media.width}}×{{r.media.height}} · {{r.media.transfer}} · {{r.media.primaries}} · {{r.media.pixelFormat}}</b>
                     <span>→ {{r.options?.['target-prim']||'mpv'}} / {{r.options?.['target-trc']||'mpv'}} · {{r.options?.['target-peak']||'mpv'}}</span>
+                  </div>
+                  <h3>{{tr('Source colour')}} · {{r.signal?.evidence}}</h3>
+                  <p v-if="r.signal && r.media.transfer==='unknown'" class="warn">{{tr('Untagged transfer. The suggested colour settings are estimates. Check faces and shadow detail before accepting.')}}</p>
+                  <p>{{tr('Input')}} · {{r.signal?.matrix}} · {{r.signal?.primaries}} · {{r.signal?.curve}} · {{r.signal?.levels}}</p>
+                  <div class="av-grid">
+                    <label v-for="(opts,k) in {inputMatrix:['auto','player','bt.601','bt.709','bt.2020-ncl'],inputPrimaries:['auto','player','bt.601-525','bt.601-625','bt.709','bt.2020'],inputCurve:['auto','player','bt.1886','srgb','pq','hlg'],inputRange:['auto','limited','full']}" :key="k">
+                      {{tr({inputMatrix:'Matrix',inputPrimaries:'Primaries',inputCurve:'Transfer',inputRange:'Signal range'}[k])}}
+                      <select v-model="p[k]" :disabled="p.picture==='player'"><option v-for="v in opts" :key="v" :value="v">{{tr(v)}}</option></select>
+                    </label>
                   </div>
                   <h3>{{tr('Picture')}} · mpv</h3>
                   <div class="av-grid">
@@ -218,7 +231,31 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                 </template>
                 <template v-else>
                   <div class="signal">{{r.evidence?.hdr}} · {{r.evidence?.engine}} · {{tr('Suggested cap')}} {{r.evidence?.suggested}} FPS</div>
-                  <p>{{tr('Saved profiles are plans. Review the exact file changes before applying them.')}}</p>
+                  <h3>{{tr('Automatic game session')}} · {{r.evidence?.session?.strategy}}</h3>
+                  <p v-if="!r.evidence?.watcher?.enabled || !r.evidence?.watcher?.cpu" class="warn">{{tr('Session watcher or CPU boost is off. Check Automations.')}}</p>
+                  <p>{{tr('Foreground only. Uses the active display and audio profile. Skips battery mode, protected sessions and exclusions.')}}</p>
+                  <div class="signal">{{r.evidence?.session?.reason}} · {{r.evidence?.session?.priority}} · {{r.evidence?.session?.targetFps}} FPS · {{r.evidence?.session?.pacing}}</div>
+                  <div class="av-grid">
+                    <label>{{tr('Scheduling')}}<select v-model="p.session"><option v-for="v in ['auto','balanced','responsive','off']" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                    <label>{{tr('GPU preference')}}<select v-model="p.gpu"><option v-for="v in ['auto','keep','prefer']" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                    <label>{{tr('Limit existing RTSS profile')}}<input type="checkbox" v-model="p.paceSession" :disabled="p.session==='off'"></label>
+                    <label v-if="r.evidence?.session?.unity||unity">{{tr('Unity resolution')}}<select v-model="p.unityDisplay"><option v-for="v in ['keep','desktop','1080p','borderless']" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                  </div>
+                  <p>{{tr('Balanced requests full CPU speed. Responsive also requests Above Normal priority. Existing limits are never raised. Auto GPU keeps explicit choices.')}}</p>
+                  <p v-if="r.evidence?.session?.unity">{{tr('Unity arguments apply to direct launches with no conflicting arguments. Use the preview below for store launches.')}}</p>
+                  <p v-if="r.evidence?.session?.unityArguments">{{r.evidence.session.unityArguments}}</p>
+                  <details v-if="unity" open>
+                    <summary>{{tr('Unity settings across launchers')}}</summary>
+                    <p>HKCU · {{unity.location}} · {{tr(unity.backup?'Restore Unity resolution':'Apply Unity resolution')}}</p>
+                    <table><tbody><tr v-for="v in unity.values" :key="v.name"><td>{{v.name}}</td><td>{{v.original}} → {{v.target}}</td></tr></tbody></table>
+                    <div class="av-row">
+                      <button class="btn" :disabled="changed||unity.backup||r.running||!unity.values.some(v=>v.original!==v.target)" @click="run('unity-apply')">{{tr('Apply Unity resolution')}}</button>
+                      <button class="btn" :disabled="changed||!unity.backup||r.running" @click="run('unity-restore')">{{tr('Restore Unity resolution')}}</button>
+                    </div>
+                  </details>
+                  <p v-if="r.evidence?.sessionReading">{{tr('Last session')}} · {{r.evidence.sessionReading.state}} · {{r.evidence.sessionReading.power}} · {{r.evidence.sessionReading.pace}}</p>
+                  <h3>{{tr('Game file changes')}}</h3>
+                  <p>{{tr('Save to activate session rules. Preview file edits separately.')}}</p>
                   <div class="av-grid">
                     <label>{{tr('Quality goal')}}<select v-model="p.quality"><option v-for="v in ['optimal','quality','balanced','high_fps']" :key="v" :value="v">{{tr(v)}}</option></select></label>
                     <label>{{tr('FPS cap · 0 keeps current')}}<input v-model.number="p.targetFps" type="number" min="0" :max="r.selected.hz"></label>
@@ -244,7 +281,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   <button class="btn" :disabled="busy||changed||r.running" @click="run('restore')">{{tr('Restore backup')}}</button>
                 </div>
                 <div v-if="frame.length">{{tr('Frame times')}} · ms<svg viewBox="0 0 320 72"><polyline :points="plot(frame)"/></svg></div>
-                <details v-for="(obj,k) in {changes:r.plan,source:r.media,game:r.evidence,requested:r.options,effective:r.effective,observed:r.live,outputs:r.outputs,alignment:r.fit}" :key="k" :open="k==='changes'||k==='observed'" v-show="obj">
+                <details v-for="(obj,k) in {changes:r.plan,source:r.media,signal:r.signal,game:r.evidence,requested:r.options,effective:r.effective,observed:r.live,outputs:r.outputs,alignment:r.fit}" :key="k" :open="k==='changes'||k==='observed'" v-show="obj">
                   <summary>{{tr(k)}}</summary><pre>{{show(obj)}}</pre>
                 </details>
                 <p v-if="!r.running">{{tr('No matching process detected.')}}</p>

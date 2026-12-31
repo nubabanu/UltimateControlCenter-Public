@@ -16,12 +16,15 @@ public sealed partial class CinemaAndSystemService
         if(!p.Valid())throw new InvalidDataException("Profile values outside allowed limits.");
         static string Num(double n)=>n.ToString("0.######",CultureInfo.InvariantCulture);
         var options=new Dictionary<string,string>();
-        bool hdrSource=media.Transfer is "smpte2084" or "arib-std-b67" || media.DolbyVision;
+        var input=ResolveSignal(media,p);
+        if(input.Filter!="")options["vf-add"]=input.Filter;
+        bool hdrSource=input.Curve is "smpte2084" or "arib-std-b67" or "pq" or "hlg" || media.DolbyVision;
         if(p.Picture!="player")
         {
             bool hdr=p.Picture!="sdr" && (p.Picture=="hdr" || hdrSource) && display.Hdr==true;
             bool ambiguous=media.Width==0 || media.DolbyVision && media.Transfer!="smpte2084"
-                || media.Primaries=="bt2020" && media.Transfer=="unknown" || display.Hdr==null && hdrSource;
+                || input.Curve is "unknown" or "" && (media.Primaries=="bt2020" || media.Matrix.StartsWith("bt2020",StringComparison.Ordinal)
+                    || !media.PixelFormat.StartsWith("yuv",StringComparison.Ordinal)) || display.Hdr==null && hdrSource;
             bool auto=p.Picture=="auto" && ambiguous;
             options["target-colorspace-hint"]="yes";
             options["target-prim"]=auto?"auto":hdr?"bt.2020":"bt.709";
@@ -55,7 +58,7 @@ public sealed partial class CinemaAndSystemService
     }
     private static readonly string[] AvProperties=["path","video-params","video-target-params","glsl-shaders","audio-params",
         "audio-out-params","audio-device","sub-delay","sub-speed","current-tracks/sub","frame-drop-count","avsync",
-        "display-fps","target-peak","deband","display-names","video-sync","current-ao","vo-passes","pause","time-pos","pid","audio-delay","contrast","saturation","gamma"];
+        "display-fps","target-peak","deband","display-names","video-sync","current-ao","vo-passes","video-out-params","vf","pause","time-pos","pid","audio-delay","contrast","saturation","gamma"];
     internal static async Task<Dictionary<string,JsonElement>?> ReadLiveAsync(string path)
     {
         var map=await QueryMpvIpcPropertiesAsync(AvProperties,1200);
@@ -86,11 +89,15 @@ public sealed partial class CinemaAndSystemService
         if(live==null)return "player-unavailable";
         bool blocked=false;
         var commands=new List<object[]>();
+        if(!pictureOnly && opts.ContainsKey("gamma") && live.TryGetValue("vf",out var filters) && filters.ValueKind==JsonValueKind.Array
+            && filters.EnumerateArray().Any(f=>f.TryGetProperty("label",out var label) && label.GetString()=="ucc-input"))
+            commands.Add(["vf","remove","@ucc-input"]);
         foreach(var (k,v) in opts)
         {
             if(pictureOnly && k is not ("target-peak" or "target-prim" or "target-trc" or "target-colorspace-hint" or "inverse-tone-mapping" or "contrast" or "saturation" or "gamma" or "deband"))continue;
             if(k.StartsWith("sub-",StringComparison.Ordinal) && expectedSub!=null && !IsSameTrack(live,expectedSub)){blocked=true;continue;}
-            commands.Add(["set_property_string",k,v]);
+            if(k=="vf-add")commands.Add(["vf","add",v]);
+            else commands.Add(["set_property_string",k,v]);
         }
         if(commands.Count==0)return blocked?"different-track":"nothing-to-apply";
         var ack=await SendMpvIpcCommandsAsync(commands,1600);

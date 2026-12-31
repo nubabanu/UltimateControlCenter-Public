@@ -1075,7 +1075,26 @@ public sealed class GamesCoopAndOverlaysService
                     if(Path.GetExtension(path).ToLowerInvariant() is not (".dll" or ".asi" or ".addon" or ".addon32" or ".addon64"))continue;
                     if(!Path.IsPathFullyQualified(path))path=Path.Combine(folder,path);
                     if(path.StartsWith(@"\\",StringComparison.Ordinal)||UniversalPlatformResolver.ShouldSkipSleepingStorage(path))continue;
-                    files.Add(new JsonObject{["name"]=Path.GetFileName(path),["present"]=File.Exists(path)});
+                    bool present=File.Exists(path),disabled=false;
+                    if(!present && Path.GetDirectoryName(path) is {} parent)
+                    {
+                        try{disabled=Directory.EnumerateFiles(parent,Path.GetFileName(path)+".off*",SearchOption.TopDirectoryOnly).Any();}
+                        catch(IOException){}
+                        catch(UnauthorizedAccessException){}
+                    }
+                    string? replacement=null;
+                    if(!present && !disabled && optiList.Contains(mod) && Path.GetFileName(path).Equals("d3d12.dll",StringComparison.OrdinalIgnoreCase))
+                    {
+                        string alternate=Path.Combine(folder,"dxgi.dll");
+                        try
+                        {
+                            if(File.Exists(alternate) && System.Diagnostics.FileVersionInfo.GetVersionInfo(alternate).ProductName?.Equals("OptiScaler",StringComparison.OrdinalIgnoreCase)==true)
+                                replacement="dxgi.dll";
+                        }
+                        catch(Exception){ /* Keep the missing-file warning if the alternative cannot be identified. */ }
+                    }
+                    files.Add(new JsonObject{["name"]=Path.GetFileName(path),["present"]=present,["disabled"]=disabled,
+                        ["replacement"]=replacement,["state"]=present?"present":disabled?"disabled":replacement!=null?"alternate-loader":"missing"});
                 }
                 evidence.Add(new JsonObject{["tool"]=mod["mod"]?.ToString(),["files"]=files});
             }
@@ -1155,20 +1174,6 @@ public sealed class GamesCoopAndOverlaysService
         catch { return ""; }
     }
 
-    private static void EnsureHighPerformanceDiscreteGpuPin(string? exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath) || !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(exePath))
-            return;
-        try
-        {
-            using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-            string cur = k?.GetValue(exePath)?.ToString() ?? "";
-            if (!cur.Contains("GpuPreference=2", StringComparison.OrdinalIgnoreCase))
-                k?.SetValue(exePath, "GpuPreference=2;", RegistryValueKind.String);
-        }
-        catch { }
-    }
-
     // --- PER-GAME ACTIONS & 1-CLICK OFFLINE MOD INJECTION / REMOVAL (STRICTLY ZERO FRAME GEN!) ---
     public async Task<object> ExecuteGameActionAsync(string action, JsonElement payload)
     {
@@ -1213,7 +1218,7 @@ public sealed class GamesCoopAndOverlaysService
                     : (payload.TryGetProperty("priorityClass", out var pr2El) && pr2El.ValueKind == JsonValueKind.String ? pr2El.GetString() : null);
 
                 GameAffinityLaunchOutcome LaunchDirectExe(string targetExe, string argsToUse, string? dirToUse) =>
-                    _optEngine.LaunchDirectGameWithPreInstructionAffinity(targetExe, argsToUse, dirToUse, gameName, explicitAffinity, explicitPriority);
+                    _optEngine.LaunchDirectGameWithPreInstructionAffinity(targetExe, GameSessionOptimizer.LaunchOptions(targetExe,gameName,argsToUse), dirToUse, gameName, explicitAffinity, explicitPriority);
 
                 if (_playniteParity != null)
                     await _playniteParity.RunPreLaunchScriptsAsync(gameId, gameName, gameDir, exePath);
@@ -1232,7 +1237,7 @@ public sealed class GamesCoopAndOverlaysService
                 }
 
                 _optEngine.EnsureGameHdrNitsBeforeLaunch(gameName, gameDir, Path.GetFileName(exePath));
-                EnsureHighPerformanceDiscreteGpuPin(exePath);
+                // The optimizer owns GPU preferences and records the existing value before merging flags.
                 _universalAutoOpt?.RunPreLaunchGameSelfHeal(gameName, gameDir, exePath, source);
                 _achJournal.RecordGameLaunched(gameId, gameName, gameDir, steamAppId);
                 _playniteParity?.RegisterLaunchedSession(gameId, gameName, source, exePath, gameDir, playniteId);

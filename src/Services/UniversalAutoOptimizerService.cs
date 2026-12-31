@@ -1014,7 +1014,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
                 if (gk != null)
                 {
                     string? cur = gk.GetValue(exePath)?.ToString();
-                    if (string.IsNullOrEmpty(cur) || !cur.Contains("GpuPreference=2", StringComparison.OrdinalIgnoreCase))
+                    if (GameSessionOptimizer.PermitGpu(exePath,gameName,cur))
                     {
                         lock (_lock)
                         {
@@ -1704,7 +1704,7 @@ public sealed class UniversalAutoOptimizerService : IDisposable
     // =========================================================================
     // 7. 1-CLICK UNDO / ROLLBACK (ALL, PER-CATEGORY, OR PER-GAME!)
     // =========================================================================
-    private static bool IsGameExcluded(UniversalAutoOptimizerConfig cfg, string name, string dir, string exe)
+    internal static bool IsGameExcluded(UniversalAutoOptimizerConfig cfg, string name, string dir, string exe)
     {
         if (cfg.ExcludedGames == null || cfg.ExcludedGames.Count == 0) return false;
         string cleanDir = (dir ?? "").Trim().TrimEnd('\\');

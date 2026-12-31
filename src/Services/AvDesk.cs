@@ -80,7 +80,7 @@ public sealed partial class CinemaAndSystemService
         bool film=kind=="film";
         if(kind is not ("game" or "film") || request.Mode is not ("" or "global" or "4K240" or "FHD480" or "TV120")
             || request.Device==null || request.Device.Length>200 || action is not ("inspect" or "save" or "undo" or "reset" or
-                "sample" or "measure" or "live" or "preview" or "apply" or "restore" or "capture" or "devices"))
+                "sample" or "measure" or "live" or "preview" or "apply" or "restore" or "capture" or "devices" or "unity-apply" or "unity-restore"))
             return Error("Unknown request.");
         if(action=="devices")return new {ok=true,screen=ScreenNow(),outputs=Outputs()};
         ct.ThrowIfCancellationRequested();
@@ -94,7 +94,7 @@ public sealed partial class CinemaAndSystemService
         if(action=="sample")
         {
             var sample=film?await ProbeAvAsync(file,true):null;
-            return new {ok=true,state=sample?.State??"executable-present",sample,gameEvidence=game?["avEvidence"],titleKey};
+            return new {ok=true,state=sample?.State??"executable-present",sample,gameEvidence=game?["avEvidence"],signal=sample==null?null:ResolveSignal(sample,new()),titleKey};
         }
         var active=ScreenNow();
         var cfg=new HdrGuardAndModUpdaterService(_runner).LoadNitsConfig();
@@ -129,11 +129,11 @@ public sealed partial class CinemaAndSystemService
             (profile,source,local)=ResolveRules(key,mode,device);
             revision=Digest(new {key,mode,device,policy=profile,source,local});
         }
-        if(action is "preview" or "apply" or "live" or "restore")
+        if(action is "preview" or "apply" or "live" or "restore" or "unity-apply" or "unity-restore")
         {
             if(request.Revision!=revision)return Error("Settings changed. Refresh first.");
-            if(action!="preview" && (selected!=active || device!="" && primary!=device))return Error("Select the active display and default audio device.");
-            if(action!="preview" && action!="restore" && ActiveRules(titleKey,active,outputs)!=profile)
+            if(action is not ("preview" or "restore" or "unity-restore") && (selected!=active || device!="" && primary!=device))return Error("Select the active display and default audio device.");
+            if(action is not ("preview" or "restore" or "unity-restore") && ActiveRules(titleKey,active,outputs)!=profile)
                 return Error("A more specific profile takes priority. Select the active display and device.");
         }
         ct.ThrowIfCancellationRequested();
@@ -167,7 +167,32 @@ public sealed partial class CinemaAndSystemService
         }
         var snap=metrics.GetLiveSnapshot();
         bool observed=game!=null && ids.Contains(snap.ActiveProcessId) && snap.IsGameActive && string.Equals(Path.GetFileName(snap.ActiveExe),Path.GetFileName(file),StringComparison.OrdinalIgnoreCase);
+        UnityProposal? unity=null;
+        if(game!=null)
+        {
+            bool writing=action is "unity-apply" or "unity-restore";
+            if(writing && ids.Count>0)return Error("Close this game first.");
+            try
+            {
+                unity=UnityResolution.Inspect(file,profile,selected,action,request.Note);
+                if(writing && unity==null)return Error("No compatible Unity settings.");
+                if(writing)
+                {
+                    status=unity!.Status;
+                    unity=UnityResolution.Inspect(file,profile,selected);
+                }
+            }
+            catch(Exception e) when(!writing && e is IOException or UnauthorizedAccessException or JsonException)
+            { status="unavailable-unity-settings"; }
+        }
+        var reading=GameSessionOptimizer.Last;
         var evidence=game==null?null:new {
+            unity,
+            watcher=NativeAutomationWatchersService.SessionPolicyState(),
+            session=GameSessionOptimizer.Build(profile,selected,game["isEsports480"]?.GetValue<bool>()==true,GameSessionOptimizer.IsUnity(file),
+                GameSessionOptimizer.Allowed(game["name"]?.ToString()??"",file),game["avHookOverride"]?.GetValue<bool>()==false,
+                game["api"]?.ToString()?.ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9"),
+            sessionReading=reading?.Key==titleKey?reading:null,
             exe=Path.GetFileName(file),engine=game["engine"],hdr=game["hdrStatus"],injections=game["avEvidence"],rtssHookOverride=game["avHookOverride"],
             rtssLimit=game["fpsCap"+selected.Mode],suggested=SuggestedCap(selected.Mode),customRtss=game["hasCustomRtss"],
             recommended=GameOptimizationEngineService.FindOptimizedProfile(game["name"]?.ToString()),
@@ -179,7 +204,7 @@ public sealed partial class CinemaAndSystemService
                 peak=setting.Peak==0?panel.Peak:setting.Peak,fps=setting.TargetFps,layout=setting.Layout};
         })).ToArray();
         return new {ok=true,active,selected,outputs,profile,local=local!=null,source,revision,screens,matrix,media,
-            sidecar=sub!=null,fit,options,live,status,plan,evidence,running=ids.Count>0,
+            sidecar=sub!=null,fit,options,signal=media==null?null:ResolveSignal(media,profile),live,status,plan,evidence,running=ids.Count>0,
             effective=ActiveRules(titleKey,active,outputs),titleKey};
     }
 }

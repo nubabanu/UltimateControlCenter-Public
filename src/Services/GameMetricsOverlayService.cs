@@ -2828,7 +2828,7 @@ public sealed class GameMetricsOverlayService : IDisposable
     /// Applies a Global ("" / null / "Global") or per-game ("eldenring.exe") RTSS framerate limit directly in user mode
     /// via RTSSHooks64.dll exports with zero UAC prompt whenever RTSS is installed.
     /// </summary>
-    public static bool TryApplyRtssFramerateLimitDirect(string? profileExeName, int fpsLimit)
+    public static bool TryApplyRtssFramerateLimitDirect(string? profileExeName, int fpsLimit, bool enableGlobal = true,int? expectedSessionLimit=null)
     {
         const uint RTSSHOOKSFLAG_LIMITER_DISABLED = 0x00000004u;
         int targetLimit = Math.Clamp(fpsLimit, 0, 1000);
@@ -2842,15 +2842,19 @@ public sealed class GameMetricsOverlayService : IDisposable
                 if (hooks == null) return false;
 
                 hooks.LoadProfile(profile);
+                if(!enableGlobal && (string.IsNullOrEmpty(profile) || expectedSessionLimit is not (>0 and <=1000)
+                    || hooks.GetProfileProperty("FramerateLimitDenominator",out int denominator,sizeof(int))==0 || denominator!=1
+                    || hooks.GetProfileProperty("FramerateLimit",out int current,sizeof(int))==0 || current!=expectedSessionLimit))
+                    return false;
                 int setOk = hooks.SetProfileProperty("FramerateLimit", ref targetLimit, sizeof(int));
                 if (setOk == 0) return false;
 
                 int denom = 1;
-                _ = hooks.SetProfileProperty("FramerateLimitDenominator", ref denom, sizeof(int));
+                if(enableGlobal)_ = hooks.SetProfileProperty("FramerateLimitDenominator", ref denom, sizeof(int));
                 hooks.SaveProfile(profile);
 
                 // Ensure global RTSS limiter flag is enabled when applying a positive FPS cap while RTSS is running
-                if (targetLimit > 0 && ActiveProcessSnapshotService.IsProcessRunning("RTSS"))
+                if (enableGlobal && targetLimit > 0 && ActiveProcessSnapshotService.IsProcessRunning("RTSS"))
                 {
                     try { _ = hooks.SetFlags(~RTSSHOOKSFLAG_LIMITER_DISABLED, 0u); } catch { }
                 }

@@ -8,12 +8,20 @@ using NAudio.CoreAudioApi;
 namespace UltimateControlCenter.Services;
 
 public sealed record AvOutput(string Id, string Name, int Channels, int Hz, bool Primary, bool InUse, bool Muted);
-public sealed record AvScreen(string Mode, int Hz, int Peak, bool? Hdr);
+public sealed record AvScreen(string Mode, int Hz, int Peak, bool? Hdr,int Width=0,int Height=0);
 public sealed record AvTrack(int Index, string Codec, string Language, int Channels);
 public sealed record AvMedia(int Width, int Height, string Transfer, string Primaries, string PixelFormat,
-    string Field, bool DolbyVision, string Rate, AvTrack[] Audio, AvTrack[] Subs, string State);
+    string Field, bool DolbyVision, string Rate, AvTrack[] Audio, AvTrack[] Subs, string State, string Matrix="unknown",string Range="unknown");
 public sealed record AvProfile
 {
+    public string InputMatrix {get;init;}="auto";
+    public string InputRange {get;init;}="auto";
+    public string InputPrimaries {get;init;}="auto";
+    public string InputCurve {get;init;}="auto";
+    public string Session {get;init;}="auto";
+    public string UnityDisplay {get;init;}="keep";
+    public string Gpu {get;init;}="auto";
+    public bool PaceSession {get;init;}
     public string Picture { get; init; } = "auto";
     public string Scaling { get; init; } = "auto";
     public string Banding { get; init; } = "auto";
@@ -37,6 +45,13 @@ public sealed record AvProfile
     public string Upscale {get;init;}="inherit";
     public int TargetFps { get; init; }
     public bool Valid() => Picture is "auto" or "sdr" or "hdr" or "player"
+        && InputMatrix is "auto" or "player" or "bt.601" or "bt.709" or "bt.2020-ncl"
+        && InputRange is "auto" or "limited" or "full"
+        && InputCurve is "auto" or "player" or "srgb" or "bt.1886" or "pq" or "hlg"
+        && InputPrimaries is "auto" or "player" or "bt.601-525" or "bt.601-625" or "bt.709" or "bt.2020"
+        && Session is "auto" or "balanced" or "responsive" or "off"
+        && Gpu is "auto" or "keep" or "prefer"
+        && UnityDisplay is "keep" or "desktop" or "1080p" or "borderless"
         && Scaling is "auto" or "native" or "player"
         && Banding is "auto" or "yes" or "no" or "player"
         && Layout is "auto-safe" or "stereo" or "auto" or "5.1" or "7.1"
@@ -82,7 +97,8 @@ public sealed partial class CinemaAndSystemService
         var cfg=new HdrGuardAndModUpdaterService(new ProcessRunner()).LoadNitsConfig();
         int peak=mode=="TV120"?cfg.Tv48PeakNits:mode=="FHD480"?cfg.Desk480PeakNits:cfg.Desk32PeakNits;
         var state=NativeDisplaySwitchHelper.ControlWindowsHdrNative("Query");
-        return new(mode,hz,Math.Clamp(peak,80,10000),state.Ok && (state.EnabledCount==0 || state.EnabledCount==state.Displays.Count) ? state.EnabledCount>0 : null);
+        var bounds=System.Windows.Forms.Screen.PrimaryScreen?.Bounds;
+        return new(mode,hz,Math.Clamp(peak,80,10000),state.Ok && (state.EnabledCount==0 || state.EnabledCount==state.Displays.Count) ? state.EnabledCount>0 : null,bounds?.Width??0,bounds?.Height??0);
     }
     public static List<AvOutput> Outputs(ISet<int>? processes=null)
     {
@@ -134,6 +150,18 @@ public sealed partial class CinemaAndSystemService
     public static AvProfile ActiveRules(string key,AvScreen screen,List<AvOutput> devices)
         => ResolveRules(key,screen.Mode,devices.FirstOrDefault(x=>x.Primary)?.Id??"").Policy;
 
+    internal static AvProfile ActiveGameRules(string file,AvScreen screen)
+    {
+        string device="";
+        try
+        {
+            using var en=new MMDeviceEnumerator();
+            using var def=en.GetDefaultAudioEndpoint(DataFlow.Render,Role.Multimedia);
+            device=def.ID;
+        }
+        catch{ /* Display or title rule when no render device is connected. */ }
+        return ResolveRules(AvKey("game",file),screen.Mode,device).Policy;
+    }
     internal static string SidecarStamp(string file,string sub)
     {
         var v=new FileInfo(file);
@@ -174,6 +202,19 @@ public sealed partial class CinemaAndSystemService
         }
         return fit;
     }
+    private static readonly Dictionary<string,(long Length,long Stamp,AvMedia Media)> Metadata=new(StringComparer.OrdinalIgnoreCase);
+    public static bool EmptyMatroskaHeader(string file)
+    {
+        if(!string.Equals(Path.GetExtension(file),".mkv",StringComparison.OrdinalIgnoreCase))return false;
+        try
+        {
+            using var stream=File.Open(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+            Span<byte> header=stackalloc byte[4096];
+            return stream.ReadAtLeast(header,header.Length,false)==header.Length && !header.ContainsAnyExcept((byte)0);
+        }
+        catch(IOException){return false;}
+        catch(UnauthorizedAccessException){return false;}
+    }
     public async Task<AvMedia> ProbeAvAsync(string file,bool sample=false)
     {
         static AvMedia Error(string state)=>new(0,0,"","","","",false,"",[],[],state);
@@ -181,9 +222,14 @@ public sealed partial class CinemaAndSystemService
         if(!File.Exists(file) || !File.Exists(ProcessRunner.FfprobeExe))return Error("unavailable");
         try
         {
+            var fileInfo=new FileInfo(file);
+            long length=fileInfo.Length,stamp=fileInfo.LastWriteTimeUtc.Ticks;
+            if(!sample)
+                lock(AvLock)if(Metadata.TryGetValue(file,out var cached) && cached.Length==length && cached.Stamp==stamp)return cached.Media;
+            if(EmptyMatroskaHeader(file))return Error("empty-mkv-header");
             var args=new List<string>{"-v","error","-protocol_whitelist","file","-threads","2"};
             if(sample)args.AddRange(["-read_intervals","%+#240","-show_frames"]);
-            args.AddRange(["-show_entries","stream=index,codec_type,codec_name,width,height,avg_frame_rate,color_transfer,color_primaries,pix_fmt,field_order,channels:stream_disposition=attached_pic:stream_tags=language:stream_side_data=side_data_type"+(sample?":frame=media_type":""),"-of","json",file]);
+            args.AddRange(["-show_entries","stream=index,codec_type,codec_name,width,height,avg_frame_rate,color_range,color_space,color_transfer,color_primaries,pix_fmt,field_order,channels:stream_disposition=attached_pic:stream_tags=language:stream_side_data=side_data_type"+(sample?":frame=media_type":""),"-of","json",file]);
             var p=await _runner.RunProcessAsync(ProcessRunner.FfprobeExe,args,sample?22000:6500,logActivity:false);
             if(!p.Ok)return Error("probe-failed");
             var data=JsonNode.Parse(p.StdOut);
@@ -193,10 +239,16 @@ public sealed partial class CinemaAndSystemService
             AvTrack[] Tracks(string type)=>streams.Where(s=>s["codec_type"]?.ToString()==type).Select(s=>new AvTrack(
                 s["index"]!.GetValue<int>(),s["codec_name"]?.ToString()??"",s["tags"]?["language"]?.ToString()??"",s["channels"]?.GetValue<int>()??0)).ToArray();
             bool decoded=data?["frames"]?.AsArray().Any(x=>x?["media_type"]?.ToString()=="video")==true;
-            return new(v["width"]!.GetValue<int>(),v["height"]!.GetValue<int>(),v["color_transfer"]?.ToString()??"unknown",
+            var media=new AvMedia(v["width"]!.GetValue<int>(),v["height"]!.GetValue<int>(),v["color_transfer"]?.ToString()??"unknown",
                 v["color_primaries"]?.ToString()??"unknown",v["pix_fmt"]?.ToString()??"",v["field_order"]?.ToString()??"",
                 v["side_data_list"]?.ToString().Contains("DOVI",StringComparison.OrdinalIgnoreCase)==true,
-                v["avg_frame_rate"]?.ToString()??"",Tracks("audio"),Tracks("subtitle"),sample ? decoded?"sample-decoded":"no-frames" : "metadata");
+                v["avg_frame_rate"]?.ToString()??"",Tracks("audio"),Tracks("subtitle"),sample ? decoded?"sample-decoded":"no-frames" : "metadata",v["color_space"]?.ToString()??"unknown",v["color_range"]?.ToString()??"unknown");
+            if(media.Width>0 && (!sample || decoded))lock(AvLock)
+            {
+                if(Metadata.Count>=512)Metadata.Clear();
+                Metadata[file]=(length,stamp,media with {State="metadata"});
+            }
+            return media;
         }
         catch(Exception){return Error("probe-failed");}
     }

@@ -563,6 +563,11 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private string _lastSyncedRtssDisplayMode = "";
     private int _indexedLibraryExesCount;
 
+    internal static object SessionPolicyState()
+    {
+        var config=_activeWatchersInstance?.GetConfigSnapshot()?.EqCinema;
+        return new { enabled=config?.Enabled, cpu=config?.BoostActiveGameCpuAndTimer, displaySync=config?.AutoRtssDisplaySync, seconds=config?.PollIntervalSeconds };
+    }
     public sealed record PassiveGameEntry(
         string ExeStem,
         string GameName,
@@ -570,7 +575,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         string FullExePath,
         string EqPreset,
         bool NeedsTunedGpu,
-        bool Needs16BitAudio);
+        bool Needs16BitAudio,bool Competitive=false,bool Legacy=false);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
@@ -1061,7 +1066,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
                     }
                     if (!bucket.Any(x => x.InstallDirPrefix.Equals(effPrefix, StringComparison.OrdinalIgnoreCase)))
                     {
-                        bucket.Add(new PassiveGameEntry(stem, name, effPrefix, cleanFull, eq, needsTuned, needs16Bit));
+                        bucket.Add(new PassiveGameEntry(stem, name, effPrefix, cleanFull, eq, needsTuned, needs16Bit,
+                            g["isEsports480"]?.GetValue<bool>()==true,g["api"]?.ToString().ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9"));
                         totalEntries++;
                     }
                 }
@@ -3362,7 +3368,7 @@ Write-Output 'LEGACY_ENABLED'
         bool esportsSeen = false;
         bool bootPowerSubSettingsApplied = false;
         int consecutiveLive3dTicks = 0;
-        var boostedGamePids = new HashSet<int>();
+        using var sessionLease=new GameSessionLease(_runner);
         string lastNativeDualSenseHandledGame = "";
         bool? lastHidHideAutoIsSim = null;
         DateTime lastPowerLockCheckUtc = DateTime.MinValue;
@@ -3729,38 +3735,16 @@ Write-Output 'LEGACY_ENABLED'
                         }
                     }
 
-                    // A4b) Whole-PC Active Game CPU HighQoS (Anti-EcoQoS), AboveNormal Priority & 1ms Multimedia Timer Boost
-                    if (cfg.BoostActiveGameCpuAndTimer && anyGameActive && !onUnpluggedLaptopBattery)
-                    {
-                        UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(true);
-                        if (!UniversalPlatformResolver.HasActiveKernelAntiCheat(running))
-                        {
-                            string targetStem = !string.IsNullOrWhiteSpace(matchedLibGame?.FullExePath)
-                                ? Path.GetFileNameWithoutExtension(matchedLibGame.FullExePath)
-                                : Path.GetFileNameWithoutExtension(live3d.ActiveExe ?? "");
-                            if (!string.IsNullOrWhiteSpace(targetStem)
-                                && !PassiveLightweightRx.IsMatch(targetStem)
-                                && snap.PidsByStem.TryGetValue(targetStem, out var gamePids))
-                            {
-                                foreach (int gPid in gamePids)
-                                {
-                                    if (!boostedGamePids.Add(gPid)) continue;
-                                    try
-                                    {
-                                        using var gp = Process.GetProcessById(gPid);
-                                        if (UniversalPlatformResolver.DisableProcessEcoQosAndBoost(gp, boostAboveNormal: true))
-                                            _runner.Log("Whole-PC Game Boost", $"Applied HighQoS (Anti-EcoQoS) + AboveNormal CPU Priority + 1ms Timer for {activeGameLabel} (PID {gPid})");
-                                    }
-                                    catch { }
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (boostedGamePids.Count > 0) boostedGamePids.Clear();
-                        UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
-                    }
+                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive && !onUnpluggedLaptopBattery
+                        && !UniversalPlatformResolver.HasActiveKernelAntiCheat(running);
+                    bool exact=matchedLibGame!=null && matchedIsForeground &&
+                        string.Equals(matchedLibGame.FullExePath,matchedProcExePath,StringComparison.OrdinalIgnoreCase);
+                    if(exact && eligibleSession)
+                        sessionLease.Update((int)fgPid,matchedProcExePath,matchedLibGame!.GameName,matchedLibGame.Competitive,matchedLibGame.Legacy,true);
+                    else sessionLease.Release();
+
+                    // Match only the foreground library executable. A filename can belong to multiple processes.
+                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(sessionLease.Active);
 
                     // A5) Display-Aware RTSS Per-Game & Global VRR Cap Auto-Sync (Auto VRR | Uncapped Safe/All | Custom FPS | PassiveWait=0)
                     if (cfg.AutoRtssDisplaySync)
@@ -3876,12 +3860,18 @@ Write-Output 'LEGACY_ENABLED'
                     }
                 }
 
+                if(!cfg.Enabled)
+                {
+                    sessionLease.Release();
+                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
+                }
                 await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(cfg.PollIntervalSeconds, 1, 15)), ct);
             }
         }
         catch (OperationCanceledException) { }
         finally
         {
+            UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
             _eqLoopAlive = false;
         }
     }
