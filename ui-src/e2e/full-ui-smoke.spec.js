@@ -89,6 +89,18 @@ test.afterAll(async () => {
   }
 });
 
+// Each Playwright page has its own localStorage, but the four pages share
+// one isolated UCC server. A previous test's language or library selection
+// would otherwise overwrite the next page's preferences during hydration.
+test.beforeEach(async ({ request }) => {
+  const result = await request.post(`${baseUrl}/api/system/ui-prefs`, {
+    headers: { 'X-UCC-Token': sessionToken },
+    data: {}
+  });
+  expect(result.ok()).toBe(true);
+  expect((await result.json()).ok).toBe(true);
+});
+
 const ALL_21_SIDEBAR_TABS = [
   'Home & Scenes',
   'Quick & Continue',
@@ -133,7 +145,7 @@ test('All 21 Sidebar tabs, Games sub-tabs, Omnibox, and Streamlined/Cockpit mode
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 
@@ -283,7 +295,7 @@ test('Active downloads immediately appear in Games, Movies, TV Series & Music Li
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 
@@ -322,7 +334,7 @@ test('Full Trilingual (TR & DE) localization covers Customization & Portability 
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
       onboarding: { wizardCompletedV9: true },
-      app: { uiMode: 'cockpit' }
+      app: { uiMode: 'cockpit', uiLang: 'en' }
     }));
   });
 

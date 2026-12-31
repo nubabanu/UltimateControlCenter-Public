@@ -1,0 +1,77 @@
+name: CodeRabbit commit reviews
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  availability:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - name: Check for CodeRabbit authentication
+        id: check
+        env:
+          ENABLED: ${{ secrets.CODERABBIT_API_KEY != '' }}
+        run: |
+          echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+          if [[ "$ENABLED" != true ]]; then
+            echo "::warning::CodeRabbit CLI review was skipped. Set CODERABBIT_API_KEY in Actions secrets to enable per-commit reviews."
+            echo 'No commits were reviewed by this workflow. The CodeRabbit GitHub App handles pull requests separately.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  review:
+    needs: availability
+    if: needs.availability.outputs.enabled == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install CodeRabbit
+        run: brew install --cask coderabbit
+      - name: Authenticate CodeRabbit
+        env:
+          CODERABBIT_API_KEY: ${{ secrets.CODERABBIT_API_KEY }}
+        run: coderabbit auth login --api-key "$CODERABBIT_API_KEY"
+      - name: Review each pushed commit
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            BEFORE="refs/remotes/origin/$DEFAULT_BRANCH"
+          fi
+          git rev-list --reverse "$BEFORE..$AFTER" > "$RUNNER_TEMP/commits"
+          if [[ ! -s "$RUNNER_TEMP/commits" ]]; then
+            echo "No new commits in this branch update."
+          fi
+          failed=0
+          while read -r sha; do
+            echo "::group::CodeRabbit review $sha"
+            if ! base=$(git rev-parse --verify "$sha^1" 2>/dev/null); then
+              echo "::warning::No parent for $sha. A root commit needs a separate review."
+              failed=1
+            elif git diff --quiet "$base" "$sha"; then
+              echo "No file changes in $sha."
+            else
+              git checkout -q --detach "$sha"
+              marker=$(uuidgen)
+              echo "::stop-commands::$marker"
+              if ! coderabbit review --committed --base-commit "$base" --agent </dev/null; then
+                failed=1
+              fi
+              printf '\n::%s::\n' "$marker"
+            fi
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/commits"
+          exit "$failed"

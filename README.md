@@ -32,4 +32,12 @@ The Vue build generates `src/wwwroot`. Rebuild it after changing the interface. 
 
 Open a small pull request against `main` and describe what you tested. Keep device identifiers, personal settings, API keys, logs and invitation links out of commits and issue reports.
 
+## CodeRabbit reviews
+
+The GitHub App is configured for incremental reviews, including draft pull requests. If the check reports that a manual review is required, comment `@coderabbitai review` on the pull request. A skipped check does not count as a review.
+
+The [commit review workflow](.github/workflows/coderabbit.yml) runs on branch pushes. It needs a repository Actions secret named `CODERABBIT_API_KEY` containing a [CodeRabbit Agentic API key](https://docs.coderabbit.ai/cli/headless-cli-integration). Check the account's seat and usage limits before enabling it. The job reports missing credentials and skips analysis until the secret is configured. Each new commit is compared with its first parent. Empty changes and the initial root snapshot are excluded.
+
+For local review, [install the CodeRabbit CLI](https://docs.coderabbit.ai/cli/windows), run `coderabbit auth login`, and inspect the scripts in `.githooks`. To opt in on a clean clone, run `git config --local core.hooksPath .githooks`. This replaces any hooks path set for that clone. After a commit the CLI reviews the recorded change. Before a push it reviews the checked-out branch update. These local reviews are advisory and report when unavailable.
+
 UCC is distributed under the [MIT license](LICENSE). Third-party dependencies retain their respective licenses.
