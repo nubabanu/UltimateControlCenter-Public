@@ -63,7 +63,7 @@ public static partial class UnityResolution
                     : before.ToArray();
                 return new(location,shown,revision,prior!=null,status);
             }
-            if(!writing)return Result(null);
+            if(!writing && action!="unity-keep")return Result(null);
             if(token!=revision)return Result("stale-preview");
             if(action=="unity-keep")
             {
