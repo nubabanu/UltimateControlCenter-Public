@@ -14,11 +14,32 @@ export const settings = reactive({
   confirm: true, batch: 5, details: true, autoCheck: false, delay: 45, take: 100,
   destination: 'Ask Steam', ...read('options', {})
 });
+// Fail closed during a settings write, including when a second panel mounts mid-request.
+export const policy = reactive({ saving: false, error: false });
+let revision = 0;
 export async function syncPolicy(value) {
-  const r = await api('/api/dlc-integrity/policy', value === undefined ? undefined : { storeOnly: value === 'Store only' });
-  if (!r?.ok) throw new Error('DLC preference unavailable.');
-  settings.destination = r.storeOnly ? 'Store only' : 'Ask Steam';
-  persist('options', settings);
+  if (policy.saving) return;
+  const writing = value !== undefined;
+  const current = ++revision;
+  policy.error = false;
+  if (writing) {
+    policy.saving = true;
+    settings.destination = 'Store only';
+    persist('options', settings);
+  }
+  try {
+    const r = await api('/api/dlc-integrity/policy', writing ? { storeOnly: value === 'Store only' } : undefined);
+    if (current !== revision) return;
+    if (!r?.ok || typeof r.storeOnly !== 'boolean') throw new Error('DLC preference unavailable.');
+    settings.destination = r.storeOnly ? 'Store only' : 'Ask Steam';
+    persist('options', settings);
+  } catch (e) {
+    if (current !== revision) return;
+    policy.error = true;
+    settings.destination = 'Store only';
+    persist('options', settings);
+    throw e;
+  } finally { if (writing) policy.saving = false; }
 }
 export const updated = ref(0);
 export const notes = reactive(read('notes', {}));
@@ -72,6 +93,7 @@ export async function requestBatch(input) {
   pending.add('batch');
   try {
     for (let i = 0; i < ids.length; i += limit) {
+      if (settings.destination === 'Store only') break;
       const group = ids.slice(i, i + limit);
       if (!await askConfirm({
         title: 'Steam requests ' + (i + 1) + '–' + (i + group.length) + ' of ' + ids.length,

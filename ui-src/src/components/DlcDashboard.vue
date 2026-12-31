@@ -2,7 +2,7 @@
 import { ref, watch, computed, onMounted } from 'vue';
 import { api, notify } from '../stores/appStore';
 import { askConfirm } from '../composables/useConfirm';
-import { requestDlc, reviewFiles, inspectReceipt, settings, updated, notes, manualEvents, note, remember, persist, syncPolicy } from '../composables/dlcActions';
+import { requestDlc, reviewFiles, inspectReceipt, settings, updated, notes, manualEvents, note, remember, persist, syncPolicy, policy } from '../composables/dlcActions';
 const props = defineProps({ game: Object, data: Object });
 const emit = defineEmits(['refresh']);
 const section = ref('Catalog');
@@ -84,6 +84,8 @@ async function undo(row) {
       <strong>DLC dashboard</strong>
       <button v-for="name in ['Catalog','Launchers','Activity','Settings']" :key="name" class="btn btn-sm" :class="section === name ? 'btn-teal' : ''" :aria-pressed="section === name" @click="section = name">{{ name }}</button>
     </div>
+    <p v-if="policy.saving" role="status">Saving request preference… Steam requests paused.</p>
+    <p v-else-if="policy.error" role="alert">Could not verify the saved preference. Dashboard requests paused. <button class="btn btn-sm" @click="run(() => syncPolicy())">Reload preference</button></p>
     <template v-if="section === 'Catalog'">
       <p>Ownership is unknown until checked in your store. Your reports are local notes. Depot numbers and files are separate evidence.</p>
       <div v-if="products.length" class="btn-row flow">
@@ -135,9 +137,10 @@ async function undo(row) {
         <label>Recheck after (seconds)<input v-model.number="settings.delay" class="input" type="number" min="10" max="600" /></label>
         <label>Requests per approval<input v-model.number="settings.batch" class="input" type="number" min="1" max="20" /></label>
         <label>Recent rows<input v-model.number="settings.take" class="input" type="number" min="1" max="2000" /></label>
-        <label>Steam requests (all panels and AI)<select :value="settings.destination" class="select" :disabled="busy" @change="run(() => syncPolicy($event.target.value))"><option>Ask Steam</option><option>Store only</option></select></label>
+        <label>Steam requests (all panels and AI)<select :value="settings.destination" class="select" :disabled="busy || policy.saving" @change="run(() => syncPolicy($event.target.value))"><option>Ask Steam</option><option>Store only</option></select></label>
       </div>
-      <p>Saved on this device. Rechecks run once while UCC stays open. Batches, user-reported licenses and local file changes always require review. Verified backups are mandatory for file changes. Store purchases and downloads stay under launcher control.</p>
+      <p v-if="!policy.saving && !policy.error" role="status">Saved on this device · {{ settings.destination }}</p>
+      <p>Rechecks run once while UCC stays open. Batches, user-reported licenses and local file changes always require review. Verified backups are mandatory for file changes. Store purchases and downloads stay under launcher control.</p>
     </template>
     <template v-else>
       <div class="btn-row flow"><button class="btn btn-sm" @click="reload">Refresh activity</button><label><input v-model="restoresOnly" type="checkbox" /> All restorable changes</label><small v-if="settings.details">{{ activity.directory }}</small></div>

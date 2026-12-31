@@ -272,7 +272,7 @@ async function repairParadox(folderName = '') {
     <div :class="embedded ? 'card accent-indigo' : 'modal-box wide'" :style="embedded ? '' : 'max-width:1040px;max-height:89vh;display:flex;flex-direction:column;'">
       <div v-if="embedded" class="card-title" style="margin-bottom:8px;">
         <span>Free DLC finder, Anti-Cheat Authenticode Guard &amp; Paradox Studio</span>
-        <span class="badge badge-indigo">100% Store Safe</span>
+        <span class="badge badge-indigo">Store managed</span>
       </div>
       <div v-else style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
@@ -281,7 +281,7 @@ async function repairParadox(folderName = '') {
             <span>Official DLC, Free Add-Ons, Anti-Cheat Signature Guard &amp; Paradox Studio</span>
           </h3>
           <div style="font-size:11.5px;color:var(--text-muted);">
-            100% Official Store Safe • Free DLC Claimer • WinVerifyTrust Authenticode DLL Verification • Depot Disk Bloat Analyzer • Paradox Playset &amp; Launcher v2 Repair
+            Official store requests • Check licenses in your launcher • WinVerifyTrust Authenticode DLL Verification • Depot Disk Bloat Analyzer • Paradox Playset &amp; Launcher v2 Repair
           </div>
         </div>
         <button class="btn btn-sm btn-rose" @click="close" title="Close (Esc)"><BreezeIcon name="x" :size="14" /></button>
