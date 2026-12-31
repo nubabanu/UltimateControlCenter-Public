@@ -166,10 +166,28 @@ public sealed class InputTuningService
     internal static string[] Mismatches(InputSettingsSnapshot requested,InputSettingsSnapshot actual) =>
         typeof(InputSettingsSnapshot).GetProperties().Where(p=>!Equals(p.GetValue(requested),p.GetValue(actual))).Select(p=>p.Name).ToArray();
 
+    internal static InputSettingsSnapshot NormalizeRequest(InputSettingsSnapshot s) => new()
+    {
+        MouseSpeed=Math.Clamp(s.MouseSpeed,1,20),
+        MouseAcceleration=s.MouseAcceleration,
+        SwapMouseButtons=s.SwapMouseButtons,
+        DoubleClickMs=Math.Clamp(s.DoubleClickMs,200,900),
+        WheelScrollLines=Math.Clamp(s.WheelScrollLines,1,20),
+        MouseTrails=s.MouseTrails>1 ? Math.Clamp(s.MouseTrails,2,10) : 0,
+        HidePointerTyping=s.HidePointerTyping,
+        KeyboardDelay=Math.Clamp(s.KeyboardDelay,0,3),
+        KeyboardSpeed=Math.Clamp(s.KeyboardSpeed,0,31),
+        CursorBlinkMs=Math.Clamp(s.CursorBlinkMs,200,1200),
+        StickyKeysHotkey=s.StickyKeysHotkey,
+        FilterKeysHotkey=s.FilterKeysHotkey,
+        ToggleKeysHotkey=s.ToggleKeysHotkey
+    };
+
     public object ApplySettings(InputSettingsSnapshot s,string? label=null)
     {
         lock(SettingsLock)
         {
+            s=NormalizeRequest(s);
             var original=ReadCurrent();
             if(Mismatches(s,original).Length==0)
                 return new {ok=true,settings=original,hasBackup=File.Exists(_backupPath),message="Already active. No changes made."};
@@ -197,7 +215,7 @@ public sealed class InputTuningService
     }
     private object ApplyAndCheck(InputSettingsSnapshot s,string? label)
     {
-        int mSpeed = Math.Clamp(s.MouseSpeed, 1, 20);
+        int mSpeed = s.MouseSpeed;
         SystemParametersInfo(SPI_SETMOUSESPEED, 0, new IntPtr(mSpeed), SPIF_BOTH);
 
         int[] mp = s.MouseAcceleration ? new[] { 6, 10, 1 } : new[] { 0, 0, 0 };
@@ -209,22 +227,22 @@ public sealed class InputTuningService
         {
             using var mk = Registry.CurrentUser.CreateSubKey(@"Control Panel\Mouse");
             mk?.SetValue("SwapMouseButtons", s.SwapMouseButtons ? "1" : "0", RegistryValueKind.String);
-            mk?.SetValue("DoubleClickSpeed", Math.Clamp(s.DoubleClickMs, 200, 900).ToString(), RegistryValueKind.String);
+            mk?.SetValue("DoubleClickSpeed", s.DoubleClickMs.ToString(), RegistryValueKind.String);
             mk?.SetValue("MouseSensitivity", mSpeed.ToString(), RegistryValueKind.String);
         }
         catch { }
 
-        SetDoubleClickTime((uint)Math.Clamp(s.DoubleClickMs, 200, 900));
-        SystemParametersInfo(SPI_SETWHEELSCROLLLINES, (uint)Math.Clamp(s.WheelScrollLines, 1, 20), IntPtr.Zero, SPIF_BOTH);
-        SystemParametersInfo(SPI_SETMOUSETRAILS, (uint)(s.MouseTrails > 1 ? Math.Clamp(s.MouseTrails, 2, 10) : 0), IntPtr.Zero, SPIF_BOTH);
+        SetDoubleClickTime((uint)s.DoubleClickMs);
+        SystemParametersInfo(SPI_SETWHEELSCROLLLINES, (uint)s.WheelScrollLines, IntPtr.Zero, SPIF_BOTH);
+        SystemParametersInfo(SPI_SETMOUSETRAILS, (uint)s.MouseTrails, IntPtr.Zero, SPIF_BOTH);
         SystemParametersInfo(SPI_SETMOUSEVANISH, 0, s.HidePointerTyping ? new IntPtr(1) : IntPtr.Zero, SPIF_BOTH);
 
-        int kDelay = Math.Clamp(s.KeyboardDelay, 0, 3);
-        int kSpeed = Math.Clamp(s.KeyboardSpeed, 0, 31);
+        int kDelay = s.KeyboardDelay;
+        int kSpeed = s.KeyboardSpeed;
         SystemParametersInfo(SPI_SETKEYBOARDDELAY, (uint)kDelay, IntPtr.Zero, SPIF_BOTH);
         SystemParametersInfo(SPI_SETKEYBOARDSPEED, (uint)kSpeed, IntPtr.Zero, SPIF_BOTH);
 
-        int blink = Math.Clamp(s.CursorBlinkMs, 200, 1200);
+        int blink = s.CursorBlinkMs;
         SetCaretBlinkTime((uint)blink);
         try
         {
@@ -335,7 +353,7 @@ public sealed class InputTuningService
         {
             var snap = ReadBackup();
             if (snap == null) return new { ok = false, message = "Backup file unreadable." };
-            return ApplyAndCheck(snap, "Restored Pre-Tune Input Backup");
+            return ApplyAndCheck(NormalizeRequest(snap), "Restored Pre-Tune Input Backup");
         }
         catch (Exception ex)
         {

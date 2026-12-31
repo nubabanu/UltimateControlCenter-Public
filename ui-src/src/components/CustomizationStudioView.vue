@@ -84,7 +84,7 @@ const SERVICE_DEFS = [
   { key: 'achievementTrophyWatcher', title: 'Live Achievement & Trophy Toast Watcher', hint: 'Watches Steam / Goldberg / local achievement folders for live unlock popups.' },
   { key: 'customAutomationRulesEngine', title: 'Custom IF → THEN Automation Rules Engine', hint: 'Evaluates your custom automation rules below every 3 seconds.' },
   { key: 'startupMetadataAutoEnrich', title: 'Startup Background Metadata & Artwork Enricher', hint: 'Fills missing posters/ratings gently on startup (capped batch size).' },
-  { key: 'bootPinUccToIgpu', title: 'Pin UCC UI Process to Power-Saving GPU Adapter', hint: 'Keeps WebView2 UI off dedicated gaming VRAM on multi-GPU systems.' },
+  { key: 'bootPinUccToIgpu', title: 'Pin UCC UI Process to Power-Saving GPU Adapter', hint: 'Requests Windows power-saving graphics for UCC. Windows and drivers decide the actual adapter.' },
   { key: 'bootAudioSanitizer', title: 'Repair audio settings at sign-in', hint: 'May change Windows audio and Equalizer APO settings at startup.' },
   { key: 'bootAutoHdrConflictGuard', title: 'Auto-HDR vs. Native HDRMod Conflict Guard', hint: 'Changes Windows Auto HDR preferences for games with native HDR mods at sign-in.' },
   { key: 'bootAutoPrewarmCaches', title: 'Auto-Prewarm View & Hardware Caches on Startup', hint: 'Pre-loads Devices, Audio, Updates & Multiplayer caches in background so tab switches open in <15ms. Toggle OFF on ultra-low-RAM laptops.' },
@@ -481,6 +481,12 @@ async function runTweakMode(twk, mode) {
 async function deleteTweak(twk) {
   const r = await api('/api/customization/tweaks/delete', { id: twk.id });
   await applyDashResponse(r, 'Deleted custom optimization.');
+}
+
+async function resetUnownedPowerPreference() {
+  const prompt = 'Windows has a power-saving graphics preference for this UCC installation. It may have been set by you or by an earlier release. Clear just that entry and let Windows select the GPU on the next launch? You can choose Power saving again in Windows Graphics settings.';
+  if (!(await askConfirm(prompt, 'Clear this UCC graphics preference?'))) return;
+  await saveServicesMatrix({ resetUnownedPowerPreference: true });
 }
 
 async function saveServiceField(key, value) {
@@ -1176,6 +1182,10 @@ const oledStatusText = computed(() => {
             <div style="padding-right:10px;">
               <div class="setting-label">{{ sv.title }}</div>
               <div class="setting-hint">{{ sv.hint }}</div>
+              <div v-if="sv.key === 'bootPinUccToIgpu' && !servicesForm[sv.key] && store.customization?.unownedPowerPreference" class="setting-hint">
+                Windows still requests power saving for UCC. The source of that preference is unknown.
+                <button class="btn btn-sm" type="button" :disabled="busy" @click="resetUnownedPowerPreference">Review and clear…</button>
+              </div>
             </div>
             <label class="switch">
               <input type="checkbox" v-model="servicesForm[sv.key]" @change="saveServiceField(sv.key, servicesForm[sv.key])" />

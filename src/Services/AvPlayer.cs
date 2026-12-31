@@ -15,6 +15,7 @@ public sealed partial class CinemaAndSystemService
         bool isGerman,int extraDelay=0,int extraAudio=0)
     {
         if(!p.Valid())throw new InvalidDataException("Profile values outside allowed limits.");
+        if(p.Presentation=="software")p=p with {Picture="sdr",Banding="no"};
         static string Num(double n)=>n.ToString("0.######",CultureInfo.InvariantCulture);
         var options=new Dictionary<string,string>();
         var input=ResolveSignal(media,p);
@@ -53,6 +54,8 @@ public sealed partial class CinemaAndSystemService
 
     internal static string PresentationOptions(AvProfile p, bool vulkan = false)
     {
+        if(p.Presentation=="software")
+            return "--no-config --profile=fast --vo=gpu --gpu-api=d3d11 --gpu-context=d3d11 --d3d11-warp=yes --gpu-sw=yes --d3d11-flip=no --hwdec=no --interpolation=no --scale=bilinear --cscale=bilinear --video-sync=audio";
         if(p.Picture=="player" && p.Presentation=="auto")return "--video-sync=audio";
         string graphics=vulkan && p.Presentation!="legacy" ? "--gpu-api=vulkan --gpu-context=auto" :
             "--gpu-api=d3d11 --gpu-context=d3d11 --d3d11-flip="+(p.Presentation=="legacy"?"no":"yes");
@@ -67,7 +70,7 @@ public sealed partial class CinemaAndSystemService
         var profile=ActiveRules(key,screen,outputs);
         // Online streams have no trusted source tags before opening. Let
         // gpu-next choose the output from the stream and the connected monitor.
-        string colour=profile.Picture=="player"?"":" --target-colorspace-hint=auto --target-peak=auto --target-trc=auto --target-prim=auto --inverse-tone-mapping=no";
+        string colour=profile.Presentation=="software"?" --target-trc=srgb --target-prim=bt.709 --inverse-tone-mapping=no":profile.Picture=="player"?"":" --target-colorspace-hint=auto --target-peak=auto --target-trc=auto --target-prim=auto --inverse-tone-mapping=no";
         string audio=AudioFilter(profile.Dynamics) is {} filter?" --af-add="+filter:"";
         if(outputs.Any(o=>o.Id.Equals(profile.Route,StringComparison.OrdinalIgnoreCase)) && WasapiRoute(profile.Route) is {} route)audio+=" --audio-device="+route;
         return PresentationOptions(profile)+colour+" --audio-normalize-downmix="+(profile.DownmixHeadroom?"yes":"no")+" --audio-channels="+profile.Layout+" --audio-delay="+
@@ -80,6 +83,7 @@ public sealed partial class CinemaAndSystemService
 
     private static string ShaderPolicy(AvProfile p, AvMedia media, AvScreen screen, string? global)
     {
+        if (p.Presentation=="software")return " --glsl-shaders-clr";
         if (p.Scaling=="player")return "";
         bool native=p.Scaling=="native" || !NeedsUpscaling(media,screen);
         var names=new List<string>();
@@ -95,7 +99,7 @@ public sealed partial class CinemaAndSystemService
         "audio-out-params","audio-device","sub-delay","sub-speed","current-tracks/sub","frame-drop-count","decoder-frame-drop-count","avsync",
         "target-prim","target-trc","target-colorspace-hint","inverse-tone-mapping","video-output-levels",
         "audio-channels","deinterlace","af","current-vo","gpu-api","d3d11-flip","display-fps","target-peak","deband","display-names","video-sync","current-ao","vo-passes","video-out-params","vf","pause","time-pos","pid","audio-delay","contrast","saturation","gamma","speed","seeking","mute","volume",
-        "audio-normalize-downmix","current-tracks/audio","current-tracks/sub2","sid","secondary-sid","sub-visibility","secondary-sub-visibility"];
+        "audio-normalize-downmix","current-tracks/audio","current-tracks/sub2","sid","secondary-sid","sub-visibility","secondary-sub-visibility","d3d11-warp","hwdec"];
     internal static async Task<Dictionary<string,JsonElement>?> ReadLiveAsync(string path)
     {
         var map=await QueryMpvIpcPropertiesAsync(AvProperties,1200);
@@ -210,14 +214,35 @@ public sealed partial class CinemaAndSystemService
     }
 
     private static volatile PlaybackOffsets? _currentOffsets;
+    private static readonly Lock PlaybackPublication=new();
+    private static bool PublishOffsets(PlaybackOffsets offsets)
+    {
+        lock(PlaybackPublication)
+        {
+            if(_generation!=offsets.Generation)return false;
+            _currentOffsets=offsets;
+            return true;
+        }
+    }
     private static long _generation;
     private async Task FollowPlaybackAsync(string path,AvMedia media,AvScreen prior,string? subtitle,bool measure,int delay,int audio,CinemaTiming.Fit? alignment,string key,int expectedPid,AvProfile launched,Action started,string? expectedShaders,string presentation,MovieScene? scene)
     {
-        long mine=Interlocked.Increment(ref _generation);
+        long mine;
+        lock(PlaybackPublication)
+        {
+            mine=Interlocked.Increment(ref _generation);
+            _currentOffsets=null;
+        }
         try
         {
             int misses=0;
             bool first=true, retimed=false;
+            Task<CinemaTiming.Fit?>? measurement=null;
+            async Task<CinemaTiming.Fit?> MeasureSafely()
+            {
+                try{return await MeasureGermanAsync(path,media,key);}
+                catch(Exception ex){_runner.Log("AV","Subtitle measurement failed.",ex.Message,true);return null;}
+            }
             string? lastTrack=null;
             var priorDevices=Outputs();
             string selected=DeviceSignature(priorDevices,launched.Route);
@@ -245,8 +270,9 @@ public sealed partial class CinemaAndSystemService
                    !pid.TryGetInt32(out int process) || process!=expectedPid)break;
                 if(!recorded && read.TryGetValue(5,out var pos) && pos.ValueKind==JsonValueKind.Number)
                 {
-                    started();
                     recorded=true;
+                    try{started();}
+                    catch(Exception ex){_runner.Log("AV","Playback started but the tracker could not record it.",ex.Message,true);}
                 }
                 misses=0;
                 first=false;
@@ -270,8 +296,9 @@ public sealed partial class CinemaAndSystemService
                     if (!handledLoss)
                     {
                         handledLoss=await ConfirmPausedAsync(path,process,generation:mine);
-                        _runner.Log("AV",handledLoss?"Playback paused after the selected output changed. Resume manually.":
-                            "The selected output changed. Player pause was not confirmed.");
+                        string recovery=scene?.Mirrored==true?"Reconnect both outputs, close the player and restart the scene.":"Check the output before resuming manually.";
+                        _runner.Log("AV",(handledLoss?"Playback paused after the selected output changed. ":
+                            "The selected output changed. Player pause was not confirmed. ")+recovery);
                     }
                     continue;
                 }
@@ -282,10 +309,15 @@ public sealed partial class CinemaAndSystemService
                 if(measure && subtitle!=null && policy.Timing=="auto")
                 {
                     measure=false;
-                    alignment=await MeasureGermanAsync(path,media,key);
+                    measurement=Task.Run(MeasureSafely);
+                }
+                if(measurement is {IsCompleted:true})
+                {
+                    // This tick already confirmed the file and process. Re-evaluate the live track.
                     if(mine!=Interlocked.Read(ref _generation))break;
-                    policy=ActiveRules(key,now,outputs);
-                if(scene!=null)policy=scene.Override(policy);
+                    alignment=await measurement;
+                    measurement=null;
+                    lastTrack=null;
                 }
                 bool switchOutput=now!=prior || selected!=primary;
                 string intent=Digest(new {now,primary,policy});
@@ -308,7 +340,7 @@ public sealed partial class CinemaAndSystemService
                     else lastTrack=current;
                 }
                 // Keep the launch identity available even when following display changes is off.
-                _currentOffsets=new(path,process,delay,audio,mine,key,stamp,verified,prior,media,subtitle,alignment,expectedShaders,presentation);
+                if(!PublishOffsets(new(path,process,delay,audio,mine,key,stamp,verified,prior,media,subtitle,alignment,expectedShaders,presentation)))break;
                 if(policy.Follow && switchOutput && attempts<2)
                 {
                     attempts++;
@@ -335,7 +367,7 @@ public sealed partial class CinemaAndSystemService
                         // Startup-only options still describe the launched stream.
                         verified=policy with {Dynamics=launched.Dynamics,Presentation=launched.Presentation,
                             Scaling=launched.Scaling,Captions=launched.Captions};
-                        _currentOffsets=new(path,process,delay,audio,mine,key,stamp,verified,prior,media,subtitle,alignment,expectedShaders,presentation);
+                        if(!PublishOffsets(new(path,process,delay,audio,mine,key,stamp,verified,prior,media,subtitle,alignment,expectedShaders,presentation)))break;
                     }
                 }
             }
@@ -344,8 +376,8 @@ public sealed partial class CinemaAndSystemService
         finally
         {
             scene?.EndMirror();
-            var active=_currentOffsets;
-            if(active?.Generation==mine) Interlocked.CompareExchange(ref _currentOffsets,null,active);
+            lock(PlaybackPublication)
+                if(_currentOffsets?.Generation==mine)_currentOffsets=null;
         }
     }
 }

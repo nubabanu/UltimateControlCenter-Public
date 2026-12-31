@@ -90,7 +90,13 @@ public sealed partial class CinemaAndSystemService
         if(launch.Presentation.Contains("--gpu-api=d3d11",StringComparison.Ordinal))
         {
             settings["gpu-api"]="d3d11";
-            settings["d3d11-flip"]=profile.Presentation=="legacy"?"no":"yes";
+            settings["d3d11-flip"]=profile.Presentation is "legacy" or "software"?"no":"yes";
+            if(profile.Presentation=="software")
+            {
+                settings["current-vo"]="gpu";
+                settings["d3d11-warp"]="yes";
+                settings["hwdec"]="no";
+            }
         }
         else if(launch.Presentation.Contains("--gpu-api=vulkan",StringComparison.Ordinal))settings["gpu-api"]="vulkan";
         if(!ShaderMatch(live,launch.ExpectedShaders))failures.Add("Shader chain");

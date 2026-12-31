@@ -266,6 +266,30 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
     private readonly SemaphoreSlim _streamChange = new(1,1);
     private CancellationTokenSource? _inFlight;
     private volatile bool _streamDisposed;
+    private (string Hash,string OfferId,string RoomId)? _hostedOffer;
+    private FriendsAndPartyService.WatchStart? _pendingWatch;
+
+    private async Task RetractOfferAsync()
+    {
+        if (_hostedOffer is not {} offer) return;
+        _hostedOffer=null;
+        using var limit=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try
+        {
+            // Check before writing for older relays. Updated relays also check ownership atomically.
+            var cfg=_cloudParty.GetRawConfig();
+            if(cfg.RoomId!=offer.RoomId || !cfg.CloudRelayEnabled)return;
+            using var state=await FetchRoomStateJsonAsync(cfg,limit.Token).ConfigureAwait(false);
+            if(state==null) { _runner.Log("Watch Party","Could not confirm room offer removal. The relay is unavailable."); return; }
+            if(!state.RootElement.TryGetProperty("torrentState",out var ts) || ts.ValueKind!=JsonValueKind.Object
+                || !ts.TryGetProperty("offerId",out var id) || id.GetString()!=offer.OfferId
+                || !ts.TryGetProperty("infoHash",out var hash) || hash.GetString()!=offer.Hash)return;
+            using var cleared=await _cloudParty.ExchangePrivateSwarmPeersAsync(offer.Hash,new(),
+                new {active=false,offerId=offer.OfferId,infoHash=offer.Hash},limit.Token,offer.RoomId).ConfigureAwait(false);
+            if(cleared==null)_runner.Log("Watch Party","Room offer removal was not confirmed.");
+        }
+        catch(Exception ex) { _runner.Log("Watch Party","Room offer removal failed",ex.Message); }
+    }
 
     private void RequestStreamStop() => _ = StopStreamsAsync();
     public async Task<object> StopStreamsAsync()
@@ -287,6 +311,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         publishing?.Cancel();
         publishing?.Dispose();
         _streamSessions.Clear();
+        await RetractOfferAsync().ConfigureAwait(false);
         var engine=_privateEngine;
         if(engine==null)return;
         foreach(var manager in engine.Torrents.ToArray())
@@ -324,7 +349,16 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         finally
         {
             Volatile.Write(ref _inFlight,null);
-            try { if(clean)await CloseEngineAsync().ConfigureAwait(false); }
+            try
+            {
+                using var pending=_pendingWatch;
+                _pendingWatch=null;
+                if(clean)
+                {
+                    try {if(pending!=null)_friendsParty.CancelStreamWatch(pending);}
+                    finally {await CloseEngineAsync().ConfigureAwait(false);}
+                }
+            }
             finally{ _streamChange.Release(); }
         }
     }
@@ -340,6 +374,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         if (string.IsNullOrWhiteSpace(cleanPath) || !VideoExtRx().IsMatch(cleanPath) || !File.Exists(cleanPath))
             return new { ok = false, message = "Select an existing local .mkv / .mp4 video file to host Sequential Private Torrent Streaming." };
 
+        var roomId=_cloudParty.GetRawConfig().RoomId;
         var fi = new FileInfo(cleanPath);
         string displayTitle = string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(cleanPath) : title.Trim();
         int pieceLen = fi.Length > 4L * 1024 * 1024 * 1024 ? 2 * 1024 * 1024 : 1024 * 1024;
@@ -427,9 +462,11 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
 
         var myEndpoints = await CollectMySwarmEndpointsAsync(engine, ct);
         string magnetUri = $"magnet:?xt=urn:btih:{infoHash}&dn={Uri.EscapeDataString(displayTitle)}";
+        string offerId=Guid.NewGuid().ToString("N");
         var torrentMeta = new
         {
             active = true,
+            offerId,
             title = displayTitle,
             infoHash,
             magnetUri,
@@ -440,23 +477,28 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             serverTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
-        await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash, myEndpoints, torrentMeta, ct);
-        StartBackgroundSwarmRefreshLoop(infoHash, mgr, engine);
-
         object? hostRes = null;
         if (autoLaunchMpv)
         {
             ct.ThrowIfCancellationRequested();
-            hostRes = await _friendsParty.StartWatchPartyHostAsync("custom", "", cleanPath, autoLaunchLocalMpv: true);
+            _pendingWatch=new FriendsAndPartyService.WatchStart();
+            hostRes = await _friendsParty.StartStreamWatchAsync(cleanPath,_pendingWatch,ct);
             var response=JsonSerializer.SerializeToElement(hostRes);
             if (!response.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True ||
                 !response.TryGetProperty("launchedMpv",out var mpv) || mpv.ValueKind!=JsonValueKind.True)
                 return new {ok=false,message="Playback was not confirmed. Closed the stream.",hostWatchParty=hostRes};
         }
 
+        ct.ThrowIfCancellationRequested();
+        if(_cloudParty.GetRawConfig().RoomId!=roomId)return new {ok=false,message="Room changed. Stream cancelled."};
+        _hostedOffer=(infoHash,offerId,roomId);
+        using var published=await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash,myEndpoints,torrentMeta,ct,roomId);
+        ct.ThrowIfCancellationRequested();
+        StartBackgroundSwarmRefreshLoop(infoHash,mgr,engine,roomId);
         return new
         {
             ok = true,
+            roomConfirmed=published!=null,
             sessionId,
             infoHash,
             magnetUri,
@@ -465,7 +507,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
             endpoints = myEndpoints,
             fileSizeMb = Math.Round(fi.Length / (1024.0 * 1024.0), 1),
             hostWatchParty = hostRes,
-            message = $"Sharing '{displayTitle}' in this session. Reachability depends on your network."
+            message = published==null ? "Local stream started. The relay did not confirm the room offer." : $"Sharing '{displayTitle}' in this session. Reachability depends on your network."
         };
     }
 
@@ -530,7 +572,9 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         {
             var cfg = _cloudParty.GetRawConfig();
             using var snapResp = await FetchRoomStateJsonAsync(cfg, ct);
-            if (snapResp != null && snapResp.RootElement.TryGetProperty("torrentState", out var ts) && ts.ValueKind == JsonValueKind.Object)
+            if (snapResp == null || !snapResp.RootElement.TryGetProperty("torrentState", out var ts) || ts.ValueKind != JsonValueKind.Object
+                || !ts.TryGetProperty("active",out var active) || active.ValueKind!=JsonValueKind.True)
+                return new {ok=false,message="No active room stream is available."};
             {
                 infoHash = ts.TryGetProperty("infoHash", out var ih) ? (ih.GetString() ?? "") : "";
                 title = ts.TryGetProperty("title", out var ti) ? (ti.GetString() ?? title) : title;
@@ -794,10 +838,11 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
         }
     }
 
-    private void StartBackgroundSwarmRefreshLoop(string infoHash, TorrentManager mgr, ClientEngine engine)
+    private void StartBackgroundSwarmRefreshLoop(string infoHash, TorrentManager mgr, ClientEngine engine,string? expectedRoomId=null)
     {
         if (string.IsNullOrWhiteSpace(infoHash)) return;
         try { _swarmAnnounceCts?.Cancel(); } catch { }
+        expectedRoomId??=_cloudParty.GetRawConfig().RoomId;
         var cts = new CancellationTokenSource();
         _swarmAnnounceCts = cts;
         var token=cts.Token;
@@ -809,7 +854,7 @@ public sealed partial class Wave3PartyPacksAndStreamingService : IDisposable
                 {
                     await Task.Delay(TimeSpan.FromSeconds(25), token);
                     var myEps = await CollectMySwarmEndpointsAsync(engine, token);
-                    using var doc = await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash, myEps, null, token);
+                    using var doc = await _cloudParty.ExchangePrivateSwarmPeersAsync(infoHash, myEps, null, token,expectedRoomId);
                     if (doc != null && doc.RootElement.TryGetProperty("peers", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
                     {
                         var remote = new List<string>();

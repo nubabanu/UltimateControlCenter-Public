@@ -920,10 +920,11 @@ public sealed partial class DlcAndIntegrityService
                 var (dlcIds, reached) = await FetchAllSteamDlcIdsForAppAsync(appId);
                 if (!reached) { Interlocked.Increment(ref unavailable); return; }
                 if (dlcIds.Count > offset+40) Interlocked.Exchange(ref hasMore,1);
-                var (metas, hits) = await HydrateSteamDlcMetadataBatchAsync(MetadataPage(dlcIds,offset,40), false);
+                var currentPage = MetadataPage(dlcIds,offset,40);
+                var (metas, hits) = await HydrateSteamDlcMetadataBatchAsync(currentPage, false);
                 Interlocked.Add(ref fromCache, hits);
-                if (metas.Count < dlcIds.Count) Interlocked.Increment(ref partial);
-                else Interlocked.Increment(ref completedSteam);
+                Interlocked.Increment(ref completedSteam);
+                if (metas.Count < currentPage.Count) Interlocked.Increment(ref partial);
                 foreach (var kv in metas)
                 {
                     if (!kv.Value.IsFree) continue;

@@ -1546,7 +1546,17 @@ async function runMcpToolNow(t, providedArgs = null) {
     toolQuickSecondaryArgs.value = sec;
     return;
   }
-  if (t.mutating && cfg.value.confirmActions) {
+  if (t.name==='set_rtss_cap') {
+    try {
+      const scope=await api('/api/overlay/fixes/rtss-review',{exeName:providedArgs?.exeName});
+      if(!scope?.ok) throw Error(scope?.message||'Cannot identify this installation.');
+      const limits=[providedArgs?.cap240??90,providedArgs?.cap480??180,providedArgs?.cap120??90].map(Number);
+      if(!limits.every(n=>Number.isInteger(n) && n>=0 && n<=1000))throw Error('Choose whole numbers from 0 to 1000 FPS.');
+      if(!await askConfirm(scope.exe+'\n\nSave '+limits.join(' / ')+' FPS for 4K240 / FHD480 / TV120 in the UCC template? Running profiles will not change.','Review FPS limits')) return;
+      providedArgs={...providedArgs,cap240:limits[0],cap480:limits[1],cap120:limits[2],
+        id:scope.id,exe:scope.exe,rtssTableStamp:scope.rtssTableStamp,reviewed:true};
+    } catch (e) {notify(e?.message||String(e),true);return;}
+  } else if (t.mutating && cfg.value.confirmActions) {
     const okConfirm = await askConfirm(
       `Execute tool '${t.name}' directly now?\n\n${t.description || ''}`,
       `Run Tool: ${t.name}`

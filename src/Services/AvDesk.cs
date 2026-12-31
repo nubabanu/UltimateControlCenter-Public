@@ -8,6 +8,15 @@ namespace UltimateControlCenter.Services;
 public sealed partial class CinemaAndSystemService
 {
     private static readonly Lock TuneLock=new();
+    internal static AvScreen? SelectAvScreen(AvScreen active, AvScreen[] screens, string mode)
+    {
+        if(mode=="")return active;
+        var exact=screens.FirstOrDefault(s=>s.Identity==mode);
+        if(exact!=null)return exact;
+        // Legacy requests supplied a mode name. Never infer a panel from an ambiguous mode.
+        var matches=screens.Where(s=>s.Mode==mode).Take(2).ToArray();
+        return matches.Length==1?matches[0]:null;
+    }
     private static string Digest(object data)=>AtomicJsonStore.ComputeSha256Hex(JsonSerializer.SerializeToUtf8Bytes(data,UccJson.Web));
     private static string VersionOf(string key,string mode,string device)
     {
@@ -148,7 +157,7 @@ public sealed partial class CinemaAndSystemService
         string key=request.Mode=="global"?kind:titleKey;
         string device=request.Device;
         if(mode=="" && device!="")return Error("Select a display for this endpoint.");
-        var selected=mode=="" || mode==active.Mode?active:screens.FirstOrDefault(s=>s.Identity==mode);
+        var selected=SelectAvScreen(active,screens,mode);
         if(selected==null)return Error("Display changed. Select the current output again.");
         if(mode!="")mode=selected.Identity;
         var outputs=Outputs(ids);

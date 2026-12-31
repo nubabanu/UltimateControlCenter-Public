@@ -436,6 +436,7 @@ public sealed class GameMetricsOverlayService : IDisposable
     private readonly Queue<double> _pmPendingFramesMs = new(256);
     private readonly Queue<double> _pmRollingWindowMs = new(240);
     private readonly Queue<double> _pmRollingGpuBusyMs = new(240);
+    private readonly List<double> _sessionGpuBusyMs = new();
     private string _pmDetectedApi = "";
     private int _pmFramesObserved;
 
@@ -1652,7 +1653,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     if (gpuBusyMs > 0 && gpuBusyMs < 2000.0)
                     {
                         _pmRollingGpuBusyMs.Enqueue(gpuBusyMs);
-                        while (_pmRollingGpuBusyMs.Count > 240) _pmRollingGpuBusyMs.Dequeue();
+                        while (_pmRollingGpuBusyMs.Count > 8192) _pmRollingGpuBusyMs.Dequeue();
                     }
                 }
             }
@@ -1660,7 +1661,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         catch { }
     }
 
-    private (bool hasSample, double liveFps, double frameTimeMs, double low1Fps, double low01Fps, string api, List<double> newFramesMs) DrainPresentMonSample(int gamePid)
+    private (bool hasSample, double liveFps, double frameTimeMs, double low1Fps, double low01Fps, string api, List<double> newFramesMs) DrainPresentMonSample(int gamePid,List<double> gpuBusy)
     {
         var drained = new List<double>();
         List<double> windowSnap;
@@ -1673,6 +1674,7 @@ public sealed class GameMetricsOverlayService : IDisposable
             while (_pmPendingFramesMs.Count > 0)
                 drained.Add(_pmPendingFramesMs.Dequeue());
 
+            while (_pmRollingGpuBusyMs.TryDequeue(out var busy)) gpuBusy.Add(busy);
             windowSnap = _pmRollingWindowMs.ToList();
             api = _pmDetectedApi;
         }
@@ -1746,6 +1748,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 double activeLow01 = isRtssGame ? rtss.low01 : 0;
                 List<double> activeNewFrames = isRtssGame ? rtss.newFrameTimesMs : new List<double>();
                 bool usingPresentMon = false;
+                List<double> gpuBusyBatch = new();
 
                 if (!isRtssGame)
                 {
@@ -1758,7 +1761,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                         if (!rtss.ok || Trial.Armed)
                         {
                             EnsurePresentMonSampler(activePid);
-                            var pm = DrainPresentMonSample(activePid);
+                            var pm = DrainPresentMonSample(activePid,gpuBusyBatch);
                             if (pm.hasSample)
                             {
                                 usingPresentMon = true;
@@ -1828,6 +1831,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     if (activePid != _sessPid || !activeExe.Equals(_sessExe, StringComparison.OrdinalIgnoreCase))
                     {
                         FlushSession();
+                        _sessionGpuBusyMs.Clear();
                         _sessPid = activePid;
                         _sessExe = activeExe;
                         _sessApi = activeApi;
@@ -1847,6 +1851,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                         _sessApi = activeApi;
                     }
 
+                    _sessionGpuBusyMs.AddRange(gpuBusyBatch);
                     double elapsedSessSec = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
                     double curAvgMs = _frameTimesMs.Count > 10 ? _frameTimesMs.TakeLast(120).Average() : 16.6;
                     double curSpikeThresh = Math.Max(22.0, curAvgMs * 2.2);
@@ -2051,8 +2056,7 @@ public sealed class GameMetricsOverlayService : IDisposable
             var m = ComputeMetrics(evalFrames, evalDur);
             var pcts = ComputePercentilesMs(evalFrames);
             double avgGpuBusy = 0;
-            List<double> busySnap;
-            lock (_pmLock) { busySnap = _pmRollingGpuBusyMs.ToList(); }
+            var busySnap = _sessionGpuBusyMs.ToList();
             if (busySnap.Count > 0) avgGpuBusy = Math.Round(busySnap.Average(), 2);
             double avgGpuPwr = _gpuPwrSamples > 0 ? Math.Round(_sumGpuPwr / _gpuPwrSamples, 1) : 0;
             var sess = new GamePerfSession

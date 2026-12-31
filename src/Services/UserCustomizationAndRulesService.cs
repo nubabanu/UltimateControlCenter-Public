@@ -724,6 +724,7 @@ public sealed class UserCustomizationAndRulesService : IDisposable
             motherboardVendor = DetectMotherboardVendor(),
             hotDisabledScrapers = Wave5CloudPerksAndEcosystemService.CurrentEffectiveHotFlags.DisabledScrapers,
             battery = pwr,
+            unownedPowerPreference = !snap.Services.BootPinUccToIgpu && CheckUnownedPowerPreference(clear:false),
             state = snap
         };
     }
@@ -886,6 +887,28 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         return (added, updated, total);
     }
 
+    internal static bool IsUnownedPowerPreference(string exe,object? value,object? marker) =>
+        string.Equals(Path.GetFileName(exe),"UltimateControlCenter.exe",StringComparison.OrdinalIgnoreCase) &&
+        marker==null && value is "GpuPreference=1;";
+
+    private static bool CheckUnownedPowerPreference(bool clear)
+    {
+        if (PcProfileManager.LocalOnly || PcProfileManager.Current.PortableUsbMode ||
+            Environment.ProcessPath is not { } exe) return false;
+        try
+        {
+            using var gp=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences",writable:clear);
+            using var owned=Registry.CurrentUser.OpenSubKey(@"Software\UltimateControlCenter\OwnedGpuPreference");
+            if (gp==null || !IsUnownedPowerPreference(exe,
+                gp.GetValue(exe,null,RegistryValueOptions.DoNotExpandEnvironmentNames),owned?.GetValue(exe)) ||
+                gp.GetValueKind(exe)!=RegistryValueKind.String) return false;
+            if (!clear) return true;
+            gp.DeleteValue(exe,throwOnMissingValue:true);
+            return gp.GetValue(exe)==null;
+        }
+        catch {return false;}
+    }
+
     internal static bool ApplyUccIgpuPinRegistry(bool pinToIgpu)
     {
         if (PcProfileManager.LocalOnly) return false;
@@ -945,6 +968,16 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                 return true;
             }
             return false;
+        }
+
+        // An older power-saving entry can also be a manual Windows selection.
+        // Never infer permission to clear it from a normal save or startup migration.
+        if (HasBool("resetUnownedPowerPreference",out bool reset) && reset)
+        {
+            if (body.EnumerateObject().Count()!=1 || live.BootPinUccToIgpu || !CheckUnownedPowerPreference(clear:true))
+                return new {ok=false,message="GPU preference unchanged. Refresh and check Windows Graphics settings."};
+            return new {ok=true,message="Cleared the power-saving preference for this UCC installation. Restart UCC for Windows to choose the GPU.",
+                dashboard=GetFullDashboard()};
         }
 
         // Track which specific keys were explicitly supplied in this request

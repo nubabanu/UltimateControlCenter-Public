@@ -1678,10 +1678,12 @@ public sealed class CloudPartyAndSyncService : IDisposable
         return list;
     }
 
-    public async Task<JsonDocument?> ExchangePrivateSwarmPeersAsync(string infoHash, List<string> endpoints, object? torrentMeta = null, CancellationToken ct = default)
+    public async Task<JsonDocument?> ExchangePrivateSwarmPeersAsync(string infoHash, List<string> endpoints, object? torrentMeta = null, CancellationToken ct = default, string? expectedRoomId = null)
     {
         CloudPartySyncConfig cfg;
         lock (_lock) cfg = _cfg;
+        if(expectedRoomId is not null && cfg.RoomId!=expectedRoomId) return null;
+        string roomId=cfg.RoomId, roomToken=cfg.RoomToken;
         if (!cfg.CloudRelayEnabled || cfg.TransportMode is "offline" or "lan_tailscale_only") return null;
 
         try
@@ -1695,11 +1697,11 @@ public sealed class CloudPartyAndSyncService : IDisposable
             }, JsonOpts);
             using var resp = await SendWithRelayFailoverAsync(baseUrl =>
             {
-                var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/room/{cfg.RoomId}/swarm")
+                var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/room/{roomId}/swarm")
                 {
                     Content = new StringContent(bodyJson, Encoding.UTF8, "application/json")
                 };
-                req.Headers.TryAddWithoutValidation("X-Room-Token", cfg.RoomToken);
+                req.Headers.TryAddWithoutValidation("X-Room-Token", roomToken);
                 return req;
             }, TimeSpan.FromSeconds(5), ct);
             if (resp != null && resp.IsSuccessStatusCode)

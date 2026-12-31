@@ -134,7 +134,8 @@ public sealed class NativeAudioRouterService : IDisposable
         {
             if (movieOwner!=null || targets is {Count:>0})
                 return new NativeAudioRouterResult {Ok=false,Message="Choose a connected output."};
-            StopOutputGroup(silent:true);
+            var stopped=StopOutputGroup();
+            if(!stopped.Ok)return new NativeAudioRouterResult { Ok=false, Message=stopped.Message };
             return new NativeAudioRouterResult { Ok = true, Message = "Output mirroring stopped (solo mode)." };
         }
 
@@ -412,7 +413,56 @@ public sealed class NativeAudioRouterService : IDisposable
         catch { }
     }
 
-    public object StopOutputGroup(bool silent = false, object? movieOwner = null)
+    public sealed record MirrorStop(bool Ok,int Stopped,string Message);
+
+    // The old matrix script records the PowerShell PID, not its console host.
+    // A reused PID or a different script must never be treated as our router.
+    internal static bool LegacyRouterCommand(string? command,string script)
+    {
+        if(string.IsNullOrEmpty(command))return false;
+        // Only a direct file invocation establishes script identity. Never interpret
+        // embedded commands, wrappers or encoded arguments to decide what to stop.
+        var match=System.Text.RegularExpressions.Regex.Match(command,
+            @"(?i)^\s*(?:""[^""]+""|[^\s""]+)(?:\s+-(?:NoLogo|NoProfile|NonInteractive))*\s+-File\s+"+
+            @"(?:""(?<file>[^""]+)""|(?<file>[^\s""]+))(?:\s+-TargetPatterns\s+(?:""[^""]+""|[\w.-]+))?\s*$");
+        return match.Success && string.Equals(match.Groups["file"].Value,script,StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? StopLegacyMirror()
+    {
+        if(PcProfileManager.LocalOnly)return null;
+        string root=ProcessRunner.GameToolsDir;
+        string marker=Path.Combine(root,"multi-audio-router.pid");
+        if(!File.Exists(marker))return null;
+        const string pending="Could not confirm the previous audio router stopped. Unverified processes were left alone. End the earlier co-op mirror before switching outputs.";
+        try
+        {
+            if(!int.TryParse(File.ReadAllText(marker).Trim(),out int id) || id<=0 || id==Environment.ProcessId)return pending;
+            Process router;
+            try{router=Process.GetProcessById(id);}
+            catch(ArgumentException){return null;}
+            using(router)
+            using(var own=Process.GetCurrentProcess())
+            {
+                if(router.HasExited || router.SessionId!=own.SessionId || router.StartTime.ToUniversalTime()>File.GetLastWriteTimeUtc(marker) ||
+                    !new[]{"pwsh","powershell"}.Contains(router.ProcessName,StringComparer.OrdinalIgnoreCase))return null;
+                using var query=new System.Management.ManagementObjectSearcher($"SELECT CommandLine FROM Win32_Process WHERE ProcessId={id}");
+                using var rows=query.Get();
+                foreach(System.Management.ManagementObject row in rows)
+                using(row)
+                {
+                    if(!LegacyRouterCommand(row["CommandLine"] as string,Path.Combine(root,"Start-MultiAudioRouter.ps1")))return pending;
+                    if(router.HasExited)return null;
+                    router.Kill();
+                    return router.WaitForExit(2000)?null:pending;
+                }
+                return router.HasExited?null:pending;
+            }
+        }
+        catch(Exception){return pending;}
+    }
+
+    public MirrorStop StopOutputGroup(bool silent = false, object? movieOwner = null)
     {
         int stopped;
         MMDevice? oldSourceDev;
@@ -422,7 +472,7 @@ public sealed class NativeAudioRouterService : IDisposable
         // Detach references inside _outLock, then dispose OUTSIDE _outLock to eliminate AB-BA deadlock with OnLoopbackData!
         lock (_outLock)
         {
-            if(movieOwner!=null && !ReferenceEquals(_movieOwner,movieOwner))return new {ok=false,stopped=0,message="Output group has changed."};
+            if(movieOwner!=null && !ReferenceEquals(_movieOwner,movieOwner))return new(false,0,"Output group has changed.");
             if(_movieOwner!=null)_syncVolumeWithSource=_saveVolumeSync;
             _movieOwner=null;
             stopped = _outSinks.Count;
@@ -459,7 +509,8 @@ public sealed class NativeAudioRouterService : IDisposable
 
         if (!silent && stopped > 0)
             _runner.Log("Native Audio Router", $"Stopped output mirror group ({stopped} target(s)).");
-        return new { ok = true, stopped, message = stopped > 0 ? $"Stopped mirroring ({stopped} target(s))." : "Mirroring is already off." };
+        if(!silent && movieOwner==null && StopLegacyMirror() is {} issue)return new(false,stopped,issue);
+        return new(true,stopped,stopped > 0 ? $"Stopped mirroring ({stopped} target(s))." : "Mirroring is off.");
     }
 
     private void OnLoopbackData(object? sender, WaveInEventArgs e)

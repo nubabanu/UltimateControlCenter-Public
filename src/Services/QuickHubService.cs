@@ -24,6 +24,7 @@ public sealed class MusicPlayHistoryEntry
     public string PlayedAt { get; set; } = "";
     public int PlayCount { get; set; } = 1;
     public bool Finished { get; set; }
+    internal MusicPlayHistoryEntry Snapshot() => (MusicPlayHistoryEntry)MemberwiseClone();
 }
 
 public sealed class QuickHubState
@@ -305,6 +306,25 @@ public sealed class QuickHubService
         catch { }
     }
 
+    internal static MusicPlayHistoryEntry? ResolvePlay(List<MusicPlayHistoryEntry> history, string key, string legacyKey)
+    {
+        var current = history.FirstOrDefault(e => string.Equals(e.Id, key, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrEmpty(legacyKey) || key.Equals(legacyKey, StringComparison.OrdinalIgnoreCase)) return current;
+        var legacy = history.FirstOrDefault(e => string.Equals(e.Id, legacyKey, StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrEmpty(e.ExperienceKey) || e.ExperienceKey.Equals(key, StringComparison.Ordinal)));
+        if (legacy == null) return current;
+        if (current == null)
+        {
+            legacy.Id = key;
+            legacy.ExperienceKey = key;
+            return legacy;
+        }
+        current.PlayCount += legacy.PlayCount;
+        current.Finished |= legacy.Finished;
+        history.Remove(legacy);
+        return current;
+    }
+
     public object RecordMusicPlay(JsonElement body)
     {
         string source = GetElemStr(body, "source").ToLowerInvariant();
@@ -328,7 +348,7 @@ public sealed class QuickHubService
         if(coverUrl.StartsWith("/api/",StringComparison.OrdinalIgnoreCase))coverUrl="";
         if(source!="online")queryOrUrl="";
 
-        string key = experienceKey!="" ? experienceKey :
+        string legacyKey =
             !string.IsNullOrWhiteSpace(albumId) && source == "ost"
             ? $"ost::{albumId}::{trackIndex}"
             : !string.IsNullOrWhiteSpace(trackId) && source == "local"
@@ -340,7 +360,8 @@ public sealed class QuickHubService
 
         lock (_histLock)
         {
-            var existing = _musicHist.FirstOrDefault(e => e.Id.Equals(key, StringComparison.OrdinalIgnoreCase));
+            string key = experienceKey != "" ? experienceKey : legacyKey;
+            var existing = ResolvePlay(_musicHist, key, source == "ost" && albumId != "" || source == "local" && trackId != "" ? legacyKey : "");
             if (existing != null)
             {
                 existing.ExperienceKey=experienceKey;
@@ -771,7 +792,7 @@ public sealed class QuickHubService
         List<MusicPlayHistoryEntry> histCopy;
         lock (_histLock)
         {
-            histCopy = _musicHist.ToList();
+            histCopy = _musicHist.Select(e => e.Snapshot()).ToList();
         }
         var musicContinue = new List<object>();
         foreach (var h in histCopy)

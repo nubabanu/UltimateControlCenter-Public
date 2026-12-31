@@ -104,7 +104,14 @@ public sealed class Wave7PortabilityAndSelfHealingService : IDisposable
     private bool _prevGameActive;
     private bool _gameObserved;
     private AiAssistantService? _ownedChat;
-    public void AttachOwnedChat(AiAssistantService chat)=>_ownedChat=chat;
+    public void AttachOwnedChat(AiAssistantService chat)
+    {
+        chat.GameParkStillEnabled=()=>
+        {
+            lock (_lock)return _cfg.AutoUnloadAiVramOnGameLaunch && _cfg.FullStopLlamaSubprocessOnGameLaunch;
+        };
+        _ownedChat=chat;
+    }
     private DateTime _lastThermalAlertUtc = DateTime.MinValue;
     private DateTime _lastVramUnloadUtc = DateTime.MinValue;
     private int _vramUnloadsSessionCount;

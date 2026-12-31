@@ -475,10 +475,17 @@ public static class PcProfileManager
     public static bool ReadOnly=>ProfileState is "backup" or "unreadable";
     private static string _recoveryStamp="";
 
-    internal static bool ValidProfile(PcProfile? p)=>p!=null && p.ExtraGameVaults!=null && p.FilmRoots!=null &&
-        p.SeriesRoots!=null && p.KnownVolumeGuids!=null && p.MovieDriveRoots!=null && p.ExtraFilmVaults!=null &&
-        p.ManualWakeAllowedDrives!=null && p.ManualSleepingPaths!=null && p.ProtectedPaths!=null &&
-        p.EmulatorRoots!=null && p.ExtraAiModelDirs!=null;
+    // Only persisted fields. Computed properties can depend on several of these being non-null.
+    private static readonly System.Reflection.PropertyInfo[] ProfileReferences = typeof(PcProfile)
+        .GetProperties().Where(p=>p.CanWrite && !p.PropertyType.IsValueType).ToArray();
+
+    internal static bool ValidProfile(PcProfile? p)=>p!=null && ProfileReferences.All(field=>field.GetValue(p) switch
+    {
+        null => false,
+        List<string> list => list.All(item=>item!=null),
+        Dictionary<string,string> map => map.Values.All(item=>item!=null),
+        _ => true
+    });
 
     internal static (PcProfile? Content,string State,string Revision) LoadProfileFile(string path)
     {
@@ -538,6 +545,32 @@ public static class PcProfileManager
         }
     }
 
+    // Publish a verified copy of .prev without ever rotating the failed primary onto .prev.
+    internal static void RestoreProfileFile(string path,string revision)
+    {
+        string text=File.ReadAllText(path+".prev");
+        if (!revision.EndsWith("."+AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(text)),StringComparison.Ordinal) ||
+            !ValidProfile(JsonSerializer.Deserialize<PcProfile>(text,JsonOpts)))
+            throw new InvalidDataException();
+        string id=Guid.NewGuid().ToString("N");
+        string staged=path+".restore-"+id+".tmp";
+        try
+        {
+            using (var stream=new FileStream(staged,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            {
+                stream.Write(Encoding.UTF8.GetBytes(text));
+                stream.Flush(flushToDisk:true);
+            }
+            var latest=LoadProfileFile(path);
+            if (latest.State!="backup" || latest.Revision!=revision ||
+                !string.Equals(File.ReadAllText(staged),text,StringComparison.Ordinal)) throw new InvalidDataException();
+            if(File.Exists(path))File.Copy(path,path+".preserved-"+id,overwrite:false);
+            File.Move(staged,path,overwrite:true);
+            if(!string.Equals(File.ReadAllText(path),text,StringComparison.Ordinal))throw new IOException();
+        }
+        finally { if(File.Exists(staged))File.Delete(staged); }
+    }
+
     public static object RestoreProfileBackup()
     {
         lock(ProfileWriteLock)
@@ -547,14 +580,7 @@ public static class PcProfileManager
                 return new {ok=false,message="Profile or backup changed. Reopen UCC to review again."};
             try
             {
-                string file=ProfilePath+".preserved-"+Guid.NewGuid().ToString("N");
-                if(File.Exists(ProfilePath))File.Copy(ProfilePath,file,overwrite:false);
-                string text=File.ReadAllText(ProfilePath+".prev");
-                if(!current.Revision.EndsWith("."+AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(text)),StringComparison.Ordinal) ||
-                    !ValidProfile(JsonSerializer.Deserialize<PcProfile>(text,JsonOpts)))
-                    throw new InvalidDataException();
-                AtomicJsonStore.WriteText(ProfilePath,text);
-                if(!string.Equals(File.ReadAllText(ProfilePath),text,StringComparison.Ordinal))throw new IOException();
+                RestoreProfileFile(ProfilePath,current.Revision);
                 ProfileState="ready";
                 LastSaveError="";
                 return new {ok=true,message="Profile restored. Reopen UCC to refresh all services."};

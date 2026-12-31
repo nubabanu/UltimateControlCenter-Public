@@ -769,6 +769,8 @@ public sealed class AiOsAndDeviceControlService
         {
             var r = _inputTuning.ApplySettings(cur, "AI Fine-Grained Mouse/Keyboard Tune");
             using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, CamelOpts));
+            if (!d.RootElement.GetProperty("ok").GetBoolean())
+                return (false,d.RootElement.GetProperty("message").GetString() ?? "Input settings could not be verified.");
             notes.Add(d.RootElement.GetProperty("message").GetString() ?? "Applied OS input settings.");
         }
 
@@ -776,7 +778,8 @@ public sealed class AiOsAndDeviceControlService
         {
             var r = _periph.SetKeyboardLayoutToggleGuard(alt.GetBoolean());
             using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, CamelOpts));
-            notes.Add(d.RootElement.GetProperty("message").GetString() ?? "Updated keyboard layout guard.");
+            notes.Add(d.RootElement.GetProperty("message").GetString() ?? "Keyboard layout guard status unavailable.");
+            if (!d.RootElement.GetProperty("ok").GetBoolean())return (false,string.Join(" | ",notes));
         }
 
         if (args.TryGetProperty("winKeyBlock", out var wk) && wk.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -784,7 +787,8 @@ public sealed class AiOsAndDeviceControlService
             var payload = JsonSerializer.SerializeToElement(new { enable = wk.GetBoolean() });
             var r = await _hwTv.ToggleSystemFeatureAsync("winKeyBlock", payload);
             using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, CamelOpts));
-            notes.Add(d.RootElement.GetProperty("message").GetString() ?? "Updated Win-Key blocker.");
+            notes.Add(d.RootElement.GetProperty("message").GetString() ?? "Win-Key blocker status unavailable.");
+            if (!d.RootElement.GetProperty("ok").GetBoolean())return (false,string.Join(" | ",notes));
         }
 
         return notes.Count > 0

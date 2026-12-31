@@ -152,8 +152,8 @@ async function stopGentleAudioAnalyze() {
   await pollAnalyzeStatus();
 }
 
-async function retryIncompleteAlbum(albumName) {
-  const r = await api('/api/music/universal/retry-incomplete', { album: albumName, quality: uQuality.value || 'flac' });
+async function retryIncompleteAlbum(album) {
+  const r = await api('/api/music/universal/retry-incomplete', { album: album.title, editionKey: album.raw?.editionKey, quality: uQuality.value || 'flac' });
   notify(r?.message || 'Done.', !r?.ok);
   if (r?.ok) {
     localAlbumModal.value = null;
@@ -841,6 +841,8 @@ function askDeleteAlbum(alb) {
     pendingDelete.value = {
       kind: 'local-album',
       album: alb.title,
+      editionKey: alb.raw?.editionKey,
+      folderPath: alb.raw?.folderPath,
       title: alb.title,
       trackCount: alb.trackCount,
       incompleteCount: alb.incompleteCount || 0
@@ -880,7 +882,7 @@ async function confirmPendingDelete() {
       }
     }
   } else if (d.kind === 'local-album') {
-    const r = await api('/api/music/universal/delete-album', { album: d.album });
+    const r = await api('/api/music/universal/delete-album', { album: d.album, editionKey: d.editionKey });
     notify(r.message, !r.ok);
     if (r.ok) {
       localAlbumModal.value = null;
@@ -1036,7 +1038,7 @@ async function retryAllIncompleteAlbums() {
   if (!inc.length) { notify('No incomplete albums detected!'); return; }
   let count = 0;
   for (const a of inc) {
-    const r = await api('/api/music/universal/retry-incomplete', { album: a.title, quality: uQuality.value || 'flac' });
+    const r = await api('/api/music/universal/retry-incomplete', { album: a.title, editionKey: a.raw?.editionKey, quality: uQuality.value || 'flac' });
     if (r?.ok) count++;
   }
   notify(`Queued retry for ${count}/${inc.length} incomplete album(s)!`);
@@ -1526,7 +1528,7 @@ async function rescanAllMusic() {
                   class="badge badge-amber"
                   style="cursor:pointer;border:none;"
                   :title="`Click to clean & re-download incomplete file(s): ${(a.incompleteFiles || []).join(', ')}`"
-                  @click.stop="retryIncompleteAlbum(a.title)"
+                  @click.stop="retryIncompleteAlbum(a)"
                 >
                   {{ a.incompleteCount }} incomplete ↻
                 </button>
@@ -1696,7 +1698,7 @@ async function rescanAllMusic() {
             <strong style="color:var(--text-amber);">Incomplete download file(s) found in folder:</strong>
             <span style="color:var(--text-muted);margin-left:6px;">{{ (localAlbumModal.album.incompleteFiles || []).join(', ') }}</span>
           </div>
-          <button class="btn btn-sm btn-amber" @click="retryIncompleteAlbum(localAlbumModal.album.title)"><BreezeIcon name="refresh" :size="11" /> Retry Incomplete</button>
+          <button class="btn btn-sm btn-amber" @click="retryIncompleteAlbum(localAlbumModal.album)"><BreezeIcon name="refresh" :size="11" /> Retry Incomplete</button>
         </div>
         <div style="max-height:55vh;overflow-y:auto;">
           <div v-for="(t, idx) in localAlbumModal.tracks" :key="t.id" class="setting-row" style="padding:7px 4px;">
@@ -1749,7 +1751,8 @@ async function rescanAllMusic() {
         </h3>
         <p style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-bottom:14px;">
           <template v-if="pendingDelete.kind === 'local-album'">
-            Move the entire downloaded album folder <strong>{{ pendingDelete.title }}</strong> ({{ pendingDelete.trackCount }} tracks<span v-if="pendingDelete.incompleteCount > 0"> + {{ pendingDelete.incompleteCount }} incomplete file(s)</span>) to the Windows Recycle Bin? You can restore it anytime.
+            Move {{ pendingDelete.trackCount }} tracks from <strong>{{ pendingDelete.title }}</strong> to the Windows Recycle Bin? Other files and incomplete downloads stay in place.
+            <br /><code>{{ pendingDelete.folderPath }}</code>
           </template>
           <template v-else-if="pendingDelete.kind === 'ost-album'">
             <strong>{{ pendingDelete.gameName }} — {{ pendingDelete.title }}</strong> ({{ pendingDelete.trackCount }} tracks).<br />

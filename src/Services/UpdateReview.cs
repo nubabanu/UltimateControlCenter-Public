@@ -191,6 +191,7 @@ public sealed partial class UniversalGameUpdaterService
     {
         var result = JsonSerializer.SerializeToNode(await _hydraParity.CreateSaveSnapshotAsync(gameId, name, "Game", root, "pre-update"));
         if (result?["ok"]?.GetValue<bool>() == true) return "External save snapshot created.";
+        if (result?["emptySave"]?.GetValue<bool>() == true) return "No save data to back up in the detected folder.";
         if (result?["foundPaths"]?.GetValue<int>() == 0) return "No external save folder detected. No external backup.";
         throw new IOException(result?["message"]?.ToString() ?? "External save backup failed.");
     }

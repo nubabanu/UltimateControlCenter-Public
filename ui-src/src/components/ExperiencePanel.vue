@@ -152,9 +152,15 @@ function importGoal(){
 function reviewIncident(){
   run(async()=>{
     const notice=report.value?.incident;
-    if(!notice?.id || !await askConfirm({title:tr('Allow future launches?'),message:notice.observation+' '+tr('Keep the history and clear the launch hold for this title. No game will be started.')}))return;
-    await inspect('review-incident',{revision:notice.id});
-    msg.value=tr('Incident reviewed. No game was started.');
+    const revision=notice?.id||notice?.repairRevision;
+    const damaged=!!notice?.repairRevision;
+    const prompt=damaged
+      ? tr('Move this damaged record into a separate recovery file and clear the launch hold. No game will be started.')
+      : tr('Keep the history and clear the launch hold for this title. No game will be started.');
+    if(!revision || !await askConfirm({title:tr(damaged?'Quarantine damaged incident?':'Allow future launches?'),message:notice.observation+' '+prompt}))return;
+    if(report.value?.incident!==notice)return;
+    await inspect('review-incident',{revision});
+    msg.value=tr(damaged?'Incident quarantined. No game was started.':'Incident reviewed. No game was started.');
   });
 }
 async function launchCurrent(measuring=false){
@@ -364,7 +370,7 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                     <div v-if="report.incident" role="alert" class="warn">
                       <strong>{{tr('Launch paused for review')}}</strong>
                       <p>{{report.incident.observation}}</p>
-                      <button class="btn" :disabled="busy||report.fault||!report.incident.id" @click="reviewIncident">{{tr('Review & allow future launches')}}</button>
+                      <button class="btn" :disabled="busy||report.fault||!(report.incident.id||report.incident.repairRevision)" @click="reviewIncident">{{tr(report.incident.repairRevision?'Review & quarantine':'Review & allow future launches')}}</button>
                     </div>
                     <h3>{{tr('Effective settings')}} · {{tr(report.effectiveSource)}}</h3>
                     <p v-if="game">{{tr(report.competitive?'Competitive':'Balanced')}} · {{report.gameInfo.engine||report.gameInfo.api}} · {{report.session.strategy}} · {{report.session.reason}} · {{report.session.targetFps?report.session.targetFps+' FPS '+tr('target'):tr('Engine timing')}} · {{tr('Frame cap')}} {{report.session.pacing}}</p>
@@ -416,12 +422,12 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                   </div>
                   <div v-else class="ex-fields">
                     <template v-if="video">
-                      <label v-for="(options,key) in {presentation:['auto','flip','legacy'],picture:['auto','sdr','hdr','expand','player'],scaling:['auto','native','player'],banding:['auto','yes','no','player'],captions:['inherit','de','en','tr','off'],timing:['auto','manual','off'],inputRange:['auto','limited','full'],inputMatrix:['auto','player','bt.601','bt.709','bt.2020-ncl'],inputCurve:['auto','player','srgb','bt.1886','pq','hlg'],inputPrimaries:['auto','player','bt.601-525','bt.601-625','bt.709','bt.2020']}" :key="key">{{field(key)}}<select v-model="draft[key]"><option v-for="v in options" :key="v" :value="v">{{v==='expand'?tr('SDR → HDR on HDR displays'):tr(v)}}</option></select></label>
+                      <label v-for="(options,key) in {presentation:['auto','flip','legacy','software'],picture:['auto','sdr','hdr','expand','player'],scaling:['auto','native','player'],banding:['auto','yes','no','player'],captions:['inherit','de','en','tr','off'],timing:['auto','manual','off'],inputRange:['auto','limited','full'],inputMatrix:['auto','player','bt.601','bt.709','bt.2020-ncl'],inputCurve:['auto','player','srgb','bt.1886','pq','hlg'],inputPrimaries:['auto','player','bt.601-525','bt.601-625','bt.709','bt.2020']}" :key="key">{{field(key)}}<select v-model="draft[key]"><option v-for="v in options" :key="v" :value="v">{{v==='expand'?tr('SDR → HDR on HDR displays'):tr(v)}}</option></select></label>
                       <label v-for="k in ['peak','contrast','saturation','gamma','delayMs','speed']" :key="k">{{field(k)}}<input v-model.number="draft[k]" type="number" :step="k==='speed'?0.001:1"></label>
                       <label><input v-model="draft.follow" type="checkbox">{{tr('Follow display changes')}}</label>
                     </template>
                     <p v-if="({ '5.1':6,'7.1':8 }[draft.layout]||0)>(report.outputs.find(o=>draft.route?o.id===draft.route:o.primary)?.channels??0)" class="warn">{{tr('More channels selected than Windows reports. Check speaker routing or use auto-safe.')}}</p>
-                    <p v-if="video">{{tr('Restart playback after changing presentation or audio filters. Legacy presentation uses SDR.')}}</p>
+                    <p v-if="video">{{tr('Restart playback after changing presentation or audio filters. Legacy presentation uses SDR. Software uses CPU decoding and Windows WARP, with SDR output and no custom shaders. It can drop frames at high resolutions.')}}</p>
                     <label v-if="kind==='music'"><input v-model="draft.localMp3Fallback" type="checkbox">{{tr('Use a matching local MP3 if a WAV or FLAC header is empty')}}</label>
                     <label v-if="kind==='music'">{{tr('Local player')}}<select v-model="draft.musicEngine">
                       <option value="auto">{{tr('Automatic · prefer mpv')}}</option><option value="direct">mpv · WASAPI</option>

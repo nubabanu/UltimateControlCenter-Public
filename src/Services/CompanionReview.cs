@@ -59,11 +59,18 @@ internal static class CompanionReview
             string source = explicitSource ? parts[^1].ToLowerInvariant() : "winget";
             string offered = parts[last], installed = parts[last - 1];
             int pos = last - 2;
+            if (installed.EndsWith(')'))
+            {
+                int start = Array.FindLastIndex(parts, last - 1, last - 2, t => t.StartsWith('('));
+                if (start < 3) continue;
+                pos = start - 2;
+                installed = string.Join(" ", parts[(start - 1)..last]);
+            }
             if (pos > 1 && parts[pos] is "<" or ">") installed = parts[pos--] + " " + installed;
             string id = parts[pos];
             if (!Regex.IsMatch(id, @"^(?:[A-Za-z0-9_+-]+\.[A-Za-z0-9._+-]+|[A-Z0-9]{10,18})$") ||
                 !Regex.IsMatch(offered, @"^v?\d[0-9A-Za-z.+_~-]*$") ||
-                !Regex.IsMatch(installed, @"^(?:[<>]\s*)?v?\d[0-9A-Za-z.+_~-]*$") ||
+                !Regex.IsMatch(installed, @"^(?:[<>]\s*)?v?\d[0-9A-Za-z.+_~-]*(?: \([^()\r\n]+\))?$") ||
                 installed == offered || id.EndsWith('.')) continue;
             var item = new Offer(id, installed, offered, string.Join(" ", parts[..pos]), source);
             if (rows.TryGetValue(id, out var previous) && previous != item)

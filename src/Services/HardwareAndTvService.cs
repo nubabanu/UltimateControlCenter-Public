@@ -157,6 +157,15 @@ public sealed class HardwareAndTvService
     private static long _driverChecked;
     private static AdapterState[] _adapters=[];
     internal sealed record AdapterState(string Name,string Driver,int Code);
+    internal static string? PlaybackDriverFault(IReadOnlyList<AdapterState> adapters)
+    {
+        var active=adapters.Where(x=>x.Code!=22).ToArray();
+        if (active.Length==0 || active.Any(x=>x.Code<=0)) return null;
+        return "Playback paused before launch. Windows reports a graphics fault on every enabled adapter. "+
+            string.Join(", ",active.Select(x=>$"{x.Name} (Code {x.Code})"))+
+            ". Save your work and check Device Manager before trying again.";
+    }
+
     internal static string DisplayHealth(int hz, IReadOnlyList<AdapterState> drivers)
     {
         if (drivers.Any(x => x.Code > 0 && x.Code != 22)) return "driver fault";

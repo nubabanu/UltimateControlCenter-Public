@@ -357,6 +357,10 @@ public sealed partial class AudioAndMicService : IDisposable
         string hesuviMode = hesuviSync.Mode;
 
         bool eqApoWiredEq = hasEqApo && Regex.IsMatch(apoCfgRaw, @"(?im)^\s*Include:\s*" + Regex.Escape(Path.GetFileName(ActiveEqPath)));
+        bool conflict=hasEqApo && ConvolutionConflict(apoCfgRaw,
+            eqApoWiredEq && File.Exists(ActiveEqPath)?SafeReadText(ActiveEqPath):"",
+            hesuviSync.NativeIncludedInConfig && File.Exists(NativeHesuviTxtPath)?SafeReadText(NativeHesuviTxtPath):"",
+            File.Exists(HesuviCinPath)?SafeReadText(HesuviCinPath):"");
         bool eqApoWiredMic = hasEqApo && Regex.IsMatch(apoCfgRaw, @"(?im)^\s*Include:\s*" + Regex.Escape(Path.GetFileName(MicTxtPath)));
         bool hasRnnoise = File.Exists(Path.Combine(ApoVstDir, "rnnoise_stereo.dll"));
         bool hasHeSuVi = Directory.Exists(HrirDir) && hrirFiles.Count > 0;
@@ -413,7 +417,8 @@ public sealed partial class AudioAndMicService : IDisposable
                 activeHrir = curHrir,
                 source = hesuviSync.Source,
                 nativeHesuviIncluded = hesuviSync.NativeIncludedInConfig,
-                doubleConvolutionGuarded = true,
+                doubleConvolutionGuarded = !conflict,
+                doubleConvolutionConflict = conflict,
                 availableHrirs = hrirFiles
             }
         };
@@ -1015,7 +1020,7 @@ public sealed partial class AudioAndMicService : IDisposable
             var physical = allActive.Where(d => !NativeAudioRouterService.IsAnyVirtualDeviceName(GetCachedFriendlyName(d))).ToList();
             var roles=_cinema?.LoadCinemaUserState().OutputRoles??new CinemaDevices();
             var plan=CinemaAndSystemService.MatchSceneOutputs(roles,CinemaAndSystemService.Outputs(),
-                UserCustomizationAndRulesService.DetectIsOwnerRigFast(),PcProfileManager.Current.CouchTvDisplayMatch);
+                UserCustomizationAndRulesService.DetectIsOwnerRigFast(),PcProfileManager.Current.CouchTvDisplayMatch,PcProfileManager.Current.DeskDisplayMatch);
             MMDevice? Device(AvOutput? selected)=>allActive.FirstOrDefault(d=>d.ID==selected?.Id);
             MMDevice? hp1=Device(plan.Headphones),hp2=Device(plan.SecondHeadphones),spk=Device(plan.Speakers),tv=Device(plan.Tv);
             if(mode=="AllTogether")
@@ -1037,15 +1042,21 @@ public sealed partial class AudioAndMicService : IDisposable
                 .Select(g => new OutputMirrorTargetConfig { DeviceId = g.First().ID, DeviceNameHint = GetCachedFriendlyName(g.First()), GainPct = 100 })
                 .ToList();
 
+            void StopForSolo()
+            {
+                var result=_router.StopOutputGroup();
+                if(!result.Ok)throw new InvalidOperationException(result.Message);
+            }
+
             switch (mode)
             {
                 case "SoloHeadphone1":
-                    _router.StopOutputGroup();
+                    StopForSolo();
                     RequireDefault(hp1!.ID, "all");
                     return Task.FromResult<object>(new { ok = true, message = $"Solo Primary Output: {GetCachedFriendlyName(hp1!)} (Mirroring OFF)." });
 
                 case "SoloSpeakers":
-                    _router.StopOutputGroup();
+                    StopForSolo();
                     RequireDefault(spk!.ID, "all");
                     return Task.FromResult<object>(new { ok = true, message = $"Solo Speakers Output: {GetCachedFriendlyName(spk!)} (Mirroring OFF)." });
 
@@ -1064,7 +1075,7 @@ public sealed partial class AudioAndMicService : IDisposable
                     var second = hp2;
                     if (second == null)
                         return Task.FromResult<object>(new { ok = false, message = "Connect a second headset/output to configure split audio." });
-                    _router.StopOutputGroup();
+                    StopForSolo();
                     RequireDefault(hp1!.ID, "all");
                     return Task.FromResult(SetNucleusPerPlayerAudio(hp1!.ID,second.ID));
                 }
@@ -1073,7 +1084,7 @@ public sealed partial class AudioAndMicService : IDisposable
                 {
                     if (tv == null)
                         return Task.FromResult<object>(new { ok = false, message = "No TV HDMI audio output is active right now — wake the TV or switch display mode to Extended/TV." });
-                    _router.StopOutputGroup();
+                    StopForSolo();
                     RequireDefault(hp1!.ID, "all");
                     return Task.FromResult(SetNucleusPerPlayerAudio(hp1!.ID,tv.ID));
                 }
@@ -4019,6 +4030,15 @@ public sealed partial class AudioAndMicService : IDisposable
         bool hasStereoUpmix = rawText.Contains("Else:", StringComparison.OrdinalIgnoreCase)
                            || rawText.Contains("upmix", StringComparison.OrdinalIgnoreCase);
         return (true, true, wav, hasStereoUpmix ? "Full3D" : "SurroundOnly");
+    }
+
+    internal static bool ConvolutionConflict(string config,string eq,string native,string cinematic)
+    {
+        int Count(string text,string name)=>Regex.Matches(text,@"(?im)^\s*Include:\s*"+name+@"\s*$").Count;
+        int active=ParseNativeHeSuViText(native).ActiveConvolution?Count(config,@"HeSuVi[\\/]hesuvi\.txt"):0;
+        if(ParseNativeHeSuViText(cinematic).ActiveConvolution)
+            active+=Count(config,@"hesuvi-cinematic\.txt")+Count(eq,@"hesuvi-cinematic\.txt");
+        return active>1;
     }
 
     private static (string Mode, string ActiveHrir, string Source, bool NativeIncludedInConfig, bool UccIncludedInConfig) ResolveEffectiveHeSuViStatus(string? configRaw)

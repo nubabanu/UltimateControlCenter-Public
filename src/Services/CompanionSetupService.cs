@@ -1169,12 +1169,12 @@ write-filename-in-watch-later-config=yes
         return StartInstallQueue(new List<Def> { def });
     }
 
-    public object StartInstallBatch(IEnumerable<string> ids)
+    public object StartInstallBatch(IEnumerable<string> ids, bool configureNewPlayers = false)
     {
         var wanted = new HashSet<string>(ids ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
         var defs = BuildDefs().Where(d => wanted.Contains(d.Id) && string.IsNullOrEmpty(d.LocateExe())).ToList();
         if (defs.Count == 0) return new { ok = true, started = false, count = 0, message = "All selected tools are already installed!" };
-        return StartInstallQueue(defs);
+        return StartInstallQueue(defs, configureNewPlayers:configureNewPlayers);
     }
 
     public object StartInstallPack(string packId)
@@ -1364,7 +1364,7 @@ write-filename-in-watch-later-config=yes
         };
     }
 
-    private object StartInstallQueue(List<Def> queue, Dictionary<string, CompanionReview.Approval>? approved = null)
+    private object StartInstallQueue(List<Def> queue, Dictionary<string, CompanionReview.Approval>? approved = null, bool configureNewPlayers = false)
     {
         bool isUpgrade = approved != null;
         lock (_jobLock)
@@ -1426,6 +1426,22 @@ write-filename-in-watch-later-config=yes
                                 res.Ok = false;
                                 res.Pending = true;
                                 res.Message = "Setup ended. No executable verified. Rescan after setup finishes.";
+                            }
+                            else if (configureNewPlayers && res.Ok && !res.Pending && def.Id is "mpv" or "rtss")
+                            {
+                                try
+                                {
+                                    var config = JsonSerializer.SerializeToElement(
+                                        await AutoConfigureToolAsync(def.Id,allowInteractiveUac:false), UccJson.Web);
+                                    res.Ok = config.TryGetProperty("ok",out var success) && success.ValueKind==JsonValueKind.True;
+                                    res.Message += " " + (config.TryGetProperty("message", out var detail)
+                                        ? detail.GetString() : "Check configuration in Companion Tools.");
+                                }
+                                catch (Exception ex)
+                                {
+                                    res.Ok = false;
+                                    res.Message += " Installed. Review setup in Companion Tools. " + ex.Message;
+                                }
                             }
                         }
                     }
@@ -3085,7 +3101,7 @@ if __name__ == '__main__':
             toolIds.Add("vortex");
             toolIds.Add("renodx_kit");
         }
-        var batchRes = StartInstallBatch(toolIds);
+        var batchRes = StartInstallBatch(toolIds, configureNewPlayers:true);
         var batch=JsonSerializer.SerializeToElement(batchRes,UccJson.Web);
         if(!batch.GetProperty("ok").GetBoolean())return batchRes;
         msgs.Add(batch.GetProperty("message").ToString());

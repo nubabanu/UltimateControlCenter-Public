@@ -401,7 +401,7 @@ public sealed class FriendsAndPartyService : IDisposable
         return fresh;
     }
 
-    private void SaveConfig(PartyConfigState? state = null)
+    private bool SaveConfig(PartyConfigState? state = null)
     {
         try
         {
@@ -409,8 +409,9 @@ public sealed class FriendsAndPartyService : IDisposable
             string tmp = _cfgPath + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(s, JsonOpts), new UTF8Encoding(false));
             File.Move(tmp, _cfgPath, overwrite: true);
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 
     // =========================================================================
@@ -821,16 +822,25 @@ public sealed class FriendsAndPartyService : IDisposable
         lock (_lock) return _cfg.P2pServerEnabled;
     }
 
-    public object UpdatePartyNetworkConfig(int? port,bool? discover)
+    public sealed record PartyNetworkResult(bool ok,int p2pPort,bool lanAutoDiscovery,string message);
+
+    public PartyNetworkResult UpdatePartyNetworkConfig(int? port,bool? discover)
     {
         lock(_lock)
         {
+            int oldPort=_cfg.P2pPort;
+            bool oldDiscovery=_cfg.LanAutoDiscovery;
             if(port.HasValue)_cfg.P2pPort=Math.Clamp(port.Value,1024,65530);
             if(discover.HasValue)_cfg.LanAutoDiscovery=discover.Value;
-            SaveConfig();
+            if(!SaveConfig())
+            {
+                _cfg.P2pPort=oldPort;
+                _cfg.LanAutoDiscovery=oldDiscovery;
+                return new(false,oldPort,oldDiscovery,"Could not save network settings. Check write access and try again. No changes were applied.");
+            }
             UpdateDiscovery();
-            return new {ok=true,p2pPort=_cfg.P2pPort,lanAutoDiscovery=_cfg.LanAutoDiscovery,
-                message="Discovery updated. Port changes take effect on the next room start."};
+            return new(true,_cfg.P2pPort,_cfg.LanAutoDiscovery,
+                "Discovery updated. Port changes take effect on the next room start.");
         }
     }
 
@@ -840,6 +850,7 @@ public sealed class FriendsAndPartyService : IDisposable
             return new {ok=false,message="Sharing is unavailable in a local preview."};
         lock (_lock)
         {
+            if (!enabled) InvalidateHostPublication();
             // A one-session room cannot opt future sign-ins into sharing.
             _cfg.StartRoomWithUcc=enabled && startWithUcc;
             _cfg.P2pServerEnabled = enabled;
@@ -945,22 +956,57 @@ public sealed class FriendsAndPartyService : IDisposable
 
     private DateTime _lastCloudDigestPushUtc = DateTime.MinValue;
     private string _lastCloudDigestSlot = "";
+    private int _hostPublicationGeneration;
+
+    private void InvalidateHostPublication()
+    {
+        _hostPublicationGeneration++;
+        _lastCloudDigestPushUtc=DateTime.MinValue;
+    }
 
     private void PushMyLibraryDigestToCloudInBackground(string slot)
     {
         if (_cloudParty == null || PcProfileManager.PortableIsolatedMode || !_cloudParty.ShouldBroadcastWatchParty()) return;
-        if (_lastCloudDigestSlot == slot && (DateTime.UtcNow - _lastCloudDigestPushUtc).TotalSeconds < 45) return;
-        _lastCloudDigestSlot = slot;
-        _lastCloudDigestPushUtc = DateTime.UtcNow;
+        var cloud = _cloudParty;
+        string roomId=cloud.GetRelayCredentials().RoomId;
+        bool host=slot=="lib_host";
+        int generation;
+        string nickname;
+        lock (_lock)
+        {
+            if (host && (!IsP2pServerRunning || !_cfg.P2pServerEnabled || _activeRole!="host")) return;
+            if (_lastCloudDigestSlot == slot && (DateTime.UtcNow - _lastCloudDigestPushUtc).TotalSeconds < 45) return;
+            _lastCloudDigestSlot = slot;
+            _lastCloudDigestPushUtc = DateTime.UtcNow;
+            generation=_hostPublicationGeneration;
+            nickname=_cfg.DisplayNickname;
+        }
+        // Only explicit requests publish. Dashboard polling never initiates a retry.
+        var ct=_cts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
-                var digest = BuildLocalLibraryDigest();
-                string json = JsonSerializer.Serialize(new { hostNickname = _cfg.DisplayNickname, games = digest }, JsonOpts);
-                await _cloudParty.PushEncryptedRoomJsonSlotAsync(slot, json);
+                string json = JsonSerializer.Serialize(new { hostNickname = nickname, games = BuildLocalLibraryDigest() }, JsonOpts);
+                for (int attempt=0;attempt<(host ? 3 : 1);attempt++)
+                {
+                    if(attempt>0) await Task.Delay(TimeSpan.FromSeconds(attempt==1 ? 5 : 20),ct);
+                    if (ct.IsCancellationRequested || !cloud.ShouldBroadcastWatchParty() ||
+                        cloud.GetRelayCredentials().RoomId!=roomId) return;
+                    lock(_lock)
+                    {
+                        if (host && (generation!=_hostPublicationGeneration || !IsP2pServerRunning ||
+                            !_cfg.P2pServerEnabled || _activeRole!="host")) return;
+                    }
+                    if (await cloud.PushEncryptedRoomJsonSlotAsync(slot,json,ct)) return;
+                }
+                lock(_lock)
+                    if(generation==_hostPublicationGeneration && _lastCloudDigestSlot==slot)
+                        _lastCloudDigestPushUtc=DateTime.MinValue;
+                _runner.Log("Friends P2P","Library publication failed. Retry by requesting the shared library again.");
             }
-            catch { }
+            catch (OperationCanceledException) when(ct.IsCancellationRequested) { }
+            catch (Exception ex) { _runner.Log("Friends P2P","Could not prepare shared library (" + ex.GetType().Name + ")."); }
         });
     }
 
@@ -1220,7 +1266,10 @@ public sealed class FriendsAndPartyService : IDisposable
                 _watch.HostOnlyControl = hostOnlyControl.Value;
             }
             if (rotateRoomKey == true)
+            {
+                InvalidateHostPublication();
                 _cfg.RoomKey = Guid.NewGuid().ToString("N")[..20];
+            }
             SaveConfig();
         }
         return GetDashboardSnapshot();
@@ -1879,7 +1928,40 @@ public sealed class FriendsAndPartyService : IDisposable
 
     // 4. WATCH MOVIES & TV SERIES TOGETHER (HOST-STREAM + DUAL-LOCAL MPV IPC)
     // =========================================================================
-    public async Task<object> StartWatchPartyHostAsync(string domain, string? itemId, string? explicitFilePath, bool autoLaunchLocalMpv = true, int audioTrackId = 0, int subTrackId = 0)
+    public Task<object> StartWatchPartyHostAsync(string domain, string? itemId, string? explicitFilePath, bool autoLaunchLocalMpv = true, int audioTrackId = 0, int subTrackId = 0) =>
+        StartWatchPartyHostCoreAsync(domain,itemId,explicitFilePath,autoLaunchLocalMpv,audioTrackId,subTrackId,null,CancellationToken.None);
+
+    internal sealed class WatchStart : IDisposable
+    {
+        internal string SessionId = "";
+        internal Process? Player;
+        public void Dispose() => Player?.Dispose();
+    }
+
+    internal Task<object> StartStreamWatchAsync(string path,WatchStart attempt,CancellationToken token) =>
+        StartWatchPartyHostCoreAsync("custom","",path,true,0,0,attempt,token);
+
+    internal void CancelStreamWatch(WatchStart attempt)
+    {
+        // Never send quit over the shared party pipe. A newer watch may already own it.
+        if (attempt.Player is {} player)
+        {
+            try
+            {
+                Interlocked.CompareExchange(ref _lastWatchPartyMpvPid,0,player.Id);
+                if (!player.HasExited) player.Kill();
+            }
+            catch(Exception ex) { _runner.Log("Watch Party","Could not close the cancelled preview",ex.Message); }
+        }
+        lock (_lock)
+        {
+            if (attempt.SessionId.Length==0 || _watch.SessionId!=attempt.SessionId) return;
+            _watch = new WatchPartySessionState {Active=false};
+            BroadcastCloudWatchSync(_watch,0,0);
+        }
+    }
+
+    private async Task<object> StartWatchPartyHostCoreAsync(string domain, string? itemId, string? explicitFilePath, bool autoLaunchLocalMpv, int audioTrackId, int subTrackId, WatchStart? attempt,CancellationToken token)
     {
         if(!IsP2pServerRunning || _headlessTestMode)
             return new {ok=false,message="Enable Room Server in Friends & Party before hosting. Sharing stays off until you choose it."};
@@ -1930,13 +2012,16 @@ public sealed class FriendsAndPartyService : IDisposable
         var epM = Regex.Match(Path.GetFileNameWithoutExtension(resolvedPath), @"(?i)\b(S\d{1,2}E\d{1,3})\b");
         if (epM.Success) epCode = epM.Groups[1].Value.ToUpperInvariant();
 
-        var (durSec, audTracks, subTracks) = await ProbeMediaTracksAsync(resolvedPath);
+        token.ThrowIfCancellationRequested();
+        var (durSec, audTracks, subTracks) = await ProbeMediaTracksAsync(resolvedPath,token);
+        token.ThrowIfCancellationRequested();
         if (!IsP2pServerRunning || !GetP2pServerEnabled())
             return new {ok=false,message="Room Server has stopped."};
 
         WatchPartySessionState session;
         lock (_lock)
         {
+            token.ThrowIfCancellationRequested();
             _activeRole = "host";
             _joinedRemoteHost = null;
             _guestTranscodeActive = false;
@@ -1960,13 +2045,16 @@ public sealed class FriendsAndPartyService : IDisposable
                 AudioTracks = audTracks,
                 SubtitleTracks = subTracks
             };
+            if(attempt!=null) attempt.SessionId=_watch.SessionId;
             session = CloneWatchStateWithLivePosition(_watch);
         }
 
         bool launchedMpv = false;
         if (autoLaunchLocalMpv)
         {
-            launchedMpv = LaunchWatchPartyMpv(resolvedPath, null, audioTrackId, subTrackId, 0);
+            token.ThrowIfCancellationRequested();
+            launchedMpv = LaunchWatchPartyMpv(resolvedPath, null, audioTrackId, subTrackId, 0,attempt);
+            token.ThrowIfCancellationRequested();
             if(!launchedMpv)
             {
                 lock(_lock)if (_watch.SessionId==session.SessionId)_watch=new WatchPartySessionState();
@@ -1974,6 +2062,9 @@ public sealed class FriendsAndPartyService : IDisposable
             }
         }
 
+        token.ThrowIfCancellationRequested();
+        string inviteUri=BuildMyInviteUri(prepare:true);
+        token.ThrowIfCancellationRequested();
         BroadcastCloudWatchSync(session, audioTrackId, subTrackId);
 
         _runner.Log("Watch Party", $"Hosting Watch Party: '{title}' ({audTracks.Count} audio, {subTracks.Count} subtitle tracks) — Invite ready!");
@@ -1981,7 +2072,7 @@ public sealed class FriendsAndPartyService : IDisposable
         {
             ok = true,
             launchedMpv,
-            inviteUri = BuildMyInviteUri(prepare:false),
+            inviteUri,
             watchParty = session,
             message = $"Watch Party live for '{title}'! Share your ucc-party:// code — friends can stream directly (0 download) or sync their local 4K HDR copy."
         };
@@ -2404,7 +2495,7 @@ public sealed class FriendsAndPartyService : IDisposable
         return null;
     }
 
-    private bool LaunchWatchPartyMpv(string targetFileOrUrl, string? externalSubUrl, int audioTrackId, int subTrackId, double startSec)
+    private bool LaunchWatchPartyMpv(string targetFileOrUrl, string? externalSubUrl, int audioTrackId, int subTrackId, double startSec, WatchStart? attempt=null)
     {
         string mpvExe = ProcessRunner.MpvExe;
         if (!File.Exists(mpvExe))
@@ -2425,12 +2516,30 @@ public sealed class FriendsAndPartyService : IDisposable
             args.Append(" --sid=no");
 
         _suppressLocalEchoUntilUtc = DateTime.UtcNow.AddSeconds(2.2);
+        var launchUtc=DateTime.UtcNow;
         var mpvOutcome = _runner.LaunchDetachedWithPreInstructionAffinity(mpvExe, args.ToString(), Path.GetDirectoryName(mpvExe));
-        Volatile.Write(ref _lastWatchPartyMpvPid, CSharp15DomainUnionFormatters.GetLaunchedProcessId(mpvOutcome));
+        int pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(mpvOutcome);
+        if(pid<=0)return false;
+        if(attempt!=null)
+        {
+            Process? player=null;
+            try
+            {
+                player=Process.GetProcessById(pid);
+                _=player.Handle;
+                if(player.StartTime.ToUniversalTime()<launchUtc.AddSeconds(-1)
+                    || !string.Equals(player.MainModule?.FileName,Path.GetFullPath(mpvExe),StringComparison.OrdinalIgnoreCase))return false;
+                attempt.Player=player;
+                player=null;
+            }
+            catch {return false;}
+            finally {player?.Dispose();}
+        }
+        Volatile.Write(ref _lastWatchPartyMpvPid, pid);
         return true;
     }
 
-    private async Task<(double DurationSec, List<MediaTrackInfo> Audio, List<MediaTrackInfo> Subs)> ProbeMediaTracksAsync(string videoPath)
+    private async Task<(double DurationSec, List<MediaTrackInfo> Audio, List<MediaTrackInfo> Subs)> ProbeMediaTracksAsync(string videoPath,CancellationToken token)
     {
         var aud = new List<MediaTrackInfo>();
         var subs = new List<MediaTrackInfo>();
@@ -2441,12 +2550,10 @@ public sealed class FriendsAndPartyService : IDisposable
         {
             try
             {
-                var res = await _runner.RunProcessAsync(
+                var res = await ProcessRunner.RunAndCaptureTextFastAsync(
                     ffprobe,
                     new[] { "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", videoPath },
-                    10000,
-                    null,
-                    false);
+                    10000,ct:token);
                 if (res.Ok && !string.IsNullOrWhiteSpace(res.StdOut))
                 {
                     using var doc = JsonDocument.Parse(res.StdOut);
@@ -2506,6 +2613,7 @@ public sealed class FriendsAndPartyService : IDisposable
             catch { }
         }
 
+        token.ThrowIfCancellationRequested();
         // Also scan sidecar .srt / .ass / .vtt files next to the video!
         try
         {

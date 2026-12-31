@@ -124,7 +124,7 @@ try {
         if (!$healthy) { $healthy = Test-HealthUrlFast $HealthUrl }
         Start-Sleep -Milliseconds 250
     }
-    if ($WatchdogSeconds -gt 0 -and (!$healthy -or $launched.HasExited)) { throw 'Updated app failed startup checks.' }
+    if ($WatchdogSeconds -gt 0 -and ($launched.HasExited -or ($HealthUrl -and !(Test-HealthUrlFast $HealthUrl)) -or $launched.HasExited)) { throw 'Updated app failed startup checks.' }
     if (Test-Path -LiteralPath $RollbackDir) { [IO.Directory]::Move($RollbackDir, $prior) }
     try { [IO.Directory]::Move($backup, $RollbackDir) }
     catch {
@@ -140,7 +140,17 @@ try {
             $launched.Kill()
             if (!$launched.WaitForExit(5000)) { throw 'Could not stop the replacement.' }
         }
-        if ($installed) { [IO.Directory]::Move($LiveAppDir, $next) }
+        if ($installed) {
+            # WebView helpers may briefly hold the working directory after exit.
+            $release = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                try { [IO.Directory]::Move($LiveAppDir, $next); break }
+                catch [System.IO.IOException] {
+                    if ($release.ElapsedMilliseconds -ge 5000 -or (Test-Path -LiteralPath $next)) { throw }
+                    Start-Sleep -Milliseconds 150
+                }
+            }
+        }
         if ($saved) { [IO.Directory]::Move($old, $LiveAppDir) }
         $restored = Start-TargetApp $exe $LiveAppDir $RelaunchArgs
         if (!$restored) { throw 'Previous application did not relaunch.' }

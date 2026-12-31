@@ -179,10 +179,23 @@ async function archivePreFixGameBaseline(g) {
   }
 }
 
+async function reviewCapTemplate(exeName, caps, archive=false) {
+  const scope=await api('/api/overlay/fixes/rtss-review',{exeName});
+  if (!scope?.ok) throw Error(scope?.message || 'Could not verify the selected game.');
+  const limits=[caps.cap240,caps.cap480,caps.cap120];
+  if (!limits.every(n=>Number.isInteger(n) && n>=0 && n<=1000)) throw Error('Review the FPS limits in Game Studio.');
+  const impact=archive?' UCC will also archive the previous baseline if these settings change.':'';
+  if (!await askConfirm(scope.exe+'\n\nSave '+limits.join(' / ')+' FPS for 4K240 / FHD480 / TV120 in the UCC template? Running RTSS profiles are unchanged.'+impact,'Review FPS limits')) return null;
+  return {id:scope.id,exe:scope.exe,rtssTableStamp:scope.rtssTableStamp,reviewed:true};
+}
+
 async function quickFixSingleGame(g) {
   gameQuickFixBusy.value = `fix-${g.exeName}`;
   try {
+    const review=await reviewCapTemplate(g.exeName,{cap240:230,cap480:460,cap120:116},true);
+    if (!review) return;
     const r = await api('/api/overlay/game-stats/quick-fix', {
+      review,
       exeName: g.exeName,
       gameName: g.gameName,
       archiveBaseline: true
@@ -329,13 +342,18 @@ async function openAutoDiagnose(exeName = '', gameName = '') {
 async function applyAutoFix(fix) {
   diagModal.value.busyId = fix.id;
   try {
+    const modal=diagModal.value;
+    const params={...(fix.params||{})};
+    const review=fix.actionType==='setRtssCap'?await reviewCapTemplate(modal.exeName,params):null;
+    if (modal!==diagModal.value || (fix.actionType==='setRtssCap' && !review)) return;
     const r = await api('/api/overlay/fixes/apply', {
+      review,
       exeName: diagModal.value.exeName,
       gameName: diagModal.value.gameName,
       fixId: fix.id,
       title: fix.title,
       actionType: fix.actionType,
-      params: fix.params || {}
+      params
     });
     notify(r?.message || 'Fix processed.', !r?.ok);
     await Promise.all([loadDashboard(true), loadOverview(true), loadGameStats()]);
@@ -350,6 +368,7 @@ async function applyAutoFix(fix) {
 async function revertAutoFix(entry) {
   diagModal.value.busyId = entry.id;
   try {
+    if (entry.actionType==='setRtssCap' && !await askConfirm('Restore the prior saved cap template for '+entry.exeName+'? The action will stop if the installation or template changed.','Review FPS limit restore')) return;
     const r = await api('/api/overlay/fixes/revert', { recordId: entry.id });
     notify(r?.message || 'Fix reverted.', !r?.ok);
     await Promise.all([loadDashboard(true), loadOverview(true)]);
@@ -2843,10 +2862,10 @@ onUnmounted(() => {
                       v-if="!g.hasRtssVrrCap && !g.awaitingPostFixRun"
                       class="btn btn-sm btn-emerald"
                       :disabled="!!gameQuickFixBusy"
-                      title="Applies display-aware RTSS VRR Cap (230 / 460 / 116 FPS) and archives pre-fix runs so your next match records a fresh post-fix score"
+                      title="Review the 230 / 460 / 116 FPS template and archive the previous baseline if saved"
                       @click="quickFixSingleGame(g)"
                     >
-                      <BreezeIcon name="zap" :size="11" /> {{ gameQuickFixBusy === `fix-${g.exeName}` ? 'Fixing…' : '1-Click Fix Game' }}
+                      <BreezeIcon name="zap" :size="11" /> {{ gameQuickFixBusy === `fix-${g.exeName}` ? 'Fixing…' : 'Review FPS limits' }}
                     </button>
                     <button
                       v-else-if="!g.awaitingPostFixRun && (g.fixAppliedAfterLastRun || g.consistencyScore < 80)"

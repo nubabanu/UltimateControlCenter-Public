@@ -5121,6 +5121,7 @@ public sealed partial class HydraParityService : IDisposable
         string zipPath = Path.Combine(gameVault, zipName);
 
         long rawBytes = 0;
+        bool inaccessibleOrOversized = false;
         using var sha = SHA256.Create();
         try
         {
@@ -5136,11 +5137,11 @@ public sealed partial class HydraParityService : IDisposable
                 for (int rIdx = 0; rIdx < saveDirs.Count; rIdx++)
                 {
                     string root = saveDirs[rIdx];
-                    if (!Directory.Exists(root)) continue;
+                    if (!Directory.Exists(root)) { inaccessibleOrOversized = true; continue; }
                     foreach (var file in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
                     {
                         var fi = new FileInfo(file);
-                        if (fi.Length > 150L * 1024 * 1024) continue; // skip huge shader caches inside AppData
+                        if (fi.Length > 150L * 1024 * 1024) { inaccessibleOrOversized = true; continue; } // skip huge shader caches inside AppData
                         if (file.Contains("ShaderCache", StringComparison.OrdinalIgnoreCase) ||
                             file.Contains("CrashReport", StringComparison.OrdinalIgnoreCase) ||
                             file.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
@@ -5169,7 +5170,9 @@ public sealed partial class HydraParityService : IDisposable
             if (rawBytes == 0)
             {
                 if (File.Exists(zipPath)) File.Delete(zipPath);
-                return new { ok = false, message = $"Save folder for '{gameName}' is currently empty." };
+                if (inaccessibleOrOversized)
+                    return new { ok = false, message = "A save folder was unavailable or exceeded the snapshot limit. Check your saves before continuing." };
+                return new { ok = false, emptySave = true, message = $"Save folder for '{gameName}' is currently empty." };
             }
 
             // Deduplicate if unchanged since the latest snapshot on post-exit

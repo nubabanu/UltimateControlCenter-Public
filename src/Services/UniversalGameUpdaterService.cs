@@ -56,6 +56,7 @@ public sealed class ShieldedUpscalerEntry
 
 public sealed class GameUpdateAutomationConfig
 {
+    internal GameUpdateAutomationConfig Copy() => (GameUpdateAutomationConfig)MemberwiseClone();
     public bool AutoWatchDropFolder { get; set; } = false;
     public string DropFolderPath { get; set; } = "";
     public bool IdleAutoScanEnabled { get; set; } = false;
@@ -3253,32 +3254,52 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
         };
     }
 
+    internal static bool TryAutomationSettings(JsonElement body, GameUpdateAutomationConfig current, out GameUpdateAutomationConfig next)
+    {
+        next = current;
+        if (body.ValueKind != JsonValueKind.Object) return false;
+        var a = current.Copy();
+        foreach (var field in body.EnumerateObject())
+        {
+            var v = field.Value;
+            if (field.Name is "autoWatchDropFolder" or "idleAutoScanEnabled" or "idleAutoPatchDeltasEnabled"
+                && v.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+            switch (field.Name)
+            {
+                case "autoWatchDropFolder": a.AutoWatchDropFolder = v.GetBoolean(); break;
+                case "idleAutoScanEnabled": a.IdleAutoScanEnabled = v.GetBoolean(); break;
+                case "idleAutoPatchDeltasEnabled": a.IdleAutoPatchDeltasEnabled = v.GetBoolean(); break;
+                case "dropFolderPath":
+                    if (v.ValueKind != JsonValueKind.String) return false;
+                    a.DropFolderPath = v.GetString()?.Trim() ?? "";
+                    break;
+                case "idleScanIntervalHours":
+                    if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out int hrs) || hrs is < 1 or > 72) return false;
+                    a.IdleScanIntervalHours = hrs;
+                    break;
+                case "maxAutoPatchSizeGb":
+                    if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out double capGb)
+                        || !double.IsFinite(capGb) || capGb is < 0 or > 2000) return false;
+                    a.MaxAutoPatchSizeGb = capGb;
+                    break;
+            }
+        }
+        next = a;
+        return true;
+    }
+
     public object SaveAutomationConfig(JsonElement body)
     {
-        bool ensureFolder = false;
+        bool ensureFolder;
         lock (_lock)
         {
-            _ledger.Automation ??= new();
-            var a = _ledger.Automation;
-            if (body.TryGetProperty("autoWatchDropFolder", out var aw) && (aw.ValueKind == JsonValueKind.True || aw.ValueKind == JsonValueKind.False))
-            {
-                a.AutoWatchDropFolder = aw.GetBoolean();
-                if (a.AutoWatchDropFolder) ensureFolder = true;
-            }
-            if (body.TryGetProperty("dropFolderPath", out var df) && df.ValueKind == JsonValueKind.String)
-                a.DropFolderPath = df.GetString()?.Trim() ?? "";
-            if (body.TryGetProperty("idleAutoScanEnabled", out var ia) && (ia.ValueKind == JsonValueKind.True || ia.ValueKind == JsonValueKind.False))
-                a.IdleAutoScanEnabled = ia.GetBoolean();
-            if (body.TryGetProperty("idleAutoPatchDeltasEnabled", out var ip) && (ip.ValueKind == JsonValueKind.True || ip.ValueKind == JsonValueKind.False))
-                a.IdleAutoPatchDeltasEnabled = ip.GetBoolean();
-            if (body.TryGetProperty("idleScanIntervalHours", out var ih) && ih.TryGetInt32(out int hrs))
-                a.IdleScanIntervalHours = Math.Clamp(hrs, 1, 72);
-            if (body.TryGetProperty("maxAutoPatchSizeGb", out var ms) && ms.TryGetDouble(out double capGb))
-            {
-                if (!double.IsFinite(capGb) || capGb < 0 || capGb > 2000) return new { ok = false, message = "Use a size limit between 0 and 2,000 GB." };
-                a.MaxAutoPatchSizeGb = capGb;
-            }
-            SaveLedgerLocked();
+            var old = _ledger.Automation;
+            if (!TryAutomationSettings(body, old ?? new(), out var next))
+                return new { ok = false, message = "Check your automation settings. Use 1–72 hours and a size limit between 0 and 2,000 GB." };
+            _ledger.Automation = next;
+            try { SaveLedgerLocked(); }
+            catch { _ledger.Automation = old; throw; }
+            ensureFolder = body.TryGetProperty("autoWatchDropFolder", out _) && next.AutoWatchDropFolder;
         }
         if (ensureFolder)
         {

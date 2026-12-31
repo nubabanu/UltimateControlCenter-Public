@@ -539,6 +539,7 @@ public sealed partial class AutoOptimizerAndNotificationsService
         }
         async Task Confirmed(GameImage image)
         {
+            ConfirmRecipeProcess(image, recipe.GameId, recipe.ApplySharedAudio);
             if(recipe.SendTvPictureMode && recipe.DisplayTarget=="CouchTv4K120Hgig" &&
                 CinemaAndSystemService.ProcessScreen(image.Pid).Mode.StartsWith("TV",StringComparison.Ordinal))
             {
@@ -587,17 +588,17 @@ public sealed partial class AutoOptimizerAndNotificationsService
         var gElem = JsonSerializer.SerializeToElement(request);
         if (recipe.DisplayTarget == "SingleMonitorNucleusSplit" || recipe.DisplayTarget == "SingleMonitorNucleusSplit32")
         {
-            string audMode = recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
+            string audMode = !recipe.ApplySharedAudio ? "KeepCurrent" : recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
             return await _gamesCoop.RunCustomCoopSessionAsync("Desk32", audMode, "launchNucleus", recipe.GameId);
         }
         else if (recipe.DisplayTarget == "SingleMonitorNucleusSplit48")
         {
-            string audMode = recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
+            string audMode = !recipe.ApplySharedAudio ? "KeepCurrent" : recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
             return await _gamesCoop.RunCustomCoopSessionAsync("Tv48", audMode, "launchNucleus", recipe.GameId);
         }
         else if (recipe.DisplayTarget == "DualOledExtended")
         {
-            string audMode = recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
+            string audMode = !recipe.ApplySharedAudio ? "KeepCurrent" : recipe.AudioAndEq == "CoupleDualHeadphones" ? "DualHeadphonesSame" : "DualHeadphonesSplit";
             return await _gamesCoop.RunCustomCoopSessionAsync("BothExtend", audMode, "launchNucleus", recipe.GameId);
         }
 
@@ -738,6 +739,8 @@ public sealed partial class AutoOptimizerAndNotificationsService
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune Film: {f.Title}"); } catch { }
         }
+        if (!PcProfileManager.LocalOnly && HardwareAndTvService.PlaybackDriverFault(HardwareAndTvService.DisplayDrivers(true)) is {} fault)
+            return new {ok=false,message=fault};
         using var recovery=StartTrackedRecipe("film",recipe.FilmId,f.Title,CurrentPlayer(),recipe.DisplayTarget,"");
         if(recovery.Blocked)return new {ok=false,message="Review the previous session under Auto-restore first."};
 
@@ -876,6 +879,8 @@ public sealed partial class AutoOptimizerAndNotificationsService
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"Auto-Tune TV: {tvTitleLabel}"); } catch { }
         }
+        if (!PcProfileManager.LocalOnly && HardwareAndTvService.PlaybackDriverFault(HardwareAndTvService.DisplayDrivers(true)) is {} fault)
+            return new {ok=false,message=fault};
         using var recovery=StartTrackedRecipe("tv",recipe.SeriesId,tvTitleLabel,CurrentPlayer(),recipe.DisplayTarget,"");
         if(recovery.Blocked)return new {ok=false,message="Review the previous session under Auto-restore first."};
 

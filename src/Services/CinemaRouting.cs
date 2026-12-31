@@ -6,13 +6,14 @@ namespace UltimateControlCenter.Services;
 public sealed partial class CinemaAndSystemService
 {
     internal sealed record SceneOutputs(AvOutput? Headphones,AvOutput? SecondHeadphones,AvOutput? Speakers,AvOutput? Tv);
-    internal static SceneOutputs MatchSceneOutputs(CinemaDevices roles,IEnumerable<AvOutput> devices,bool owner,string? tvName)
+    internal static SceneOutputs MatchSceneOutputs(CinemaDevices roles,IEnumerable<AvOutput> devices,bool owner,string? tvName,string? deskName=null)
     {
         var all=devices.Where(o=>o.Id.Length>0 && WasapiRoute(o.Id)!=null).ToArray();
         static bool Has(AvOutput o,params string[] tokens) => tokens.Any(t=>!string.IsNullOrWhiteSpace(t) &&
             o.Name.Contains(t,StringComparison.OrdinalIgnoreCase));
-        bool Tv(AvOutput o) => Has(o,"LG TV","SSCR2","SONY TV","Samsung TV","BRAVIA"," TV (","Fernseher") ||
-            tvName?.Trim().Length>=4 && Has(o,tvName.Trim()) && !Has(o,"XG32");
+        bool Tv(AvOutput o) => !(deskName?.Trim().Length>=3 && Has(o,deskName.Trim())) &&
+            (Has(o," TV "," TV (","Fernseher") || o.Name.StartsWith("TV ",StringComparison.OrdinalIgnoreCase) ||
+             o.Name.EndsWith(" TV",StringComparison.OrdinalIgnoreCase) || tvName?.Trim().Length>=3 && Has(o,tvName.Trim()));
         static bool Jack(AvOutput o)=>Has(o,"Lautsprecher (Realtek","Speakers (Realtek");
         static bool Front(AvOutput o)=>Has(o,"Kopfhörer (Realtek","Headphones (Realtek","2nd output");
         bool Headset(AvOutput o)=>!Tv(o) && !(owner && Front(o)) &&
@@ -62,10 +63,11 @@ public sealed partial class CinemaAndSystemService
         private string? _tvIdentity;
         private NativeAudioRouterService Router=>cinema._playbackAudio!.MovieRouter;
         public string Device=>_source!.Id;
+        public bool Mirrored=>_mirror!=null;
         public string Summary=>_source!.Name+(_mirror==null?"":" + "+_mirror.Name+" · Windows mix");
         public AvProfile Override(AvProfile saved)=>saved with {Route=Device,PauseOnDisconnect=true,Follow=false};
         private SceneOutputs Detect()=>MatchSceneOutputs(roles,Outputs(),UserCustomizationAndRulesService.DetectIsOwnerRigFast(),
-            PcProfileManager.Current.CouchTvDisplayMatch);
+            PcProfileManager.Current.CouchTvDisplayMatch,PcProfileManager.Current.DeskDisplayMatch);
 
         internal async Task<string?> PrepareAsync(bool mirrorConfirmed)
         {
@@ -110,8 +112,26 @@ public sealed partial class CinemaAndSystemService
 
         public async Task<string?> ConfirmAsync(Process player,string path)
         {
-            // The one-launch player is paused until its file and exact WASAPI device agree.
+            string? problem;
+            try { problem=await ConfirmCoreAsync(player,path); }
+            catch(Exception ex){problem="Playback verification failed. "+ex.Message;}
+            if(_launched || player.HasExited)return problem;
+            EndMirror();
             try
+            {
+                var quit=await SendMpvIpcCommandsAsync([["quit"]],700,player.Id);
+                using var timeout=new CancellationTokenSource(quit.Ok?3000:1000);
+                await player.WaitForExitAsync(timeout.Token);
+            }
+            catch(Exception ex){cinema._runner.Log("Cinema","Player shutdown could not be confirmed.",ex.Message,true);}
+            if(player.HasExited)return problem;
+            _restoreDesk=false;
+            return problem+" Playback may still be running. Close mpv and restore the display manually.";
+        }
+
+        private async Task<string?> ConfirmCoreAsync(Process player,string path)
+        {
+            // The one-launch player is paused until its file and exact WASAPI device agree.
             {
                 var timeout=Stopwatch.StartNew();
                 while(timeout.ElapsedMilliseconds<18000 && !player.HasExited)
@@ -147,6 +167,8 @@ public sealed partial class CinemaAndSystemService
                                 Router.MoviePlayback(this,true);
                                 if(!MirrorActive(outputs,true))continue;
                             }
+                            if(player.HasExited || ScreenNow().Identity!=_tvIdentity)
+                                return "The player closed or the TV changed during audio setup.";
                             _launched=true;
                             return null;
                         }
@@ -155,11 +177,6 @@ public sealed partial class CinemaAndSystemService
                     await Task.Delay(180);
                 }
                 return "mpv did not confirm the requested film and output in time.";
-            }
-            finally
-            {
-                if(!_launched && !player.HasExited)
-                    await SendMpvIpcCommandsAsync([["quit"]],700,player.Id);
             }
         }
         internal void Forward(bool playing)

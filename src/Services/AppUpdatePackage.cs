@@ -6,6 +6,13 @@ namespace UltimateControlCenter.Services;
 
 internal static class AppUpdatePackage
 {
+    internal static bool MatchesVersion(string expected, string actual)
+    {
+        static Version? Parse(string input) => Version.TryParse(input.TrimStart('v','V'), out var v)
+            ? new Version(v.Major, v.Minor, Math.Max(0, v.Build), Math.Max(0, v.Revision)) : null;
+        return Parse(expected) is { } value && value.Equals(Parse(actual));
+    }
+
     internal static void Validate(string dir, string? version)
     {
         var web = Path.Combine(dir, "wwwroot");
@@ -13,7 +20,7 @@ internal static class AppUpdatePackage
         var exe = FileVersionInfo.GetVersionInfo(Path.Combine(dir, "UltimateControlCenter.exe"));
         string actual = $"{dll.FileMajorPart}.{dll.FileMinorPart}.{dll.FileBuildPart}";
         if (dll.ProductName != "Ultimate Control Center" || exe.ProductName != dll.ProductName ||
-            exe.FileVersion != dll.FileVersion || (version != null && version.TrimStart('v','V') != actual) ||
+            exe.FileVersion != dll.FileVersion || (version != null && !MatchesVersion(version, actual)) ||
             File.ReadAllText(Path.Combine(web, "ucc-edition.txt")).Trim() != "Standard" ||
             !File.Exists(Path.Combine(dir, "scripts", "Apply-UccSelfUpdate.ps1")))
             throw new InvalidDataException("Expected a complete matching Standard release.");
@@ -33,7 +40,7 @@ internal static class AppUpdatePackage
             {
                 string key = args[i++];
                 result.Add(key);
-                result.Add(key == "--workspace-dir" ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[i])) : args[i]);
+                result.Add(key == "--workspace-dir" ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[i])) : Path.GetFullPath(args[i]));
             }
             else if (args[i] is "--start-minimized" or "--minimized" or "--no-boot-side-effects" or "--isolated-test" or "--isolated-portable" or "--headless-server" or "--enable-host-features")
                 result.Add(args[i]);

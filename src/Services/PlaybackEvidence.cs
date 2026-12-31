@@ -99,7 +99,7 @@ public sealed partial class CinemaAndSystemService
         return priorDefault!="" && !outputs.Any(o=>o.Primary && o.Id==priorDefault);
     }
 
-    // Only sibling subtitles can be auto-loaded. A replaced translation must invalidate earlier timing evidence.
+    // Include the same external audio candidates as playback, including supported dub folders.
     internal static string VideoStamp(string file)
     {
         string video=ContentStamp(file);
@@ -110,13 +110,16 @@ public sealed partial class CinemaAndSystemService
             var sidecars=new List<string>();
             foreach(string path in Directory.EnumerateFiles(Path.GetDirectoryName(file)!,stem+".*",SearchOption.TopDirectoryOnly)
                 .Where(x=>Path.GetExtension(x).ToLowerInvariant() is ".srt" or ".ass" or ".ssa" or ".sub" or ".idx" or ".sup" or ".vtt")
+                .Concat(DetectFilmDubAudioFiles(file).Select(d=>d.FilePath))
                 .OrderBy(x=>x,StringComparer.OrdinalIgnoreCase))
             {
                 var info=new FileInfo(path);
-                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                    info.Directory?.Attributes.HasFlag(FileAttributes.ReparsePoint)==true) return "";
                 if(sidecars.Count>=100)return "";
                 string content=info.Length<=8388608?AtomicJsonStore.ComputeSha256Hex(File.ReadAllBytes(path)):ContentStamp(path);
-                sidecars.Add(Path.GetFileName(path)+":"+content);
+                if (content=="") return "";
+                sidecars.Add(Path.GetRelativePath(Path.GetDirectoryName(file)!,path)+":"+content);
             }
             return sidecars.Count==0?video:Digest(new {video,sidecars});
         }

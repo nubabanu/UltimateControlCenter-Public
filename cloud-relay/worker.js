@@ -4,9 +4,9 @@ const RELEASE_META = {
   ok: true,
   version: "11.0.0",
   tag: "v11.0.0",
-  publishedAt: "2026-12-31T23:18:54Z",
+  publishedAt: "2026-12-31T23:46:29Z",
   downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v11.0.0/UltimateControlCenter-v11.0.0-Clean-Friend-Portable.zip",
-  sha256: "ad3159e3cc5f5a0fafb305c4fc856db01235b312ebb24c4a0f0812c35e256d14",
+  sha256: "7c811464b025bf643bb62e49c05290ef94464c49f4d95fca66c8e4d80d9ce18c",
   exeSha256: "6b50ea6a29602f409fb18f3dca0085cbf1cbdf0341e9858c6de113be41b9a95a",
   primaryDomain: "https://ucc.zuhal.dev",
   secondaryDomain: "https://ucc.zuhalkaradavut.me",
@@ -2171,7 +2171,7 @@ export class PartyRoomDO extends DurableObject {
       if (request.method === "POST") {
         let body = {};
         try { body = await request.json(); } catch { return jsonResp({ ok: false, error: "Invalid JSON" }, 400); }
-        const infoHash = sanitizeId(body.infoHash || "", 64).toLowerInvariant();
+        const infoHash = sanitizeId(body.infoHash || "", 64).toLowerCase();
         const peerId = sanitizeId(body.peerId || "peer", 32);
         const endpoints = Array.isArray(body.endpoints) ? body.endpoints.slice(0, 12).map(e => String(e).slice(0, 96)) : [];
         if (!infoHash) return jsonResp({ ok: false, error: "infoHash required" }, 400);
@@ -2182,6 +2182,16 @@ export class PartyRoomDO extends DurableObject {
           );
         }
         if (body.torrentMeta) {
+          if (body.torrentMeta.active === false) {
+            const active = this.getJsonKv("torrent_state");
+            if (!active?.active || !active.offerId || body.torrentMeta.offerId !== active.offerId ||
+                infoHash !== active.infoHash || peerId !== active.hostPeerId)
+              return jsonResp({ ok: false, error: "Stream offer has changed" }, 409);
+            this.ctx.storage.sql.exec("DELETE FROM swarm_peers WHERE info_hash = ? AND peer_id = ?", infoHash, peerId);
+          } else if (body.torrentMeta.active === true) {
+            body.torrentMeta.infoHash = infoHash;
+            body.torrentMeta.hostPeerId = peerId;
+          }
           this.putKvSafe("torrent_state", body.torrentMeta);
           this.broadcast({ type: "torrent_sync", state: body.torrentMeta, serverTimeMs: Date.now() });
         }
@@ -2196,8 +2206,8 @@ export class PartyRoomDO extends DurableObject {
         return jsonResp({ ok: true, infoHash, peers: swarmPeers, torrentState: this.getJsonKv("torrent_state") });
       } else {
         const activeTorrent = this.getJsonKv("torrent_state");
-        const queryHash = sanitizeId(url.searchParams.get("infoHash") || "", 64).toLowerInvariant();
-        const effectiveHash = queryHash || sanitizeId(activeTorrent?.infoHash || "", 64).toLowerInvariant();
+        const queryHash = sanitizeId(url.searchParams.get("infoHash") || "", 64).toLowerCase();
+        const effectiveHash = queryHash || sanitizeId(activeTorrent?.infoHash || "", 64).toLowerCase();
         const rows = effectiveHash
           ? this.ctx.storage.sql.exec("SELECT info_hash, peer_id, endpoints_json, updated_at FROM swarm_peers WHERE info_hash = ?", effectiveHash).toArray()
           : this.ctx.storage.sql.exec("SELECT info_hash, peer_id, endpoints_json, updated_at FROM swarm_peers ORDER BY updated_at DESC LIMIT 32").toArray();
@@ -2456,7 +2466,7 @@ export class PartyRoomDO extends DurableObject {
       const tState = {
         active: !!msg.active,
         title: String(msg.title || "").slice(0, 140),
-        infoHash: sanitizeId(msg.infoHash || "", 64).toLowerInvariant(),
+        infoHash: sanitizeId(msg.infoHash || "", 64).toLowerCase(),
         magnetUri: String(msg.magnetUri || "").slice(0, 2048),
         torrentB64: String(msg.torrentB64 || "").slice(0, 260_000),
         tmetaPackId: sanitizeId(msg.tmetaPackId || "", 48),

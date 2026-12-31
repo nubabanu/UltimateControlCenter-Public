@@ -890,6 +890,9 @@ public sealed class SystemCrashAndSelfDoctorService
             _ => $"Exception {hexCode}"
         };
 
+        if (kind == "desktop_app" && string.Equals(exeName,"mpv.exe", StringComparison.OrdinalIgnoreCase)
+            && (ml.StartsWith("amd",StringComparison.Ordinal) || ml.StartsWith("nvwgf",StringComparison.Ordinal) || ml.StartsWith("igd",StringComparison.Ordinal)))
+            return ($"mpv stopped in the graphics driver ({modName}). Check Windows display events before retrying. Experience offers Software presentation for films and TV. The event alone cannot establish the cause.", "", "", new());
         if (kind == "desktop_app")
         {
             return (

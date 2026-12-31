@@ -1,11 +1,12 @@
 using System.Text.Json;
+using System.Security.Cryptography;
 
 namespace UltimateControlCenter.Services;
 
 // Keep observations separate from a diagnosis. Never put this owner's history in a shared build.
 internal static class GameIncident
 {
-    internal sealed record Entry(string Key,string Id,DateTime When,string Observation,DateTime? Reviewed=null);
+    internal sealed record Entry(string Key,string Id,DateTime When,string Observation,DateTime? Reviewed=null,string RepairRevision="");
     private static readonly Lock Gate=new();
     private static string PathFor(string key)
     {
@@ -15,19 +16,25 @@ internal static class GameIncident
     }
     internal static Entry? Open(string path,string key)
     {
-        if(!File.Exists(path))return null;
+        byte[] content;
+        try { content=File.ReadAllBytes(path); }
+        catch(FileNotFoundException) { return null; }
+        catch(DirectoryNotFoundException) { return null; }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
+        { return new(key,"",default,"Incident history is inaccessible. Restore access to the recovery file before continuing."); }
         try
         {
-            var entry=JsonSerializer.Deserialize<Entry>(File.ReadAllText(path),UccJson.Web);
+            var entry=JsonSerializer.Deserialize<Entry>(content,UccJson.Web);
             if(entry!=null && entry.Key==key && Guid.TryParseExact(entry.Id,"N",out var id) && id!=Guid.Empty &&
                 !string.IsNullOrWhiteSpace(entry.Observation) && entry.When.Kind==DateTimeKind.Utc &&
                 entry.When>DateTime.UnixEpoch && entry.When<=DateTime.UtcNow.AddMinutes(5) &&
                 (entry.Reviewed==null || entry.Reviewed.Value.Kind==DateTimeKind.Utc &&
                  entry.Reviewed>=entry.When && entry.Reviewed<=DateTime.UtcNow.AddMinutes(5)))
-                return entry.Reviewed==null ? entry : null;
+                return entry.Reviewed==null ? entry with { RepairRevision="" } : null;
         }
         catch { }
-        return new(key,"",default,"Incident history could not be read. Check the local recovery file.");
+        return new(key,"",default,"Incident history is damaged. Review display health before quarantining this record.",
+            RepairRevision:"repair-"+Convert.ToHexString(SHA256.HashData(content)));
     }
     internal static Entry? For(string file)
     {
@@ -59,7 +66,21 @@ internal static class GameIncident
         lock(Gate)
         {
             var pending=Open(path,key);
-            if(string.IsNullOrEmpty(id) || pending==null || pending.Id!=id)return false;
+            if(string.IsNullOrEmpty(id) || pending==null)return false;
+            if (pending.Id.Length==0)
+            {
+                if(pending.RepairRevision!=id)return false;
+                try
+                {
+                    using var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+                    if("repair-"+Convert.ToHexString(SHA256.HashData(file))!=id)return false;
+                    string backup=path+"."+Guid.NewGuid().ToString("N")+".invalid";
+                    File.Move(path,backup);
+                    return Open(path,key)==null;
+                }
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {return false;}
+            }
+            if(pending.Id!=id)return false;
             AtomicJsonStore.WriteJson(path,pending with {Reviewed=DateTime.UtcNow},UccJson.Web);
             return Open(path,key)==null;
         }

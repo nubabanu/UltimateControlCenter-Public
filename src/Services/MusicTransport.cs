@@ -224,7 +224,10 @@ public sealed partial class CinemaAndSystemService
     internal static object MusicState(bool ok=true,string? message=null) =>
         new {ok,message,session=_currentMusic?.Snapshot(),lastEnd=_lastEnd};
 
-    private static async Task<string?> StartPreparedMusicAsync(LocalMusic next,string expectedId)
+    internal static bool MusicAdvanced(double before,double requested,double observed) =>
+        double.IsFinite(observed) && observed>Math.Max(0,Math.Max(before,requested));
+
+    private static async Task<string?> StartPreparedMusicAsync(LocalMusic next,string expectedId,double requested=0)
     {
         var old=_currentMusic;
         if(!next.Alive || (old?.Id??"")!=expectedId)return "The current player has changed. Select the track again.";
@@ -236,9 +239,10 @@ public sealed partial class CinemaAndSystemService
             return "The recording, profile or output changed. Review the current route.";
         bool resume=old is {Alive:true,Paused:false};
         if(resume && !await old!.Pause(true))return "Could not pause the previous track.";
+        double before=next.Seconds;
         bool started=await next.Pause(false);
-        for(int i=0;i<26 && started && next.Seconds<=0 && next.Alive;i++)await Task.Delay(35);
-        if(!started || next.Seconds<=0 || !next.Alive)
+        for(int i=0;i<26 && started && !MusicAdvanced(before,requested,next.Seconds) && next.Alive;i++)await Task.Delay(35);
+        if(!started || !MusicAdvanced(before,requested,next.Seconds) || !next.Alive)
         {
             await next.CloseAsync();
             if(resume && old!.Alive)await old.Pause(false);
@@ -311,7 +315,7 @@ public sealed partial class CinemaAndSystemService
                 {
                     if(command.Value>0 && (!double.IsFinite(command.Value) || !await next.Command("seek",command.Value,"absolute+exact")))
                         error="The new recording could not resume at the same position.";
-                    else error=await StartPreparedMusicAsync(next,command.ExpectedId);
+                    else error=await StartPreparedMusicAsync(next,command.ExpectedId,command.Value);
                 }
                 if(command.Action=="cancel" || error!=null)
                 {

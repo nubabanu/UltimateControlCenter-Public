@@ -121,13 +121,15 @@ public static class CollectionsAndUniversalMusicEndpoints
             Results.Json(svc.DeleteLocalTrack(body.TryGetProperty("id", out var el) ? (el.GetString() ?? "") : "")));
 
         app.MapPost("/api/music/universal/delete-album", (JsonElement body, CollectionsAndMusicDlService svc) =>
-            Results.Json(svc.DeleteLocalAlbum(body.TryGetProperty("album", out var el) ? (el.GetString() ?? "") : "")));
+            Results.Json(svc.DeleteLocalAlbum(body.TryGetProperty("album", out var el) ? (el.GetString() ?? "") : "",
+                body.TryGetProperty("editionKey", out var edition) ? (edition.GetString() ?? "") : "")));
 
         app.MapPost("/api/music/universal/retry-incomplete", async (JsonElement body, CollectionsAndMusicDlService svc) =>
         {
             string alb = body.TryGetProperty("album", out var el) ? (el.GetString() ?? "") : "";
             string q = body.TryGetProperty("quality", out var qEl) ? (qEl.GetString() ?? "flac") : "flac";
-            return Results.Json(await svc.RetryIncompleteAlbumAsync(alb, q));
+            string key = body.TryGetProperty("editionKey", out var edition) ? (edition.GetString() ?? "") : "";
+            return Results.Json(await svc.RetryIncompleteAlbumAsync(alb, q, key));
         });
 
         app.MapPost("/api/music/universal/open-folder", (CollectionsAndMusicDlService svc, ProcessRunner runner) =>

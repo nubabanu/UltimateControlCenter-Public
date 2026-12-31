@@ -19,7 +19,7 @@ public sealed class CollectionItemRef
 
     internal bool Matches(string domain, string id, string key) =>
         Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) &&
-        (domain == "music" && !string.IsNullOrEmpty(ExperienceKey) && !string.IsNullOrEmpty(key)
+        (string.Equals(domain, "music", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(ExperienceKey) && !string.IsNullOrEmpty(key)
             ? ExperienceKey.Equals(key, StringComparison.Ordinal)
             : ItemId.Equals(id, StringComparison.OrdinalIgnoreCase));
 
@@ -661,7 +661,7 @@ public sealed partial class CollectionsAndMusicDlService
                                 else
                                 {
                                     foreach (var it in inc.Items ?? new())
-                                        if (!ex.Items.Any(x => x.Domain.Equals(it.Domain, StringComparison.OrdinalIgnoreCase) && x.ItemId.Equals(it.ItemId, StringComparison.OrdinalIgnoreCase)))
+                                        if (!ex.Items.Any(x => x.Matches(it.Domain, it.ItemId, it.ExperienceKey)))
                                             ex.Items.Add(it);
                                 }
                             }
@@ -1170,63 +1170,38 @@ public sealed partial class CollectionsAndMusicDlService
         catch (Exception ex) { return new { ok = false, message = ex.Message }; }
     }
 
-    public object DeleteLocalAlbum(string albumName)
+    internal static List<LocalMusicTrack> SelectAlbum(IEnumerable<LocalMusicTrack> tracks, string name, string editionKey)
     {
-        if (string.IsNullOrWhiteSpace(albumName))
-            return new { ok = false, message = "Album name is required." };
-
-        var matching = GetLocalLibrary(false)
-            .Where(t => t.Album.Equals(albumName.Trim(), StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(name)) return new();
+        var result = tracks.Where(t => t.Album.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrEmpty(editionKey) || EditionKey(t.Album,t.FilePath).Equals(editionKey,StringComparison.Ordinal)))
             .ToList();
-        if (matching.Count == 0)
-            return new { ok = false, message = $"Album '{albumName}' not found." };
+        // Name-only requests from older clients are valid only when unambiguous.
+        return result.Select(t => EditionKey(t.Album,t.FilePath)).Distinct().Take(2).Count() == 1 ? result : new();
+    }
 
+    public object DeleteLocalAlbum(string albumName, string editionKey = "")
+    {
+        var matching = SelectAlbum(GetLocalLibrary(true),albumName,editionKey);
+        if (matching.Count == 0)
+            return new { ok=false, message="Album edition missing or ambiguous. Refresh the library and select an edition." };
+
+        int moved = 0;
         try
         {
-            var allowedRoots = new List<string> { Path.GetFullPath(LibraryRootDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar };
-            foreach (var ed in GetExtraLibraryDirs())
-            {
-                if (!string.IsNullOrWhiteSpace(ed))
-                    allowedRoots.Add(Path.GetFullPath(ed).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar);
-            }
-            var dirs = matching
-                .Select(t => Path.GetDirectoryName(t.FilePath))
-                .Where(d => !string.IsNullOrWhiteSpace(d))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            // If every track sits inside one dedicated subfolder under LibraryRootDir or an extra library dir, recycle the entire folder!
-            if (dirs.Count == 1 && !string.IsNullOrWhiteSpace(dirs[0]))
-            {
-                string fullDir = Path.GetFullPath(dirs[0]!).TrimEnd(Path.DirectorySeparatorChar);
-                if (allowedRoots.Any(r => fullDir.StartsWith(r, StringComparison.OrdinalIgnoreCase)) && Directory.Exists(fullDir))
-                {
-                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(
-                        fullDir,
-                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-                    lock (_libLock) _cachedTracks = null;
-                    return new { ok = true, message = $"Moved album '{albumName}' ({matching.Count} tracks) to Recycle Bin." };
-                }
-            }
-
-            // Otherwise safely recycle each matching track file individually (never wipes an arbitrary parent folder!).
-            int moved = 0;
+            // A folder may also contain another edition, unrelated documents, or incomplete downloads.
             foreach (var t in matching)
             {
                 if (!File.Exists(t.FilePath)) continue;
-                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
-                    t.FilePath,
+                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(t.FilePath,
                     Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
                     Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-                string meta = Path.ChangeExtension(t.FilePath, ".meta.json");
-                if (File.Exists(meta)) try { File.Delete(meta); } catch { }
                 moved++;
             }
-            lock (_libLock) _cachedTracks = null;
-            return new { ok = true, message = $"Moved {moved} track(s) from '{albumName}' to Recycle Bin." };
+            return new { ok = moved > 0, message = $"Moved {moved} track(s) from '{albumName}' to Recycle Bin." };
         }
-        catch (Exception ex) { return new { ok = false, message = ex.Message }; }
+        catch (Exception ex) { return new { ok = false, message = $"Moved {moved} tracks. {ex.Message}" }; }
+        finally { lock (_libLock) _cachedTracks = null; }
     }
 
     // ========================= 3. UNIVERSAL ONLINE SEARCH & STREAMING =========================
@@ -1642,7 +1617,9 @@ public sealed partial class CollectionsAndMusicDlService
         }
     }
 
-    public async Task<object> StartDownloadAsync(JsonElement body)
+    public Task<object> StartDownloadAsync(JsonElement body) => StartDownloadAsync(body,null);
+
+    private async Task<object> StartDownloadAsync(JsonElement body, string? retryDirectory)
     {
         if (!File.Exists(ProcessRunner.YtDlpExe))
         {
@@ -1684,7 +1661,7 @@ public sealed partial class CollectionsAndMusicDlService
             }
             catch { return new { ok = false, message = $"Cannot write to selected folder: {baseDir}" }; }
         }
-        string saveDir = Path.Combine(baseDir, folderName);
+        string saveDir = retryDirectory ?? Path.Combine(baseDir, folderName);
         Directory.CreateDirectory(saveDir);
 
         // Deduplicate identical active/queued music jobs so double-clicks or repeated imports never download the same track/album twice!
@@ -2692,19 +2669,18 @@ public sealed partial class CollectionsAndMusicDlService
         return new { ok = true, removed };
     }
 
-    public async Task<object> RetryIncompleteAlbumAsync(string albumName, string quality = "flac")
+    public async Task<object> RetryIncompleteAlbumAsync(string albumName, string quality = "flac", string editionKey = "")
     {
-        if (string.IsNullOrWhiteSpace(albumName))
-            return new { ok = false, message = "Album name is required." };
-
-        string folder = Path.Combine(LibraryRootDir, albumName.Trim());
-        if (!Directory.Exists(folder))
-        {
-            var match = GetLocalLibrary(false).FirstOrDefault(t => t.Album.Equals(albumName.Trim(), StringComparison.OrdinalIgnoreCase));
-            folder = match != null ? (Path.GetDirectoryName(match.FilePath) ?? "") : "";
-        }
+        var tracks = GetLocalLibrary(false);
+        var matching = SelectAlbum(tracks,albumName,editionKey);
+        if (matching.Count == 0)
+            return new { ok=false, message="Album edition missing or ambiguous. Refresh the library and select an edition." };
+        string folder = Path.GetDirectoryName(matching[0].FilePath) ?? "";
         if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
-            return new { ok = false, message = $"Album folder not found for '{albumName}'." };
+            return new { ok=false, message="Album folder no longer exists." };
+        if (tracks.Any(t => string.Equals(Path.GetDirectoryName(t.FilePath),folder,StringComparison.OrdinalIgnoreCase)
+            && !t.Album.Equals(matching[0].Album,StringComparison.OrdinalIgnoreCase)))
+            return new { ok=false, message="Multiple albums share this folder. Incomplete files cannot be assigned safely." };
 
         var files = Directory.EnumerateFiles(folder).ToList();
         var audioStems = files
@@ -2754,10 +2730,10 @@ public sealed partial class CollectionsAndMusicDlService
                 ["album"] = albumName.Trim(),
                 ["quality"] = string.IsNullOrWhiteSpace(quality) ? "flac" : quality,
                 ["isAlbum"] = false,
-                ["saveDir"] = Path.GetDirectoryName(folder) ?? LibraryRootDir
+                ["saveDir"] = ""
             };
             using var doc = JsonDocument.Parse(JsonSerializer.Serialize(payload));
-            var r = await StartDownloadAsync(doc.RootElement.Clone());
+            var r = await StartDownloadAsync(doc.RootElement.Clone(),folder);
             if (JsonSerializer.Serialize(r).Contains("\"ok\":true"))
             {
                 queued++;

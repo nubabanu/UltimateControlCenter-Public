@@ -14,6 +14,7 @@ public sealed partial class AudioAndMicService
             Valid is 16 or 20 or 24 or 32 && Valid <= Bits && Rate is >= 8000 and <= 384000 &&
             (Extensible ? Mask == 0 || System.Numerics.BitOperations.PopCount(Mask) == Channels :
                 Channels <= 2 && Mask == 0 && Bits == Valid);
+        [System.Text.Json.Serialization.JsonIgnore]
         public EndpointPcm Compatible => this with { Bits = 16, Valid = 16, Rate = 48000 };
         public override string ToString() => $"{Channels}ch {Rate}Hz {Valid}-bit PCM";
     }

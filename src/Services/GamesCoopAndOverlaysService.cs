@@ -1218,6 +1218,28 @@ public sealed class GamesCoopAndOverlaysService
     }
 
     // --- PER-GAME ACTIONS & 1-CLICK OFFLINE MOD INJECTION / REMOVAL (STRICTLY ZERO FRAME GEN!) ---
+    internal static string CanonicalModId(IEnumerable<JsonObject> games,string soloExe,string selectedExe)
+    {
+        foreach(string target in new[]{GameStart.Target(soloExe),GameStart.Target(selectedExe)})
+        {
+            if(target.Length==0)continue;
+            var ids=games.Where(g=>g["isInstalled"]?.GetValue<bool>()==true &&
+                string.Equals(GameStart.Target(g["exe"]?.ToString()),target,StringComparison.OrdinalIgnoreCase))
+                .Select(g=>g["id"]?.ToString()??"").Where(id=>id!="").Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+            if(ids.Length==1)return ids[0];
+            if(ids.Length>1)return "";
+        }
+        return "";
+    }
+
+    internal static bool VerifiedSteamTarget(JsonObject card,string id,string appId,string target) =>
+        id!="" && target!="" && card["id"]?.ToString()==id && card["steamAppId"]?.ToString()==appId &&
+        card["verifiedSteamInstall"]?.GetValue<bool>()==true &&
+        string.Equals(GameStart.Target(card["exe"]?.ToString()),target,StringComparison.OrdinalIgnoreCase);
+
+    internal static bool ShellGameTarget(string path) => Path.IsPathFullyQualified(path)
+        && Path.GetExtension(path).ToLowerInvariant() is ".lnk" or ".cmd" or ".bat" or ".ps1" or ".url";
+
     public Task<object> ExecuteGameActionAsync(string action,JsonElement payload) =>
         ExecuteGameActionAsync(action,payload,null,null);
 
@@ -1253,8 +1275,9 @@ public sealed class GamesCoopAndOverlaysService
                 if (!string.IsNullOrWhiteSpace(ov?.CustomDir)) gameDir = ov.CustomDir;
                 if (!string.IsNullOrWhiteSpace(ov?.CustomExe)) exePath = ov.CustomExe;
                 string customArgs = ov?.LaunchArgs ?? (payload.TryGetProperty("launchArgs", out var laEl) ? (laEl.GetString() ?? "") : "");
-                string workingDir = !string.IsNullOrWhiteSpace(ov?.WorkingDir) ? ov.WorkingDir
-                    : (payload.TryGetProperty("workingDir", out var wdEl) && !string.IsNullOrWhiteSpace(wdEl.GetString()) ? wdEl.GetString()! : exeDir);
+                string requestedDir = payload.TryGetProperty("workingDir",out var wdEl) ? wdEl.GetString()??"" : "";
+                string workingDir = Directory.Exists(ov?.WorkingDir) ? ov.WorkingDir :
+                    Directory.Exists(requestedDir) ? requestedDir : "";
                 string launchKind = payload.TryGetProperty("launchKind", out var lkEl) ? (lkEl.GetString() ?? "exe") : "exe";
                 string? explicitAffinity = payload.TryGetProperty("cpuAffinityMask", out var afEl)
                     ? (afEl.ValueKind == JsonValueKind.Number ? afEl.GetInt64().ToString() : afEl.GetString())
@@ -1275,20 +1298,25 @@ public sealed class GamesCoopAndOverlaysService
                     bool beam=gameName.Contains("BeamNG",StringComparison.OrdinalIgnoreCase);
                     if(beam && string.IsNullOrWhiteSpace(ov?.CustomExe))exePath=Path.Combine(gameDir,@"Bin64\BeamNG.drive.x64.exe");
                     customArgs=(customArgs+" "+(beam?"-gfx vk":"-vulkan")).Trim();
-                    if(string.IsNullOrWhiteSpace(ov?.WorkingDir))workingDir=Path.GetDirectoryName(exePath)??"";
                 }
                 string target=GameStart.Target(exePath);
                 bool hasTarget=target.Length>0 && File.Exists(target);
                 string link="", via="", linkArgs="";
                 bool direct=false;
+                bool shell=action=="launch" && prepare==null && ShellGameTarget(exePath) && File.Exists(exePath) &&
+                    (!string.IsNullOrWhiteSpace(ov?.CustomExe) || GetAllGames(false).Any(card=>card["id"]?.ToString()==gameId &&
+                        card["isCustomGame"]?.GetValue<bool>()==true && string.Equals(card["exe"]?.ToString(),exePath,StringComparison.OrdinalIgnoreCase)));
                 bool custom=!string.IsNullOrWhiteSpace(ov?.CustomExe);
-                if ((custom || vulkan) && !hasTarget)
+                if ((custom || vulkan) && !hasTarget && !shell)
                     return new {ok=false,state="failed",message="The custom executable is missing. Review this game's launch settings."};
-                if (custom || vulkan)
+                if(shell)
+                {
+                    link=exePath; linkArgs=customArgs; via="custom shortcut or script";
+                }
+                else if (custom || vulkan)
                 {
                     direct=true;
                     via=vulkan?"Vulkan launch argument":"custom executable";
-                    if(string.IsNullOrWhiteSpace(ov?.WorkingDir))workingDir=Path.GetDirectoryName(target)!;
                 }
                 else if (launchKind.Equals("uwp",StringComparison.OrdinalIgnoreCase))
                 {
@@ -1305,7 +1333,9 @@ public sealed class GamesCoopAndOverlaysService
                     link=exePath; via="link";
                 }
                 else if(source.Equals("Steam",StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(customArgs)
-                    && steamAppId.Length>0 && steamAppId.All(char.IsAsciiDigit) && DownloadsTrackerService.IsProtocolHandlerRegistered("steam"))
+                    && steamAppId.Length>0 && steamAppId.All(char.IsAsciiDigit) && hasTarget
+                    && GetAllGames(false).Any(card=>VerifiedSteamTarget(card,gameId,steamAppId,target))
+                    && DownloadsTrackerService.IsProtocolHandlerRegistered("steam"))
                 {
                     link=$"steam://rungameid/{steamAppId}"; via="Steam";
                 }
@@ -1352,7 +1382,7 @@ public sealed class GamesCoopAndOverlaysService
                     return new {ok=false,state="already-running",message=$"{gameName} is already running or starting. A second session was not started."};
                 if(hasTarget && GameIncident.Block(target) is string review)
                     return new {ok=false,state="review",message=review};
-                if(hasTarget && !PcProfileManager.LocalOnly)
+                if((hasTarget || shell) && !PcProfileManager.LocalOnly)
                 {
                     var screen=CinemaAndSystemService.ScreenNow();
                     var health=HardwareAndTvService.DisplayHealth(screen.Hz,HardwareAndTvService.DisplayDrivers());
@@ -1381,7 +1411,7 @@ public sealed class GamesCoopAndOverlaysService
                         pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(launched);
                         if(pid<=0)return new {ok=false,state="failed",message="Windows returned no game process. Check launch options."};
                     }
-                    else _runner.LaunchDetached(link,linkArgs);
+                    else _runner.LaunchDetached(link,linkArgs,shell && Directory.Exists(workingDir)?workingDir:null);
                 }
                 catch(Exception ex) when(ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
                 {
@@ -2397,6 +2427,31 @@ public sealed class GamesCoopAndOverlaysService
         return new { ok = true, message = $"Installed DXVK 3.2 Vulkan translation + Async Shader Config into {gameName}!" };
     }
 
+    internal sealed record CapReview(bool ok,string message,string id="",string exe="",string rtssTableStamp="");
+    internal CapReview PreviewGameCap(string exeName)
+    {
+        try
+        {
+            string target=GameStart.Target(exeName);
+            string file=Path.GetFileName(exeName.Trim());
+            if (!file.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) || target=="" && file!=exeName.Trim())
+                return new(false,"Select a game executable to review the cap.");
+            var games=GetAllGames(false);
+            foreach(var game in games)
+            {
+                string exe=GameStart.Target(game["exe"]?.ToString());
+                string id=game["id"]?.ToString()??"";
+                if(id.Length==0 || exe=="" || game["isInstalled"]?.GetValue<bool>()!=true ||
+                    !file.Equals(Path.GetFileName(exe),StringComparison.OrdinalIgnoreCase) ||
+                    target!="" && !target.Equals(exe,StringComparison.OrdinalIgnoreCase) ||
+                    !GameCapProfiles.Unique(exe) || !File.Exists(exe))continue;
+                return new(true,"Review this installation before editing the UCC cap template.",id,exe,GameCapProfiles.Stamp(GameCapProfiles.Table));
+            }
+            return new(false,"No unique installed game matches this executable. Review the installation in Game Studio.");
+        }
+        catch(Exception ex) {return new(false,ex.Message);}
+    }
+
     private object ReviewGameRtssChange(string action,JsonElement payload,string exePath)
     {
         if(!payload.TryGetProperty("reviewed",out var consent) || consent.ValueKind!=JsonValueKind.True)
@@ -2432,9 +2487,10 @@ public sealed class GamesCoopAndOverlaysService
                 v.TryGetInt32(out int n) ? n : -1;
             var numbers=action=="undoRtssCaps" ? null : new GameCapProfiles.Numbers(Read("cap240"),Read("cap480"),Read("cap120"));
             string revision=payload.TryGetProperty("rtssTableStamp",out var rev)?rev.ToString():"";
-            GameCapProfiles.Edit(GameCapProfiles.Table,target,game["name"]?.ToString()??name,revision,numbers);
+            var saved=GameCapProfiles.Edit(GameCapProfiles.Table,target,game["name"]?.ToString()??name,revision,numbers);
+            if(saved==revision)return new {ok=true,changed=false,message="The UCC cap template already has these limits. No changes were made."};
             _cachedGames=null;
-            return new {ok=true,message=$"{name} · {(numbers==null?"Restored":"Saved")} the UCC cap template. Running RTSS profiles are unchanged."};
+            return new {ok=true,changed=true,rtssTableStamp=saved,message=$"{name} · {(numbers==null?"Restored":"Saved")} the UCC cap template. Running RTSS profiles are unchanged."};
         }
         catch(Exception ex)
         {
@@ -3257,14 +3313,16 @@ $task = (Get-ScheduledTask -TaskName 'GameTools-ControllerCouchWake' -ErrorActio
         if (hold==null || _playniteParity?.IsTrackingTarget(exe)==true || GameStart.Find(exe,default)!=null)
             return new {ok=false,message="A session is already running or starting."};
         if(GameIncident.Block(exe) is string review)return new {ok=false,state="review",message=review};
+        string cardId=CanonicalModId(GetAllGames(false),mod.SoloExe,exe);
         _hdrGuard.AutoBackupBeforeCoopLaunch(mod.Id,wantCoop?"pre-coop":"pre-solo");
         if (mod.CanToggle) ToggleSingleInstanceCoopMod(mod.Id,wantCoop);
         var requestUtc=DateTime.UtcNow;
         var launched=_optEngine.LaunchDirectGameWithPreInstructionAffinity(exe,args,Path.GetDirectoryName(exe),mod.GameName);
         int pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(launched);
         if(pid<=0)return new {ok=false,message="Windows returned no game process."};
-        _playniteParity?.RegisterLaunchedSession(mod.Id,mod.GameName,"PC",exe,Path.GetDirectoryName(exe)??"",null,requestUtc,pid);
-        return new {ok=true,state="requested",message=$"Requested {mod.GameName}. Waiting for the game process."};
+        bool watching=cardId!="" && _playniteParity?.RegisterLaunchedSession(cardId,mod.GameName,"PC",exe,Path.GetDirectoryName(exe)??"",null,requestUtc,pid)==true;
+        return new {ok=true,state="requested",watching,message=$"Requested {mod.GameName}. "+
+            (watching?"Waiting for the game process.":"No unique library installation was available for playtime.")};
     }
 
     public static bool IsGamePidAliveFast(int pid) =>

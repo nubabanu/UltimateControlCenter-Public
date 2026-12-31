@@ -19,7 +19,7 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
         string suffix=Path.GetFileNameWithoutExtension(sub)[stem.Length..];
         // Never allow an episode number, second disc or longer edition name as a language suffix.
         return suffix.Length==0 || Regex.IsMatch(suffix,
-            @"^[. _-](?:[a-z]{2,3}(?:-[a-z]{2,4})?|german|english|turkish|deutsch|extracted)(?:[. _-](?:sdh|cc|hi|full|normal|default))?$",
+            @"^[. _-](?:[a-z]{2,3}(?:-[a-z]{2,4})?|german|english|turkish|deutsch|extracted|whisper)(?:[. _-](?:sdh|cc|hi|full|normal|default))?$",
             RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     }
 
@@ -67,6 +67,9 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
             bool prior=File.Exists(first);
             if (prior && !MatchesReceipt(path,first,receipt))
                 return new {ok=false,message="A previous alignment backup cannot be verified against this file. Review both files before editing."};
+            // Recover an interrupted previous save before staging another version.
+            if (prior && !MatchesPair(path,first,receipt))
+                File.Move(receipt+".pending",receipt,true);
             string latest=prior ? first+"."+Guid.NewGuid().ToString("N") : first;
             string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
             string pending=temp+".sha256";
@@ -78,11 +81,11 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
                 File.WriteAllText(pending,after+" "+Fingerprint(prior?first:path));
                 if (!RegularSrt(path) || plan.Stamp!=CinemaAndSystemService.SidecarStamp(video,path))
                     return new {ok=false,message="The film or subtitle changed while saving. Review the current file."};
-                File.Replace(temp,path,latest);
+                ReplaceWithPendingReceipt(temp,path,latest,pending,receipt);
                 try
                 {
                     if (Fingerprint(path)!=after) throw new IOException("Subtitle readback differs from the preview.");
-                    File.Move(pending,receipt,true);
+                    File.Move(receipt+".pending",receipt,true);
                 }
                 catch
                 {
@@ -100,7 +103,18 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
         }
     }
 
+    // Stage both expected hashes at a deterministic path before changing the subtitle.
+    // A restart on either side of Replace leaves one verifiable receipt.
+    internal static void ReplaceWithPendingReceipt(string temp,string path,string latest,string pending,string receipt)
+    {
+        File.Move(pending,receipt+".pending",true);
+        File.Replace(temp,path,latest);
+    }
+
     private static bool MatchesReceipt(string path,string backup,string receipt) =>
+        MatchesPair(path,backup,receipt) || MatchesPair(path,backup,receipt+".pending");
+
+    private static bool MatchesPair(string path,string backup,string receipt) =>
         OrdinaryFile(backup) && OrdinaryFile(receipt) && new FileInfo(backup).Length is >0 and <=8388608 &&
         new FileInfo(receipt).Length <256 && File.ReadAllText(receipt)==Fingerprint(path)+" "+Fingerprint(backup);
 
@@ -116,7 +130,8 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
             string preserved=backup+"."+Guid.NewGuid().ToString("N");
             File.Replace(backup,subPath,preserved);
             if (Fingerprint(subPath)!=original) return new {ok=false,message="Restore readback failed. Both versions were retained for inspection."};
-            try {File.Delete(receipt);} catch(IOException) { /* Superseded receipt. */ }
+            foreach(string record in new[] {receipt,receipt+".pending"})
+                try {File.Delete(record);} catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { /* Superseded receipt. */ }
             _cinema?.InvalidateFilmsCache();
             return new {ok=true,subPath,message=$"Restored and verified the original {Path.GetFileName(subPath)}."};
         }

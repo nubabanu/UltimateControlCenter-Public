@@ -193,7 +193,8 @@ public static class FriendsPartyEndpoints
             var res = svc.UpdatePartyNetworkConfig(p2pPort, lanAuto);
             return Results.Json(new
             {
-                ok = true,
+                ok = res.ok,
+                message = res.message,
                 networkConfig = res,
                 dashboard = svc.GetDashboardSnapshot()
             });

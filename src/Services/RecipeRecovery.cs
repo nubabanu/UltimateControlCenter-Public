@@ -81,7 +81,7 @@ public sealed partial class AutoOptimizerAndNotificationsService
                         snapshot.ExpectedGpu=gpu;
                     if(snapshot.ExpectedGpu=="" && snapshot.ExpectedScreen=="")state.Pending=null;
                     snapshot.Review=snapshot.ExpectedPlayer=="";
-                    snapshot.Note=snapshot.Review?"A precise executable was unavailable. Review manually.":"Waiting for the exact player or game.";
+                    snapshot.Note=snapshot.HasSeenProcessAlive?"Tracking the confirmed process.":snapshot.Review?"A precise executable was unavailable. Review manually.":"Waiting for the exact player or game.";
                     SaveSessionRestoreStateLocked();
                 }
             });
@@ -196,6 +196,29 @@ public sealed partial class AutoOptimizerAndNotificationsService
         return new {ok=done,message=text,state=GetSessionRestoreStatus()};
     }
 
+    private GameImage? _recipeAudioOwner;
+
+    private void ConfirmRecipeProcess(GameImage image, string gameId, bool sharedAudio)
+    {
+        lock (_restoreLock)
+        {
+            if (sharedAudio)
+            {
+                _recipeAudioOwner = image;
+                NativeAutomationWatchersService.IsAutoTuneGameSessionActiveStatic = true;
+            }
+            var p = LoadSessionRestoreStateLocked().Pending;
+            if (p == null || p.Domain != "game" || p.ItemId != gameId || p.StartedBy != _runId || p.ExpectedPlayer.Length == 0
+                || !CinemaAndSystemService.SameAbsoluteFile(image.Path,p.ExpectedPlayer)
+                || image.StartedUtc < p.LaunchedUtc) return;
+            p.HasSeenProcessAlive = true;
+            p.PlayerPid = image.Pid;
+            p.PlayerStart = image.StartedUtc.Ticks;
+            p.FirstObservedExitUtc = null;
+            SaveSessionRestoreStateLocked();
+        }
+    }
+
     private static bool ObserveExactProcess(AutoTunePreSessionSnapshot p)
     {
         if(p.HasSeenProcessAlive)
@@ -243,7 +266,9 @@ public sealed partial class AutoOptimizerAndNotificationsService
                     {
                         var state=LoadSessionRestoreStateLocked();
                         p=state.Pending;
-                        NativeAutomationWatchersService.IsAutoTuneGameSessionActiveStatic=false;
+                        if (_recipeAudioOwner is {} owner && GameStart.Find(owner.Path,default,owner.Pid,owner.StartedUtc)==null)
+                            _recipeAudioOwner=null;
+                        NativeAutomationWatchersService.IsAutoTuneGameSessionActiveStatic=_recipeAudioOwner!=null;
                         if(!state.AutoRestoreOnExit || p==null || !OwnsSession(p,_runId))continue;
                         if(ObserveExactProcess(p))
                         {

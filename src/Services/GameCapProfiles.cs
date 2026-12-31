@@ -66,7 +66,7 @@ internal static class GameCapProfiles
         (!string.Equals(change["created"]?.ToString(),"true",StringComparison.OrdinalIgnoreCase) || row.Count==5 &&
             row["game"]?.ToString()==change["title"]?.ToString() && row["why"]?.ToString()=="Configured in UCC");
 
-    internal static void Edit(string path,string file,string title,string revision,Numbers? next)
+    internal static string Edit(string path,string file,string title,string revision,Numbers? next)
     {
         string target=GameStart.Target(file);
         if(target.Length==0 || next is {Valid:false})throw new InvalidDataException("Choose a valid game and FPS limits from 0 to 1000.");
@@ -106,14 +106,16 @@ internal static class GameCapProfiles
                 if(!created && before is not JsonObject)throw new InvalidDataException("Existing profile limits have an unknown format.");
                 var limits=(before?.DeepClone() as JsonObject)??new JsonObject();
                 foreach(var field in next.ToJson())limits[field.Key]=field.Value?.DeepClone();
-                if(JsonNode.DeepEquals(limits,before))return;
+                if(JsonNode.DeepEquals(limits,before))return revision;
                 row["uccLastEdit"]=new JsonObject{["before"]=before?.DeepClone(),["after"]=limits.DeepClone(),["created"]=created,["title"]=title};
                 row["limits"]=limits;
             }
             if(Stamp(path)!=revision)throw new InvalidOperationException("Another process changed this cap table. Refresh first.");
             AtomicJsonStore.WriteJson(path,root,UccJson.Web);
-            if(!JsonNode.DeepEquals(root,JsonNode.Parse(File.ReadAllText(path))))
+            var saved=File.ReadAllBytes(path);
+            if(!JsonNode.DeepEquals(root,JsonNode.Parse(saved)))
                 throw new IOException("The saved limits were not verified. Check the cap table before continuing.");
+            return Convert.ToHexString(SHA256.HashData(saved));
         }
     }
 

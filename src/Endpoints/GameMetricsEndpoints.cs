@@ -40,6 +40,9 @@ public static class GameMetricsEndpoints
             return Results.Json(svc.ArchivePreFixBaseline(exe));
         });
 
+        app.MapPost("/api/overlay/fixes/rtss-review", (JsonElement body, GamesCoopAndOverlaysService games) =>
+            Results.Json(games.PreviewGameCap(body.ValueKind==JsonValueKind.Object && body.TryGetProperty("exeName",out var exe)?exe.ToString():"")));
+
         app.MapPost("/api/overlay/game-stats/quick-fix", async (JsonElement body, GameAutoDiagnosticsService diag, GameMetricsOverlayService svc) =>
         {
             string exe = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("exeName", out var e) ? (e.GetString() ?? "").Trim() : "";
@@ -52,12 +55,17 @@ public static class GameMetricsEndpoints
             {
                 exeName = exe,
                 gameName,
+                review=body.TryGetProperty("review",out var review)?review:JsonSerializer.SerializeToElement(new {}),
                 fixId = "quick_rtss_vrr_cap",
                 title = $"Lock Display-Aware RTSS VRR Cap (230 / 460 / 116 FPS) for {gameName}",
                 actionType = "setRtssCap",
                 @params = new { exeName = exe, cap240 = 230, cap480 = 460, cap120 = 116 }
             });
             var fixRes = await diag.ApplyFixAsync(fixPayload);
+            var status=JsonSerializer.SerializeToElement(fixRes);
+            if(!status.TryGetProperty("ok",out var success) || success.ValueKind!=JsonValueKind.True ||
+               status.TryGetProperty("changed",out var changed) && changed.ValueKind==JsonValueKind.False)
+                return Results.Json(fixRes);
             object? archRes = archiveBaseline ? svc.ArchivePreFixBaseline(exe) : null;
             return Results.Json(new
             {
@@ -65,7 +73,9 @@ public static class GameMetricsEndpoints
                 exeName = exe,
                 fixResult = fixRes,
                 archiveResult = archRes,
-                message = $"Applied display-aware RTSS VRR cap (230 / 460 / 116 FPS) for {gameName} and archived pre-fix baseline — launch {gameName} anytime to record your post-fix score!"
+                message = status.GetProperty("message").ToString()+
+                    (archiveBaseline && archRes!=null && JsonSerializer.SerializeToElement(archRes).TryGetProperty("ok",out var archived) &&
+                     archived.ValueKind==JsonValueKind.True?" Baseline archived.":archiveBaseline?" Baseline archival was not confirmed.":"")
             });
         });
 

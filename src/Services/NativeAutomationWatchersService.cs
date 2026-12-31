@@ -271,6 +271,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         string m = (mode ?? "").Trim().ToLowerInvariant();
         lock (inst._cfgLock)
         {
+            if (inst._watcherRecovery != null) return;
             if (!inst._config.EqCinema.LockMaxPerformancePowerPlan) return;
             if (m is "balanced" or "powersaver")
             {
@@ -295,6 +296,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         if (m is not ("quiet" or "stock")) return;
         lock (inst._cfgLock)
         {
+            if (inst._watcherRecovery != null) return;
             if (!inst._config.EqCinema.LockGpuTuned24x7) return;
             inst._config.EqCinema.LockGpuTuned24x7 = false;
             IsGpuTuned24x7LockedStatic = false;
@@ -307,6 +309,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             string wheelMode = string.IsNullOrWhiteSpace(incoming.WheelTargetMode)
                 ? (incoming.SyncVolumeWheelAcrossActiveOutputs ? "SyncedActiveOutputs" : "DefaultMainOnly")
                 : incoming.WheelTargetMode;
@@ -569,6 +572,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private volatile bool _autoPowerPlanActive;
     private volatile bool _autoAudioCompat16Active;
     private string _lastSyncedRtssDisplayMode = "";
+    private long _rtssRetryAt;
+    private volatile bool _rtssPolicyPending;
     private int _indexedLibraryExesCount;
 
     internal static object SessionPolicyState()
@@ -732,6 +737,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
             }
             lock (inst._cfgLock)
             {
+                if (inst._watcherRecovery != null) return;
                 if (inst._config.Controller.AutoSuspendDs4ForNativeDualSense != enable)
                 {
                     inst._config.Controller.AutoSuspendDs4ForNativeDualSense = enable;
@@ -1829,6 +1835,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         string trimmed = mouseChord.Trim();
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.Controller.MouseChord = trimmed;
             _config.Controller.MouseModeEnabled = !trimmed.Equals("Disabled", StringComparison.OrdinalIgnoreCase);
             _customMouseChord = trimmed;
@@ -1840,6 +1847,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.EqCinema.Enabled = enabled;
             SaveConfigInternal(_config);
         }
@@ -1849,6 +1857,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.Controller.Enabled = enabled;
             SaveConfigInternal(_config);
         }
@@ -1858,6 +1867,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.Oled.Enabled = oledEnabled;
             _config.EqCinema.Enabled = autoPilotEnabled;
             _config.Controller.Enabled = controllerEnabled;
@@ -2148,6 +2158,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         int prevGen = Volatile.Read(ref _hotkeySyncGen);
         lock (_cfgLock)
         {
+            if (_watcherRecovery != null) return new { ok=false, message=WatcherBlocked };
             _config.Shortcuts = incoming ?? new List<GlobalShortcutBinding>();
             _config = NormalizeConfig(_config);
             SaveConfigInternal(_config);
@@ -2208,6 +2219,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         bool new480 = false;
         lock (_cfgLock)
         {
+            if (_watcherRecovery != null) return new { ok=false, message=WatcherBlocked };
             if (sec is "all" or "oled")
             {
                 _config.Oled = def.Oled;
@@ -2593,10 +2605,16 @@ public sealed class NativeAutomationWatchersService : IDisposable
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+    private const string WatcherBlocked = "Recover the watcher settings under Automations before making changes.";
+    private void EnsureWatcherWritable()
+    {
+        if (_watcherRecovery != null) throw new InvalidOperationException(WatcherBlocked);
+    }
+
     private void SaveConfigInternal(WatchersConfig cfg)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-        if(_watcherRecovery!=null)return;
+        EnsureWatcherWritable();
         AtomicJsonStore.WriteText(ConfigPath,JsonSerializer.Serialize(cfg,JsonOpts));
     }
 
@@ -2714,7 +2732,12 @@ public sealed class NativeAutomationWatchersService : IDisposable
                         || !string.Equals(prevRtssDisabledMode, norm.EqCinema.RtssWhenDisabledMode, StringComparison.OrdinalIgnoreCase);
         // Only the watcher owns RTSS writes. Release any per-game
         // change there before a global policy can take effect.
-        if (rtssChanged) _lastSyncedRtssDisplayMode = "";
+        if (rtssChanged)
+        {
+            _lastSyncedRtssDisplayMode = "";
+            _rtssRetryAt = 0;
+            _rtssPolicyPending = norm.EqCinema.AutoRtssDisplaySync || ResolveEffectiveRtssModeToken(norm.EqCinema) != "";
+        }
 
         _runner.Log("Watchers", "Updated native automation watcher settings live (zero restart needed)");
         return new { ok = true, message = "Watcher settings saved and applied live!", config = GetConfigSnapshot() };
@@ -2746,6 +2769,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         var fresh = NormalizeConfig(WatcherDefaultsKeepingSignIn(cur));
         lock (_cfgLock)
         {
+            if (_watcherRecovery != null) return new { ok=false, message=WatcherBlocked };
             _config = fresh;
             IsGpuTuned24x7LockedStatic = fresh.EqCinema.LockGpuTuned24x7;
             _customMouseChord = fresh.Controller.MouseChord;
@@ -2762,6 +2786,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.EqCinema.AutoGenreEq = enabled;
             SaveConfigInternal(_config);
         }
@@ -2771,6 +2796,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.EqCinema.AutoEsports480Hz = enabled;
             SaveConfigInternal(_config);
         }
@@ -2781,6 +2807,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         lock (_cfgLock)
         {
+            EnsureWatcherWritable();
             _config.Oled.Enabled = enabled;
             if (desktopIdleSeconds.HasValue)
                 _config.Oled.DesktopIdleSeconds = Math.Clamp(desktopIdleSeconds.Value, 30, 3600);
@@ -2976,6 +3003,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
 
     public async Task<object> SetModeAsync(bool useNative)
     {
+        lock (_cfgLock)
+            if (_watcherRecovery != null) return new { ok=false, message=WatcherBlocked };
         if (_headlessOrIsolated)
         {
             lock (_cfgLock)
@@ -3922,7 +3951,7 @@ Write-Output 'LEGACY_ENABLED'
                     }
 
                     // A5) Display-Aware RTSS Per-Game & Global VRR Cap Auto-Sync (Auto VRR | Uncapped Safe/All | Custom FPS | PassiveWait=0)
-                    if (cfg.AutoRtssDisplaySync && !_headlessOrIsolated &&
+                    if ((cfg.AutoRtssDisplaySync || _rtssPolicyPending) && Environment.TickCount64 >= _rtssRetryAt && !_headlessOrIsolated &&
                         HardwareAndTvService.DisplayHealth(HardwareAndTvService.PrimaryHz(), HardwareAndTvService.DisplayDrivers())=="ready")
                     {
                         string dispTok = DetectActiveRtssDisplayToken();
@@ -3933,7 +3962,7 @@ Write-Output 'LEGACY_ENABLED'
                             _lastSyncedRtssDisplayMode = effTok;
                             if (IsRecognizedRtssModeToken(effTok))
                             {
-                                bool shouldSync = !string.IsNullOrEmpty(prevTok);
+                                bool shouldSync = _rtssPolicyPending || !string.IsNullOrEmpty(prevTok);
                                 if (!shouldSync)
                                 {
                                     var rtssSnap = InspectRtssVrrState(cfg);
@@ -3945,9 +3974,15 @@ Write-Output 'LEGACY_ENABLED'
                                     sessionLease.Release();
                                     bool synced=!File.Exists(SessionCapRecovery.Journal) &&
                                         TrySyncUserWritableRtssProfilesDirect(effTok,includeExclusions:false);
+                                    _rtssPolicyPending = !synced;
+                                    if (!synced)
+                                    {
+                                        _lastSyncedRtssDisplayMode = "";
+                                        _rtssRetryAt = Environment.TickCount64 + 60000;
+                                    }
                                     _runner.Log("RTSS VRR Sync",synced
                                         ? $"Requested {effTok} on writable global and unique game profiles. Existing hook choices preserved."
-                                        : $"Skipped {effTok}. Check cap recovery or RTSS profile write access.");
+                                        : $"Skipped {effTok}. Check cap recovery or use Setup → Repair & Sync for protected RTSS profiles. Retrying in one minute.");
                                 }
                             }
                         }
@@ -4098,6 +4133,7 @@ Write-Output 'LEGACY_ENABLED'
         string ds4Pause = Path.Combine(ProcessRunner.GameToolsDir, "ds4w-pause.flag");
 
         bool ds4Attempted=false;
+        long ds4RetryAt = 0;
         int holdTicks = 0, replayTicks = 0, mouseToggleTicks = 0, quitTicks = 0, voiceTicks = 0, ds4Ticks = 0;
         int lastGuidePad = 0, mousePad = 0;
         bool mouseMode = false;
@@ -4135,12 +4171,11 @@ Write-Output 'LEGACY_ENABLED'
                         bool resumedAfterNative = _ds4ResumePendingAfterNativeGame;
                         bool shouldWake = resumedAfterNative || (cfg.AutoStartDs4Windows && connected && !ds4Attempted);
                         string ds4Exe = shouldWake ? UniversalPeripheralEngineService.ResolveDs4WindowsExe() : "";
-                        if (shouldWake && !string.IsNullOrWhiteSpace(ds4Exe) && File.Exists(ds4Exe))
+                        if (shouldWake && Environment.TickCount64 >= ds4RetryAt && !string.IsNullOrWhiteSpace(ds4Exe) && File.Exists(ds4Exe))
                         {
                             try
                             {
-                                ds4Attempted=true;
-                                _ds4ResumePendingAfterNativeGame=false;
+                                ds4RetryAt = Environment.TickCount64 + 30000;
                                 using var sc = new System.ServiceProcess.ServiceController("ViGEmBus");
                                 _ = sc.Status;
                                 using var launched=Process.Start(new ProcessStartInfo
@@ -4150,6 +4185,11 @@ Write-Output 'LEGACY_ENABLED'
                                     WorkingDirectory = Path.GetDirectoryName(ds4Exe) ?? ProcessRunner.GameToolsDir,
                                     UseShellExecute = false
                                 });
+                                if (launched != null && !launched.HasExited)
+                                {
+                                    ds4Attempted=true;
+                                    _ds4ResumePendingAfterNativeGame=false;
+                                }
                                 _lastChordAction=launched==null?"DS4Windows launch unconfirmed":
                                     $"{(resumedAfterNative?"Resume":"Start")} requested for DS4Windows ({DateTime.Now:HH:mm:ss})";
                             }
@@ -4729,7 +4769,7 @@ Write-Output 'LEGACY_ENABLED'
         [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
         [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);

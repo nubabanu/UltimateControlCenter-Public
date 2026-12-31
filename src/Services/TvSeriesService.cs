@@ -1066,7 +1066,8 @@ public sealed class TvSeriesService
                 s.LastWatchedEp = epCode;
                 s.LastWatchedTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 s.LastWatched = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
-                SaveTrackerLocked();
+                try { SaveTrackerLocked(); }
+                catch (Exception ex) { _runner.Log("TV Series","Playback started, but the episode tracker could not be saved.",ex.Message); }
             }
         }
         if(string.IsNullOrWhiteSpace(subLangOverride))
@@ -1095,7 +1096,7 @@ public sealed class TvSeriesService
 
     public async Task<object> PlaySelectionAsync(string seriesId, string? code, string? audio, string? sub)
     {
-        if (string.IsNullOrWhiteSpace(code)) return await PlayNextEpisodeAsync(seriesId);
+        if (string.IsNullOrWhiteSpace(code)) return await PlayNextEpisodeAsync(seriesId, audio, sub);
         TrackedTvSeries? show;
         lock (_lock) show = _tracked.FirstOrDefault(x => x.Id == seriesId);
         if (show == null || !Directory.Exists(show.LocalFolder))
@@ -1105,7 +1106,7 @@ public sealed class TvSeriesService
         return await PlayEpisodeAsync(seriesId, ep.Code, ep.FilePath, audioLangOverride: audio, subLangOverride: sub);
     }
 
-    public async Task<object> PlayNextEpisodeAsync(string seriesId)
+    public async Task<object> PlayNextEpisodeAsync(string seriesId, string? audio = null, string? sub = null)
     {
         TrackedTvSeries? s;
         lock (_lock) s = _tracked.FirstOrDefault(x => x.Id.Equals(seriesId, StringComparison.OrdinalIgnoreCase));
@@ -1121,7 +1122,7 @@ public sealed class TvSeriesService
         {
             var manEp = eps.FirstOrDefault(e => e.Code.Equals(s.LastWatchedEp, StringComparison.OrdinalIgnoreCase));
             if (manEp != null)
-                return await PlayEpisodeAsync(seriesId, manEp.Code, manEp.FilePath, s.ResumeAt);
+                return await PlayEpisodeAsync(seriesId, manEp.Code, manEp.FilePath, s.ResumeAt, audioLangOverride: audio, subLangOverride: sub);
         }
 
         // 2. Resume most recently played unwatched episode from mpv watch-later / MPC-HC MediaHistory
@@ -1139,11 +1140,11 @@ public sealed class TvSeriesService
             }
         }
         if (resumeEp != null && bestHist != null)
-            return await PlayEpisodeAsync(seriesId, resumeEp.Code, resumeEp.FilePath, bestHist.ResumeFormatted);
+            return await PlayEpisodeAsync(seriesId, resumeEp.Code, resumeEp.FilePath, bestHist.ResumeFormatted, audioLangOverride: audio, subLangOverride: sub);
 
         // 3. Otherwise play the first unwatched episode
         var next = eps.FirstOrDefault(e => !s.WatchedEpisodes.Contains(e.Code)) ?? eps.FirstOrDefault()!;
-        return await PlayEpisodeAsync(seriesId, next.Code, next.FilePath);
+        return await PlayEpisodeAsync(seriesId, next.Code, next.FilePath, audioLangOverride: audio, subLangOverride: sub);
     }
 
     public object GetCoupleDiaryStats(CinemaAndSystemService cinemaSys)

@@ -466,7 +466,8 @@ internal static class Program
         if (!noBootSideEffects && !isolatedTest)
         {
             var svcFlags = userCustom.GetRawStateSnapshot().Services;
-            // Respect persisted BootPinUccToIgpu toggle instead of unconditionally pinning before config loads
+            // An unmarked Windows graphics preference may belong to the user.
+            // Customization offers a separate confirmed reset. Startup never clears it.
             try
             {
                 string exePath = Environment.ProcessPath ?? "";
@@ -959,6 +960,16 @@ builder.Services.AddSingleton<UniversalCleanupService>();
         return app;
     }
 
+    internal static string ProtocolRegistrationState(bool exists,bool protocol,string? command,string? pending,string expected)
+    {
+        if (!exists) return "Missing";
+        if (!string.IsNullOrWhiteSpace(command) && protocol)
+            return string.Equals(command,expected,StringComparison.OrdinalIgnoreCase)
+                ? "This installation" : "Existing handler preserved";
+        return command==null && string.Equals(pending,expected,StringComparison.OrdinalIgnoreCase)
+            ? "Incomplete UCC registration" : "Incomplete handler preserved";
+    }
+
     internal static object UserProtocolStatus(bool registerMissing = false)
     {
         if (PcProfileManager.LocalOnly || PcProfileManager.Current.PortableUsbMode || Environment.ProcessPath is not { } exePath)
@@ -984,27 +995,38 @@ builder.Services.AddSingleton<UniversalCleanupService>();
                 using var registered = Registry.ClassesRoot.OpenSubKey(scheme);
                 using var user = Registry.CurrentUser.OpenSubKey(key);
                 using var existing = (user ?? registered)?.OpenSubKey(@"shell\open\command");
-                if (registered != null || user != null)
-                    status = string.Equals(existing?.GetValue("") as string, expected, StringComparison.OrdinalIgnoreCase)
-                        ? "This installation" : "Existing handler preserved";
-                else if (!registerMissing) status = "Missing";
-                else
+                const string pending = "UccPendingHandler";
+                status=ProtocolRegistrationState(user!=null || registered!=null,
+                    (user ?? registered)?.GetValue("URL Protocol") is string,
+                    existing?.GetValue("") as string,user?.GetValue(pending) as string,expected);
+                if (registerMissing && (status is "Missing" or "Incomplete UCC registration"))
                 {
                     using var root = Registry.CurrentUser.CreateSubKey(key);
-                    if (root.ValueCount != 0 || root.SubKeyCount != 0)
+                    if (status=="Missing")
                     {
-                        rows.Add(new {scheme, status="Existing handler preserved"});
-                        continue;
+                        if (root.ValueCount!=0 || root.SubKeyCount!=0)
+                            throw new IOException("Registration changed. Check again.");
+                        // Keep a resumable marker until the command passes readback.
+                        root.SetValue(pending,expected,RegistryValueKind.String);
                     }
+                    using var icon = root.CreateSubKey("DefaultIcon");
+                    using var cmd = root.CreateSubKey(@"shell\open\command");
+                    string expectedIcon=$"\"{exePath}\",0";
+                    if (!string.Equals(root.GetValue(pending) as string,expected,StringComparison.OrdinalIgnoreCase) ||
+                        root.GetValue("") is object currentDesc && !Equals(currentDesc,desc) ||
+                        icon.GetValue("") is object currentIcon && !Equals(currentIcon,expectedIcon) ||
+                        cmd.GetValue("")!=null || cmd.GetValue("DelegateExecute")!=null)
+                        throw new IOException("Registration changed. No handler replaced.");
                     root.SetValue("", desc, RegistryValueKind.String);
                     root.SetValue("URL Protocol", "", RegistryValueKind.String);
-                    using var icon = root.CreateSubKey("DefaultIcon");
-                    icon.SetValue("", $"\"{exePath}\",0", RegistryValueKind.String);
-                    using var cmd = root.CreateSubKey(@"shell\open\command");
-                    cmd.SetValue("", expected, RegistryValueKind.String);
-                    if (cmd.GetValue("") as string != expected) throw new IOException("Registration was not verified.");
+                    icon.SetValue("",expectedIcon,RegistryValueKind.String);
+                    cmd.SetValue("",expected,RegistryValueKind.String);
+                    if (cmd.GetValue("") as string!=expected || root.GetValue("URL Protocol") is not string)
+                        throw new IOException("Registration was not verified.");
+                    root.DeleteValue(pending,throwOnMissingValue:false);
                     status = "This installation";
                 }
+                if (status is "Incomplete UCC registration" or "Incomplete handler preserved") ok=false;
             }
             catch { status = "Could not verify"; ok=false; }
             rows.Add(new {scheme, status});

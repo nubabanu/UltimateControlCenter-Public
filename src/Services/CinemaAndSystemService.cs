@@ -2789,6 +2789,8 @@ end)
         if(EmptyMediaHeader(videoFile))
             return new {ok=false,message="Empty media header. Check download progress or restore a verified copy. No files were changed."};
 
+        if (!PcProfileManager.LocalOnly && HardwareAndTvService.PlaybackDriverFault(HardwareAndTvService.DisplayDrivers(true)) is {} fault)
+            return new {ok=false,message=fault};
         // Resolve resume timestamp BEFORE updating state (hash normalized real videoFile path!)
         var playState = LoadCinemaUserState();
         string normVideoPath = NormalizeCatalogJunctionPath(videoFile);
@@ -2936,9 +2938,9 @@ end)
 
             string scriptArg = File.Exists(luaPath) ? $" --script=\"{luaPath}\" --script-opts=ucc_out=\"{telDir}\"{extAudioOpt}{secSubOpt}" : "";
             string presentation=PresentationOptions(policy,native4KShaderOverride.Contains("ArtCNN",StringComparison.Ordinal));
-            string actualScaling=policy.Scaling=="player"?"player":native4KShaderOverride.Contains("ArtCNN",StringComparison.Ordinal)?"ArtCNN":
+            string actualScaling=policy.Presentation=="software"?"CPU compatibility · bilinear":policy.Scaling=="player"?"player":native4KShaderOverride.Contains("ArtCNN",StringComparison.Ordinal)?"ArtCNN":
                 native4KShaderOverride.Contains("FSRCNNX",StringComparison.Ordinal)?"FSRCNNX":native4KShaderOverride.Contains("ewa_lanczos",StringComparison.Ordinal)?"EWA Lanczos":"native";
-            string mpvArgs = $"--{{ \"{videoFile}\"{inputArgs} --}} --reset-on-next-file=vf,af --fullscreen {presentation} --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --watch-later-options=start --resume-playback=no --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
+            string mpvArgs = $"{presentation} --{{ \"{videoFile}\"{inputArgs} --}} --reset-on-next-file=vf,af --fullscreen --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --watch-later-options=start --resume-playback=no --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
             if(scene!=null)mpvArgs+=" --pause=yes --ao=wasapi";
             using var process=Process.Start(new ProcessStartInfo(mpvExe,mpvArgs) {
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(mpvExe)!
@@ -3142,8 +3144,8 @@ end)
                 }
             }
 
-            cachedReferenceOnsetsMs = await UniversalSubtitleMatchAndSyncEngine.DetectDistributedVideoSpeechOnsetsFastAsync(_runner, videoFile, durationSec);
-            cachedReferenceSource = "distributed_5win_vad";
+            cachedReferenceOnsetsMs = [];
+            cachedReferenceSource = "no-embedded-reference";
             return (cachedReferenceOnsetsMs, cachedReferenceSource);
         }
 
@@ -3164,8 +3166,8 @@ end)
             var sync = new LinearSyncSolution(1.0, 0, isExactMovieHash ? "exact_moviehash" : "insufficient-reference", 0, 0, false);
             if (!isExactMovieHash && durationSec >= 180 && cues.Count >= 10)
             {
-                var (refOnsets, referenceKind) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: embeddedSubStreams > 0);
-                if (referenceKind!="distributed_5win_vad" && refOnsets.Count >= 36)
+                var (refOnsets, _) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: embeddedSubStreams > 0);
+                if (refOnsets.Count >= 36)
                 {
                     var measuredFit = CinemaTiming.MeasureWithCoverage(cues.Select(x=>x.StartMs), refOnsets,durationSec);
                     sync = new LinearSyncSolution(measuredFit.Reliable ? measuredFit.Speed : 1,
@@ -4250,6 +4252,9 @@ end)
 
                 if (File.Exists(sPath))
                 {
+                    string output = Path.ChangeExtension(sPath, ".srt");
+                    bool replace = string.Equals(output,sPath,StringComparison.OrdinalIgnoreCase);
+                    if (!replace && File.Exists(output)) throw new IOException("An existing SRT was preserved. Review the matching subtitles first.");
                     string raw = DecodeSubtitleBytesSmart(await File.ReadAllBytesAsync(sPath), l2);
                     var (cleanNorm, _, fmt) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw, fps);
                     var normCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(cleanNorm);
@@ -4257,10 +4262,10 @@ end)
 
                     if(verdict.IsValidForSave && verdict.IssueCode=="healthy")
                     {
-                        bool edited=raw!=cleanNorm || fmt!="srt";
-                        if(edited) await StoreSubtitleAsync(sPath,cleanNorm,true);
+                        bool edited=!replace || raw!=cleanNorm || fmt!="srt";
+                        if(edited) await StoreSubtitleAsync(output,cleanNorm,replace);
                         if(edited)healedCount++;
-                        results.Add(new {file=Path.GetFileName(sPath),ok=true,action=edited?"cleaned-and-normalized":"already-readable",cueCount=normCues.Count});
+                        results.Add(new {file=Path.GetFileName(output),ok=true,action=edited?"cleaned-and-normalized":"already-readable",cueCount=normCues.Count});
                         continue;
                     }
                     if(verdict.IssueCode=="fps_speed_drift")
@@ -4280,9 +4285,9 @@ end)
                         var checkedFile=UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(after,adjusted,durSec,isSilentOrShort);
                         if(!checkedFile.IsValidForSave || after.Count!=normCues.Count)
                             throw new InvalidDataException("Adjustment failed verification. Original subtitles retained.");
-                        await StoreSubtitleAsync(sPath,adjusted,true);
+                        await StoreSubtitleAsync(output,adjusted,replace);
                         healedCount++;
-                        results.Add(new{file=Path.GetFileName(sPath),ok=true,action="measured-and-adjusted",fit.DelayMs,fit.Speed,fit.After});
+                        results.Add(new{file=Path.GetFileName(output),ok=true,action="measured-and-adjusted",fit.DelayMs,fit.Speed,fit.After});
                         continue;
                     }
                 }
@@ -4295,7 +4300,7 @@ end)
                 {
                     string savedPath = (string)patchRes.savedPath;
                     // If old broken subtitle had a non-standard filename (e.g. Movie.srt instead of Movie.de.srt), update/remove stale duplicate so mpv loads the healed one!
-                    if (!string.IsNullOrEmpty(sPath) && File.Exists(sPath) && !string.Equals(Path.GetFullPath(sPath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrEmpty(sPath) && Path.GetExtension(sPath).Equals(".srt",StringComparison.OrdinalIgnoreCase) && File.Exists(sPath) && !string.Equals(Path.GetFullPath(sPath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
                     {
                         await StoreSubtitleAsync(sPath,await File.ReadAllTextAsync(savedPath),true);
                     }
@@ -4599,7 +4604,7 @@ end)
         string activeVisualProfile = File.Exists(curProfileFile) ? File.ReadAllText(curProfileFile).Trim() : "Auto";
 
         string spStyle = (mpc?.GetValue("SPDefaultStyle") as string)
-            ?? "20;20;20;20;2;0;2.000000;2.000000;3.000000;3.000000;0xc8c8c8;0x00ffff;0x000000;0x000000;0x00;0x00;0x00;0x80;1;Calibri;18.000000;100.000000;100.000000;0.000000;700;0;0;0;0;0.000000;0.000000;0.000000;0.000000;2";
+            ?? DefaultMpcSubtitleStyle;
         var parts = spStyle.Split(';');
         string bgr = parts.Length > 10 ? parts[10].Replace("0x", "").PadLeft(6, '0') : "c8c8c8";
         string rgbHex = bgr.Length == 6 ? $"#{bgr.Substring(4, 2)}{bgr.Substring(2, 2)}{bgr.Substring(0, 2)}".ToUpperInvariant() : "#C8C8C8";

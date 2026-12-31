@@ -533,15 +533,24 @@ public sealed class GameAutoDiagnosticsService
                     int cap240 = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("cap240", out var c1) ? c1.GetInt32() : 230;
                     int cap480 = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("cap480", out var c2) ? c2.GetInt32() : 460;
                     int cap120 = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("cap120", out var c3) ? c3.GetInt32() : 116;
-                    var oldCap = ReadExistingRtssCap(targetExe);
-                    if (oldCap != null) prev["rtssOld"] = oldCap;
-                    else prev["rtssExisted"] = "false";
-                    prev["rtssExe"] = targetExe;
-
-                    var payloadJson = JsonSerializer.SerializeToElement(new { gameName, exeName = targetExe, cap240, cap480, cap120 });
-                    var rObj = await _gamesCoop.ExecuteGameActionAsync("setRtssCaps", payloadJson);
-                    message = $"Saved RTSS caps for {targetExe}: {cap240}/{cap480}/{cap120} FPS (Undoable).";
-                    _runner.Log("Fix Finder", message, JsonSerializer.Serialize(rObj));
+                    if(!body.TryGetProperty("review",out var review) || review.ValueKind!=JsonValueKind.Object ||
+                       !review.TryGetProperty("reviewed",out var consent) || consent.ValueKind!=JsonValueKind.True)
+                        return new {ok=false,message="Review the game installation and limits before saving."};
+                    string Field(string k)=>review.TryGetProperty(k,out var v)?v.ToString():"";
+                    string id=Field("id"), path=Field("exe"), revision=Field("rtssTableStamp");
+                    if(!string.Equals(Path.GetFileName(path),targetExe,StringComparison.OrdinalIgnoreCase) ||
+                       !targetExe.Equals(exe,StringComparison.OrdinalIgnoreCase))
+                        return new {ok=false,message="The selected game changed. Review the installation again."};
+                    var payloadJson=JsonSerializer.SerializeToElement(new {id,exe=path,rtssTableStamp=revision,reviewed=true,cap240,cap480,cap120});
+                    var response=await _gamesCoop.ExecuteGameActionAsync("setRtssCaps",payloadJson);
+                    var result=JsonSerializer.SerializeToElement(response);
+                    if(!result.TryGetProperty("ok",out var saved) || saved.ValueKind!=JsonValueKind.True ||
+                       !result.TryGetProperty("changed",out var changed) || changed.ValueKind!=JsonValueKind.True)return response;
+                    prev["rtssId"]=id;
+                    prev["rtssPath"]=path;
+                    prev["rtssStamp"]=result.GetProperty("rtssTableStamp").ToString();
+                    message=result.GetProperty("message").ToString();
+                    trackVerify=false;
                     break;
                 }
                 case "applyOptimalOsPreset":
@@ -667,10 +676,15 @@ public sealed class GameAutoDiagnosticsService
                 }
                 case "setRtssCap":
                 {
-                    string targetExe = entry.PreviousState.TryGetValue("rtssExe", out var te) ? te : entry.ExeName;
-                    string? oldJson = entry.PreviousState.TryGetValue("rtssOld", out var oj) ? oj : null;
-                    RestoreRtssCap(targetExe, oldJson);
-                    msg = oldJson != null ? $"Restored previous RTSS cap for {targetExe}." : $"Removed added RTSS cap for {targetExe}.";
+                    if(!entry.PreviousState.TryGetValue("rtssId",out var id) ||
+                       !entry.PreviousState.TryGetValue("rtssPath",out var path) ||
+                       !entry.PreviousState.TryGetValue("rtssStamp",out var revision))
+                        return new {ok=false,message="This legacy change has no verified installation. Review the template in Game Studio."};
+                    var undo=JsonSerializer.SerializeToElement(new {id,exe=path,reviewed=true,rtssTableStamp=revision});
+                    var result=await _gamesCoop.ExecuteGameActionAsync("undoRtssCaps",undo);
+                    var restored=JsonSerializer.SerializeToElement(result);
+                    if(!restored.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True)return result;
+                    msg=restored.GetProperty("message").ToString();
                     break;
                 }
                 case "applyOptimalOsPreset":

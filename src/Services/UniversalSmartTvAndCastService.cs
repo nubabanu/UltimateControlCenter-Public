@@ -1029,12 +1029,20 @@ public sealed class UniversalSmartTvAndCastService : IDisposable
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             return new { ok = false, message = $"Media file not found on disk: {filePath}" };
 
-        if (_lanApp == null)
+        object? issued = null;
+        bool started = await _lanGate.ChangeAsync(async () =>
         {
-            if (!await _lanGate.ChangeAsync(()=>_lanApp==null?StartLanStreamServerAsync():Task.FromResult(true)))
-                return new { ok = false, message = $"Could not start local LAN Media Server: {_lanError}" };
-        }
+            if (_lanApp == null && !await StartLanStreamServerAsync()) return false;
+            issued = await IssueCastAsync(filePath, title, mediaKind, tvId);
+            return true;
+        });
+        if (!started || issued == null)
+            return new { ok=false, message=$"The LAN media server is unavailable. {_lanError}" };
+        return issued;
+    }
 
+    private async Task<object> IssueCastAsync(string filePath, string? title, string? mediaKind, string? tvId)
+    {
         string cleanTitle = string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(filePath) : title.Trim();
         string kind = string.IsNullOrWhiteSpace(mediaKind) ? InferMediaKind(filePath) : mediaKind.Trim().ToLowerInvariant();
         string token = MintMediaToken(filePath, cleanTitle, kind);

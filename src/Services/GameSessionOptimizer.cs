@@ -179,6 +179,11 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     private AvScreen? _screen;
     private bool _speed,_priority;
     private int _cap,_observed;
+    private AvSessionReading? _expected;
+    internal static AvSessionReading Recheck(AvSessionReading expected,bool high,bool priorityOk,bool capOk) =>
+        expected with {AtUtc=DateTime.UtcNow,Power=high?expected.Power:"not-verified",
+            Priority=priorityOk?expected.Priority:"changed",Pace=capOk?expected.Pace:"unverified-cap",
+            ObservedCap=capOk?expected.ObservedCap:0};
     private long _retryAfter;
     private bool _restored=SessionCapRecovery.Recover();
     private void TryRecover()
@@ -217,13 +222,12 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan && _screen==display && _settings==settings &&
                (_retryAfter==0 || Environment.TickCount64<_retryAfter))
             {
-                if(GameSessionOptimizer.Last is {State:"foreground"} last && last.Pid==pid && last.Key==_key)
+                if(_expected is {State:"foreground"} last && last.Pid==pid && last.Key==_key)
                 {
                     bool high=ReadPower(_process,out var live) && (live.ControlMask&Speed)!=0 && (live.StateMask&Speed)==0;
                     bool priorityOk=_process.PriorityClass.ToString()==last.ActualPriority;
                     bool capOk=_observed<=0 || GameCapProfiles.Active(file,pid,_observed);
-                    GameSessionOptimizer.Last=last with {AtUtc=DateTime.UtcNow,Power=high?last.Power:"not-verified",
-                        Priority=priorityOk?last.Priority:"changed",Pace=capOk?last.Pace:"unverified-cap",ObservedCap=capOk?_observed:0};
+                    GameSessionOptimizer.Last=Recheck(last,high,priorityOk,capOk);
                 }
                 return;
             }
@@ -282,10 +286,12 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                 ActiveProcessSnapshotService.IsProcessRunning("RTSS") &&
                 GameMetricsOverlayService.TryGetRtssFramerateLimitDirect(Path.GetFileName(file),out int present) &&
                 present is >0 and <=1000)_observed=present;
+            string intendedPace=pace=="unverified-cap" && _cap>0?"verified-cap-"+_cap:pace;
             if(_observed>0 && !GameCapProfiles.Active(file,pid,_observed))pace="unverified-cap";
             if(pace is "no-eligible-profile" or "pending-cap-recovery" or "shared-or-unknown-profile")_retryAfter=Environment.TickCount64+15000;
-            GameSessionOptimizer.Last=new(_key,"foreground",pid,_display,power,priority,pace,DateTime.UtcNow,settings,display,
-                pace=="unverified-cap"?0:_observed,process.StartTime.ToUniversalTime(),process.PriorityClass.ToString());
+            _expected=new(_key,"foreground",pid,_display,_speed?"verified-high":power,priority,intendedPace,DateTime.UtcNow,settings,display,
+                _observed,process.StartTime.ToUniversalTime(),process.PriorityClass.ToString());
+            GameSessionOptimizer.Last=_expected with {Power=power,Pace=pace,ObservedCap=pace=="unverified-cap"?0:_observed};
             runner.Log("AV",$"{name} • {_display} • {plan.Strategy} • QoS {power} • priority {priority} • pacing {pace}");
         }
         catch(Exception ex)

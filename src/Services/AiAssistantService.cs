@@ -234,7 +234,7 @@ public sealed class AiAssistantService : IDisposable
         ("switch_display", "Display", true, "Switches active display between Primary Desk Display and Secondary / TV Display.", "{\"mode\":\"Toggle|Desk|TV\"}"),
         ("toggle_overlay", "Overlay", true, "Shows or hides the everywhere OLED Performance Overlay (Ctrl+Alt+O).", "{\"visible\":true,\"mode\":\"Full|Compact|Minimal\"}"),
         ("set_audio_mode", "Audio", true, "Switches audio output routing matrix.", "{\"mode\":\"SoloHeadphone1|SoloSpeakers|DualHeadphonesSame|DualHeadphonesSplit|NucleusDeskAndTv|SpeakersPlusHeadphones|TvPlusSpeakers|AllTogether\"}"),
-        ("set_rtss_cap", "Perf", true, "Sets per-display Undoable RTSS VRR FPS caps for a game.", "{\"gameName\":\"...\",\"exeName\":\"...\",\"cap240\":90,\"cap480\":180,\"cap120\":90}"),
+        ("set_rtss_cap", "Perf", true, "Reviews and saves the UCC per-display FPS template. Running RTSS profiles are unchanged.", "{\"gameName\":\"...\",\"exeName\":\"...\",\"cap240\":90,\"cap480\":180,\"cap120\":90}"),
         ("apply_os_preset", "System", true, "Applies Undoable Safe OS Gaming Preset (High Perf + Game Mode ON + GameDVR OFF).", "{}"),
         ("offload_bg_vram", "Hardware", true, "Offloads background helpers (Razer Synapse/Experience, Discord, Spotify, Qobuz, SteamWebHelper) to the CPU iGPU with 1-click Undo to free ~2 GB dGPU VRAM.", "{\"elevateRazer\":false}"),
         ("clear_shader_cache", "System", true, "Clears stale unlocked GPU shader cache (only after driver update or glitches).", "{}"),
@@ -3109,16 +3109,34 @@ public sealed class AiAssistantService : IDisposable
 
     public static volatile bool IsDenseLlmPowerGuardActive;
 
+    private int _gameParkPending;
+    private Task _gpuRestoreTask=Task.CompletedTask;
+    private string _guardedProfile="";
+    internal Func<bool>? GameParkStillEnabled { get; set; }
+
+    internal static bool ShouldCollectOwnedChat(bool exited,bool gameRequest,bool allowWhileGaming,
+        bool checkTimeout,int idleSeconds,double elapsedSeconds) =>
+        exited || (gameRequest ? !allowWhileGaming : !checkTimeout || idleSeconds>0 && elapsedSeconds>=idleSeconds);
+
     internal bool TryParkOwnedIdleChat(bool onGame=false,bool checkTimeout=false)
     {
-        if(!_chatLock.Wait(0))return false;
+        if (!_chatLock.Wait(0))
+        {
+            if (onGame)Interlocked.Exchange(ref _gameParkPending,1);
+            return false;
+        }
         try
         {
+            bool pending=Interlocked.Exchange(ref _gameParkPending,0)!=0;
+            if (pending && checkTimeout && GameParkStillEnabled?.Invoke()==true && _overlay.IsGameCurrentlyActive())
+                onGame=true;
             lock(_lock)
             {
-                if(_serverProc==null || _serverProc.HasExited || onGame && _cfg.AllowWhileGaming)return false;
-                if(checkTimeout && (_cfg.IdleUnloadSec<=0 || (DateTime.UtcNow-_lastUseUtc).TotalSeconds<_cfg.IdleUnloadSec))return false;
-                var result=JsonSerializer.SerializeToElement(StopServer("Stopped UCC’s idle local chat model."));
+                if (_serverProc==null)return false;
+                bool exited=_serverProc.HasExited;
+                if (!ShouldCollectOwnedChat(exited,onGame,_cfg.AllowWhileGaming,checkTimeout,
+                    _cfg.IdleUnloadSec,(DateTime.UtcNow-_lastUseUtc).TotalSeconds))return false;
+                var result=JsonSerializer.SerializeToElement(StopServer(exited?"UCC’s local chat model exited.":"Stopped UCC’s idle local chat model."));
                 return result.TryGetProperty("ok",out var ok) && ok.ValueKind==JsonValueKind.True;
             }
         }
@@ -3127,57 +3145,50 @@ public sealed class AiAssistantService : IDisposable
 
     public object StopServer(string reason = "Stopped UCC’s local chat model.")
     {
-        Process? proc;
-        string restoreProf;
         lock (_lock)
         {
-            proc = _serverProc;
-            _serverProc = null;
-            _loadedModelPath = "";
-            _usedCpuMoeFallback = false;
-            restoreProf = _gpuProfileBeforeDenseAi;
-            _gpuProfileBeforeDenseAi = "";
-        }
-        IsDenseLlmPowerGuardActive = false;
-        if (proc != null)
-        {
-            bool stopped=false;
-            try
+            // Keep the exact owned process and its guard until exit has been confirmed.
+            var proc=_serverProc;
+            _loadedModelPath="";
+            if (proc!=null)
             {
-                if(!proc.HasExited)proc.Kill(true);
-                stopped=proc.WaitForExit(1500);
-            }
-            catch {try{stopped=proc.HasExited;}catch{ }}
-            if(!stopped)
-            {
-                lock(_lock)
-                {
-                    if(_serverProc==null)
-                    {
-                        _serverProc=proc;
-                        _gpuProfileBeforeDenseAi=restoreProf;
-                        IsDenseLlmPowerGuardActive=restoreProf!="";
-                    }
-                }
-                return new {ok=false,running=true,message="UCC could not confirm the model stopped."};
-            }
-            try { proc.Dispose(); } catch { }
-            _runner.Log("AI Assistant", reason);
-        }
-        // Always restore the user's prior GPU profile (e.g. Tuned Max Performance) when an opt-in PSU Guard session ends!
-        if (!string.IsNullOrEmpty(restoreProf))
-        {
-            _ = Task.Run(async () =>
-            {
+                bool stopped=false;
                 try
                 {
-                    await _hwTv.SetGpuProfileAsync(restoreProf, fromAutomation: true);
-                    _runner.Log("AI Power Guard", $"Restored GPU profile to '{restoreProf}' after unloading local LLM.");
+                    if(!proc.HasExited)proc.Kill(true);
+                    stopped=proc.WaitForExit(1500);
                 }
-                catch { }
-            });
+                catch {try{stopped=proc.HasExited;}catch{ }}
+                if(!stopped)return new {ok=false,running=true,message="UCC could not confirm the model stopped."};
+                _serverProc=null;
+                try { proc.Dispose(); } catch { }
+                _runner.Log("AI Assistant",reason);
+            }
+            _usedCpuMoeFallback=false;
+            IsDenseLlmPowerGuardActive=false;
+            string restoreProf=_gpuProfileBeforeDenseAi;
+            string expected=_guardedProfile;
+            _gpuProfileBeforeDenseAi=_guardedProfile="";
+            if (restoreProf!="")
+            {
+                _gpuRestoreTask=Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (!string.Equals(_hwTv.GetCurrentGpuProfile(),expected,StringComparison.OrdinalIgnoreCase))
+                        {
+                            _runner.Log("AI Power Guard","GPU profile changed since the model started. Kept the new selection.");
+                            return;
+                        }
+                        var result=await _hwTv.SetGpuProfileAsync(restoreProf,fromAutomation:true,captureUndo:false);
+                        _runner.Log("AI Power Guard",result.Ok ? $"Restored GPU profile to '{restoreProf}' after unloading local LLM."
+                            : "Could not confirm GPU profile restoration. Review the current profile.");
+                    }
+                    catch (Exception ex) { _runner.Log("AI Power Guard","GPU restore failed ("+ex.GetType().Name+")."); }
+                });
+            }
+            return new {ok=true,message=reason,running=false};
         }
-        return new { ok = true, message = reason, running = false };
     }
 
     private static readonly IntPtr ChildKillJob = CreateKillOnCloseJob();
@@ -3208,7 +3219,7 @@ public sealed class AiAssistantService : IDisposable
             try
             {
                 await Task.Delay(5000, ct);
-                if (!IsServerAlive()) continue;
+                // Collect a late exit even when automatic idle unloading is disabled.
                 TryParkOwnedIdleChat(checkTimeout:true);
             }
             catch (OperationCanceledException) { break; }
@@ -3488,6 +3499,7 @@ public sealed class AiAssistantService : IDisposable
 
     private async Task<(bool ok, string err)> TrySpawnServerAsync(string srvExe, string modelPath, string extraArgs, int timeoutSec, bool allowAutoFitSplit = false, bool allowSpeculativeDraft = true)
     {
+        lock (_lock) if (_serverProc!=null) return (false,"The previous local model is still stopping.");
         string devArgs = BuildDeviceAndLayerArgs(srvExe, allowAutoFitSplit);
         var (physCores, logicalThreads) = UniversalPlatformResolver.GetOptimalComputeThreadCounts();
 
@@ -3743,6 +3755,13 @@ public sealed class AiAssistantService : IDisposable
             return (true, "");
         }
         StopServer("Switching active AI model.");
+        Task priorRestore;
+        lock (_lock)
+        {
+            if (_serverProc!=null)return (false,"The previous local model is still stopping.");
+            priorRestore=_gpuRestoreTask;
+        }
+        await priorRestore;
         bool isMoE = modelPath.Contains("26b-a4b", StringComparison.OrdinalIgnoreCase)
                   || modelPath.Contains("35b-a3b", StringComparison.OrdinalIgnoreCase)
                   || modelPath.Contains("glm-4.7-flash", StringComparison.OrdinalIgnoreCase)
@@ -3768,7 +3787,8 @@ public sealed class AiAssistantService : IDisposable
                     string curProf = _hwTv.GetCurrentGpuProfile();
                     if (string.Equals(curProf, "Tuned", StringComparison.OrdinalIgnoreCase))
                     {
-                        await _hwTv.SetGpuProfileAsync(psuTargetProf, fromAutomation: true, captureUndo: false);
+                        var applied=await _hwTv.SetGpuProfileAsync(psuTargetProf, fromAutomation: true, captureUndo: false);
+                        if (!applied.Ok)throw new InvalidOperationException("GPU guard could not be applied.");
                         await Task.Delay(450);
                         savedPriorProf = curProf;
                         _runner.Log("AI Power Guard", $"Stepped GPU from Tuned -> {psuTargetProf} (Dense >= {psuThresholdGb:0.0} GB; configurable in Hybrid AI Studio).");
@@ -3799,7 +3819,11 @@ public sealed class AiAssistantService : IDisposable
             lock (_lock)
             {
                 _usedCpuMoeFallback = false;
-                if (!string.IsNullOrEmpty(savedPriorProf)) _gpuProfileBeforeDenseAi = savedPriorProf;
+                if (!string.IsNullOrEmpty(savedPriorProf))
+                {
+                    _gpuProfileBeforeDenseAi=savedPriorProf;
+                    _guardedProfile=psuTargetProf;
+                }
             }
             return a1;
         }
@@ -3810,8 +3834,17 @@ public sealed class AiAssistantService : IDisposable
             if (a2.ok) { lock (_lock) _usedCpuMoeFallback = true; return a2; }
             return a2;
         }
+        lock (_lock)
+        {
+            if (_serverProc!=null)
+            {
+                _gpuProfileBeforeDenseAi=savedPriorProf;
+                _guardedProfile=psuTargetProf;
+                return a1;
+            }
+        }
         IsDenseLlmPowerGuardActive = false;
-        if (!string.IsNullOrEmpty(savedPriorProf))
+        if (!string.IsNullOrEmpty(savedPriorProf) && string.Equals(_hwTv.GetCurrentGpuProfile(),psuTargetProf,StringComparison.OrdinalIgnoreCase))
         {
             try { await _hwTv.SetGpuProfileAsync(savedPriorProf, fromAutomation: true, captureUndo: false); } catch { }
         }
@@ -5186,7 +5219,24 @@ public sealed class AiAssistantService : IDisposable
 
             // Mutating tools only auto-execute if user explicitly unlocked Safe Gate — run_os_powershell ALWAYS requires Accept & Run!
             bool forceConfirmOsShell = proposal != null && proposal.Tool.Equals("run_os_powershell", StringComparison.OrdinalIgnoreCase);
-            if (proposal != null && proposal.Mutating && !cfgSnap.ConfirmActions && !forceConfirmOsShell)
+            bool confirmCap=proposal?.Tool.Equals("set_rtss_cap",StringComparison.OrdinalIgnoreCase)==true;
+            if(confirmCap && proposal!=null)
+            {
+                var values=proposal.Args;
+                var scope=_gamesCoop.PreviewGameCap(values.TryGetValue("exeName",out var selectedExe)?selectedExe.ToString():"");
+                values["id"]=JsonSerializer.SerializeToElement(scope.id);
+                values["exe"]=JsonSerializer.SerializeToElement(scope.exe);
+                values["rtssTableStamp"]=JsonSerializer.SerializeToElement(scope.rtssTableStamp);
+                values["reviewed"]=JsonSerializer.SerializeToElement(scope.ok);
+                int Limit(string key,int fallback)=>values.TryGetValue(key,out var cap)?
+                    (cap.ValueKind==JsonValueKind.Number && cap.TryGetInt32(out int n)?n:-1):fallback;
+                int desk=Limit("cap240",90),fast=Limit("cap480",180),tv=Limit("cap120",90);
+                values["cap240"]=JsonSerializer.SerializeToElement(desk);
+                values["cap480"]=JsonSerializer.SerializeToElement(fast);
+                values["cap120"]=JsonSerializer.SerializeToElement(tv);
+                proposal.Summary=scope.ok?$"Save {desk}/{fast}/{tv} FPS for 4K240/FHD480/TV120 to the UCC template for {scope.exe}. Running RTSS profiles stay unchanged.":scope.message;
+            }
+            if (proposal != null && proposal.Mutating && !cfgSnap.ConfirmActions && !forceConfirmOsShell && !confirmCap)
             {
                 var ex = await ExecuteActionInternalAsync(proposal.Tool, proposal.Args);
                 proposal.Executed = true;
@@ -6330,11 +6380,14 @@ public sealed class AiAssistantService : IDisposable
                 }
                 case "set_rtss_cap":
                 {
-                    var el = JsonSerializer.SerializeToElement(new { gameName = Str("gameName"), exeName = Str("exeName"), cap240 = Math.Clamp(Int("cap240", 90), 30, 1000), cap480 = Math.Clamp(Int("cap480", 180), 30, 1000), cap120 = Math.Clamp(Int("cap120", 90), 30, 1000) });
+                    if(!Bool("reviewed",false) || Str("id")=="" || Str("exe")=="" || Str("rtssTableStamp")=="")
+                        return (false,"Review the selected installation and limits in Game Studio first.",null);
+                    var el=JsonSerializer.SerializeToElement(new {id=Str("id"),exe=Str("exe"),rtssTableStamp=Str("rtssTableStamp"),
+                        reviewed=true,cap240=Int("cap240",-1),cap480=Int("cap480",-1),cap120=Int("cap120",-1)});
                     var r = await _gamesCoop.ExecuteGameActionAsync("setRtssCaps", el);
                     using var d = JsonDocument.Parse(JsonSerializer.Serialize(r, CamelOpts));
-                    bool ok = !d.RootElement.TryGetProperty("ok", out var o) || o.GetBoolean();
-                    return (ok, d.RootElement.TryGetProperty("message", out var me) ? (me.GetString() ?? $"Set RTSS cap for {Str("exeName")}.") : $"Set RTSS cap for {Str("exeName")}.", null);
+                    bool ok = d.RootElement.TryGetProperty("ok", out var o) && o.ValueKind==JsonValueKind.True;
+                    return (ok,d.RootElement.TryGetProperty("message",out var me)?me.ToString():"Could not confirm the cap change.",null);
                 }
                 case "apply_os_preset":
                 {

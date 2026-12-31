@@ -66,7 +66,7 @@ public sealed record AvProfile
     public string Upscale {get;init;}="inherit";
     public int TargetFps { get; init; }
     public bool Valid() => Picture is "auto" or "sdr" or "hdr" or "expand" or "player"
-        && Presentation is "auto" or "flip" or "legacy"
+        && Presentation is "auto" or "flip" or "legacy" or "software"
         && MusicEngine is "auto" or "direct" or "browser"
         && Dynamics is "original" or "night" or "voice"
         && Captions is "inherit" or "de" or "en" or "tr" or "off"
@@ -122,14 +122,28 @@ public sealed partial class CinemaAndSystemService
         if(result!=null)return result;
         var previous=TryRead(path+".prev");
         if(previous==null){status="unavailable";return empty();}
-        // Use the ordinary atomic recovery path only after validating the backup schema.
+        // Syntax-only recovery accepts a valid JSON document with an invalid schema.
+        // The caller holds the per-store lock. Never rotate the rejected data over .prev.
+        string temp=path+"."+Guid.NewGuid().ToString("N")+".recover";
         try
         {
-            AtomicJsonStore.ReadTextOrRecoverPrev(path);
+            File.Copy(path+".prev",temp);
+            if(TryRead(temp)==null){status="backup-read-only";return previous;}
+            if(File.Exists(path))
+            {
+                // A sharing violation must not be interpreted as a corrupt primary.
+                using(var check=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+                {
+                    if(TryRead(path) is {} current)return current;
+                }
+                File.Replace(temp,path,path+".corrupt_"+Guid.NewGuid().ToString("N")+".bak");
+            }
+            else File.Move(temp,path);
             result=TryRead(path);
             if(result!=null){status="recovered";return result;}
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){ }
+        finally{try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
         status="backup-read-only";
         return previous;
     }
@@ -255,6 +269,9 @@ public sealed partial class CinemaAndSystemService
                 (Slot(key,legacy,device),"legacy device"), (Slot(key,legacy,""),"legacy display"),
                 (Slot(key,"",""),"title"), (Slot(key.Split('-')[0],"",""),"default")})
                 if(entries.TryGetValue(where,out var item) && item.Profile.Valid())return (item.Profile,scope=="device" && device=="" ? (mode=="" ? (key.Contains('-')?"title":"default"):"display"):scope,local);
+            if (key.Split('-')[0] is "film" or "tv" &&
+                File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"ControlCenter","av-recovery","video-software-default.json")))
+                return (new AvProfile {Presentation="software",Picture="sdr",Banding="no"},"graphics incident · CPU fallback",local);
             return (new(),"automatic",local);
         }
     }

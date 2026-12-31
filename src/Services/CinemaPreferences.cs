@@ -13,6 +13,7 @@ public sealed partial class CinemaAndSystemService
 {
     private readonly Lock _cinemaSettingsLock = new();
     private const string MpcSettings = @"Software\MPC-HC\MPC-HC\Settings";
+    internal const string DefaultMpcSubtitleStyle="20;20;20;20;2;0;2.000000;2.000000;3.000000;3.000000;0xc8c8c8;0x00ffff;0x000000;0x000000;0x00;0x00;0x00;0x80;1;Calibri;18.000000;100.000000;100.000000;0.000000;700;0;0;0;0;0.000000;0.000000;0.000000;0.000000;2";
     private const string MpcRenderer = @"Software\MPC-BE Filters\MPC Video Renderer";
     private const string MpcAudio = @"Software\MPC-HC\MPC-HC\Internal Filters\LAVAudio";
     internal sealed record CinemaValue(string Path,string Key,object Value);
@@ -108,11 +109,12 @@ public sealed partial class CinemaAndSystemService
         if(Has("showStatisticsOverlay"))Add(MpcRenderer,"ShowStatistics",Flag("showStatisticsOverlay")?1:0);
         if(Has("colorHex") || Has("fontFamily") || Has("fontSize") || Has("bold"))
         {
-            string style=readStyle() ?? "20;20;20;20;2;0;2.000000;2.000000;3.000000;3.000000;0xc8c8c8;0x00ffff;0x000000;0x000000;0x00;0x00;0x00;0x80;1;Calibri;18.000000;100.000000;100.000000;0.000000;700;0;0;0;0.000000;0.000000;0.000000;0.000000;2";
+            string style=readStyle() ?? DefaultMpcSubtitleStyle;
             var parts=style.Split(';');
-            if(parts.Length<33 || string.IsNullOrWhiteSpace(parts[19]) ||
-                parts.Take(33).Select((entry,i)=>i switch {
+            if(parts.Length<34 || string.IsNullOrWhiteSpace(parts[19]) ||
+                parts.Take(34).Select((entry,i)=>i switch {
                     19=>true, >=10 and <=17=>Regex.IsMatch(entry.Trim(),@"\A0[xX][0-9A-Fa-f]{1,8}\z"),
+                    33=>int.TryParse(entry,NumberStyles.Integer,CultureInfo.InvariantCulture,out _),
                     _=>double.TryParse(entry,NumberStyles.Float,CultureInfo.InvariantCulture,out double d) && double.IsFinite(d)
                 }).Contains(false))
                 throw new InvalidDataException("MPC-HC subtitle format is unrecognized. Its original style was preserved.");
