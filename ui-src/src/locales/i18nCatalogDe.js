@@ -22,7 +22,7 @@ export const EXTENDED_PHRASES_DE = {
   "Roll back": "Zurücksetzen",
   "Downloads are staged separately. Installation and rollback require confirmation.": "Downloads werden getrennt gespeichert. Installation und Wiederherstellung erfordern eine Bestätigung.",
   "Download automatically, ask before installing": "Automatisch laden, vor der Installation fragen",
-  "UCC keeps up to 30 local settings snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.": "UCC speichert bis zu 30 lokale Sicherungen, auch vor wichtigen Änderungen an Anzeige, GPU, Eingabe oder Updates. Die Wiederherstellung setzt Windows und Treiber nicht zurück.",
+  "UCC keeps manual backups and up to 30 automatic snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.": "UCC behält manuelle Sicherungen und bis zu 30 automatische Sicherungen, auch vor wichtigen Änderungen an Anzeige, GPU, Eingabe oder Updates. Die Wiederherstellung setzt Windows und Treiber nicht zurück.",
   "Checks the app files and saved settings for missing assets or invalid JSON.": "Prüft die App auf fehlende Dateien und ungültige JSON-Einstellungen.",
   "Start the recovery window without plug-ins, background watchers or network connections. If UCC cannot open, run": "Startet die Wiederherstellung ohne Erweiterungen, Hintergrundüberwachung und Netzwerkverbindungen. Wenn UCC nicht startet, verwende",
   "--draft-max 8) for faster speculative decoding when compatible\">": "--draft-max 8) für schnelleres spekulatives Decoding bei Kompatibilität\">",

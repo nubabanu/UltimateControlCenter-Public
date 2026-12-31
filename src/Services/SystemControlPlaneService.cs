@@ -1100,6 +1100,25 @@ public sealed class SystemControlPlaneService
     public Dictionary<string, object?> CreateCheckpoint(string label, string reason = "manual")
         => SaveSnapshot(label, reason);
 
+    internal static IEnumerable<string> ExpiredAutomaticSnapshots(string root, string current, string? protect)
+    {
+        int kept = 0;
+        foreach (var dir in Directory.GetDirectories(root, "ckpt_*").OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "manifest.json")));
+                var manifest = doc.RootElement;
+                if (GetStr(manifest, "reason", "manual") is not ("automatic" or "pre_restore")) continue;
+                if (manifest.TryGetProperty("failed", out var failed) && failed.GetArrayLength() > 0) continue;
+            }
+            catch { continue; }
+            if (++kept > 30 && dir != current && Path.GetFileName(dir) != protect)
+                yield return dir;
+        }
+    }
+
     internal static Dictionary<string, object?> SaveSnapshot(string label, string reason, string? protect = null)
     {
         lock (_checkpointLock)
@@ -1137,17 +1156,19 @@ public sealed class SystemControlPlaneService
                 failed = failures,
                 files = capturedIds
             };
-            AtomicJsonStore.WriteText(Path.Combine(dir, "manifest.json"), JsonSerializer.Serialize(manifest, PrettyJsonOpts));
-
-            // Keep rolling 30 checkpoints max
-            var allDirs = Directory.GetDirectories(CheckpointsRoot, "ckpt_*")
-                .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
-                .Where(d => Path.GetFileName(d) != protect && d != dir)
-                .Skip(protect == null ? 29 : 28)
-                .ToList();
-            foreach (var old in allDirs)
+            if (failures.Count == 0)
             {
-                try { Directory.Delete(old, recursive: true); } catch { }
+                AtomicJsonStore.WriteText(Path.Combine(dir, "manifest.json"), JsonSerializer.Serialize(manifest, PrettyJsonOpts));
+                // Automatic rotation never consumes manual restore points.
+                foreach (var old in ExpiredAutomaticSnapshots(CheckpointsRoot, dir, protect))
+                {
+                    try { Directory.Delete(old, recursive: true); } catch { }
+                }
+            }
+            else
+            {
+                // Discard only the incomplete attempt, without pruning any valid snapshots.
+                try { Directory.Delete(dir, recursive: true); } catch { }
             }
 
             return new Dictionary<string, object?>
@@ -1250,6 +1271,7 @@ public sealed class SystemControlPlaneService
             }
             catch (Exception)
             {
+                if (restoredIds.Count != 0) reload?.Invoke(restoredIds);
                 return new { ok = false, restoredIds, safetyCheckpointId = safetyCkpt?["id"],
                     message = $"Restore stopped at {entry.Id} after {restoredIds.Count} files. Check folder permissions." };
             }

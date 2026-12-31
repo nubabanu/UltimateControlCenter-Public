@@ -3,8 +3,8 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference = 'Stop'
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 Set-Location -LiteralPath $PSScriptRoot
-$Destination = [IO.Path]::GetFullPath($Destination)
 if (Test-Path -LiteralPath $Destination) { throw 'Choose a new, empty build destination.' }
 [void][IO.Directory]::CreateDirectory($Destination)
 $env:CI = 'true'

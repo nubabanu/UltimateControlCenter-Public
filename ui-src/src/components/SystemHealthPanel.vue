@@ -94,7 +94,7 @@ onMounted(() => run('scan', scan));
     <div class="grid recovery">
       <article class="card">
         <h3>Backup and restore</h3>
-        <p>UCC keeps up to 30 local settings snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.</p>
+        <p>UCC keeps manual backups and up to 30 automatic snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.</p>
         <p v-if="snapshots.length">{{ snapshots[0].label }} · {{ new Date(snapshots[0].createdAtIso).toLocaleString() }}</p>
         <footer>
           <button class="btn btn-sm btn-emerald" :disabled="!!pending" @click="backup">Back up now</button>

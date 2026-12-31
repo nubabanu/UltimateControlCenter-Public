@@ -15,7 +15,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
   if [ "$remote_sha" = "$zero" ]; then
-    remote_sha=$(git symbolic-ref --quiet "refs/remotes/$1/HEAD" || git rev-parse --verify HEAD^1) || continue
+    remote_sha=$(git symbolic-ref --quiet "refs/remotes/$1/HEAD" || git rev-parse --verify --quiet "refs/remotes/$1/main") || {
+      echo "CodeRabbit cannot determine the default branch. Fetch $1 before pushing a new branch." >&2
+      continue
+    }
     remote_sha=$(git merge-base "$head" "$remote_sha") || continue
   fi
   if ! coderabbit review --committed --base-commit "$remote_sha" --agent </dev/null; then

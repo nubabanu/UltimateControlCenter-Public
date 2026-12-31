@@ -399,13 +399,16 @@ async function saveUpdater() {
   const r = await api('/api/ecosystem/updater/config', updater.value.config);
   if (r?.ok) { updater.value = r; notify('Saved Self-Updater settings.'); }
 }
+let checkGeneration = 0;
 async function checkUpdates() {
+  if (checkingUpd.value) return;
+  checkGeneration++;
   checkingUpd.value = true;
   try {
     const r = await api('/api/ecosystem/updater/check', {});
     checkRes.value = r;
     notify(r?.message || 'Update check complete.', !r?.ok);
-  } finally { checkingUpd.value = false; }
+  } finally { checkGeneration++; checkingUpd.value = false; }
 }
 const transfer = ref(null);
 const actionBusy = ref(false);
@@ -415,7 +418,9 @@ let updateTimer;
 async function readTransfer() {
   if (sub.value !== 'updates') return;
   try {
+    const generation = checkGeneration;
     const data = await api('/api/ecosystem/updater/progress');
+    if (generation !== checkGeneration) return;
     if (data?.ok) {
       transfer.value = data.transfer;
       if (!checkingUpd.value && data.lastCheck) checkRes.value = data.lastCheck;

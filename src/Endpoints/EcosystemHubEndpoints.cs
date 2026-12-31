@@ -37,17 +37,17 @@ public static class EcosystemHubEndpoints
         app.MapPost("/api/ecosystem/updater/check", async (SentryTelemetryAndUpdaterService svc, CancellationToken ct) =>
             Results.Json(await svc.CheckForUpdateAsync(ct)));
 
-        app.MapPost("/api/ecosystem/updater/apply", async (JsonElement body, SentryTelemetryAndUpdaterService svc, CancellationToken ct) =>
+        app.MapPost("/api/ecosystem/updater/apply", async (HttpResponse response, JsonElement body, SentryTelemetryAndUpdaterService svc, CancellationToken ct) =>
         {
             string? zipPath = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("zipPath", out var z) ? z.GetString() : null;
             string? dlUrl = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("downloadUrl", out var d) ? d.GetString() : null;
             string? sha = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("expectedSha256", out var s) ? s.GetString() : null;
             bool dry = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("dryRunOnly", out var dr) && dr.ValueKind == JsonValueKind.True;
-            return Results.Json(await svc.ApplyStagedUpdateAsync(zipPath, dlUrl, sha, dry, ct));
+            return MaintenanceCenter.InstallerResponse(response, await svc.ApplyStagedUpdateAsync(zipPath, dlUrl, sha, dry, ct));
         });
 
-        app.MapPost("/api/ecosystem/updater/rollback", (SentryTelemetryAndUpdaterService svc) =>
-            Results.Json(svc.RollbackToPreviousVersion()));
+        app.MapPost("/api/ecosystem/updater/rollback", (HttpResponse response, SentryTelemetryAndUpdaterService svc) =>
+            MaintenanceCenter.InstallerResponse(response, svc.RollbackToPreviousVersion()));
 
         // =====================================================================
         // 1B. IN-APP FRAMEWORK, PACKAGE & CLOUD DEPLOY STUDIO + FRIEND CLOUD SYNC

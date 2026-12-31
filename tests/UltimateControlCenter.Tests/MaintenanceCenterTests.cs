@@ -16,6 +16,28 @@ public sealed class MaintenanceCenterTests
         Assert.Equal(blocked, SentryTelemetryAndUpdaterService.UpdateOverlapsSettings(app, settings));
 
     [Fact]
+    public void SnapshotRotationKeepsManualBackupsAndIgnoresIncompleteAttempts()
+    {
+        var root = Directory.CreateTempSubdirectory("ucc-snapshots-");
+        try
+        {
+            for (int i = 0; i < 33; i++)
+            {
+                var dir = root.CreateSubdirectory($"ckpt_{i:D3}");
+                File.WriteAllText(Path.Combine(dir.FullName, "manifest.json"), JsonSerializer.Serialize(new
+                {
+                    reason = i == 0 ? "manual" : "automatic",
+                    failed = i == 32 ? new[] { "broken" } : Array.Empty<string>()
+                }));
+            }
+            var expired = SystemControlPlaneService.ExpiredAutomaticSnapshots(root.FullName, "", null);
+            Assert.Equal("ckpt_001", Path.GetFileName(Assert.Single(expired)));
+            Assert.Empty(SystemControlPlaneService.ExpiredAutomaticSnapshots(root.FullName, "", "ckpt_001"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void SafeMode_FlagIsReversibleAndCommandLineWorks()
     {
         var root = Directory.CreateTempSubdirectory("ucc-safe-");
@@ -90,8 +112,10 @@ public sealed class MaintenanceCenterTests
         Assert.NotNull(parent);
         string program = File.ReadAllText(Path.Combine(parent.FullName, "src", "Program.cs"));
         Assert.Contains("upd.ExpectedSha256, dryRunOnly: true", program);
-        Assert.True(program.IndexOf("MaintenanceCenter.RunRecovery(", StringComparison.Ordinal) <
-                    program.IndexOf("webApp.StartAsync()", StringComparison.Ordinal));
+        int recovery = program.IndexOf("MaintenanceCenter.RunRecovery(", StringComparison.Ordinal);
+        int start = program.IndexOf("webApp.StartAsync()", StringComparison.Ordinal);
+        Assert.True(recovery >= 0 && start > recovery);
+        Assert.Contains("MaintenanceCenter.RestartRequested += form.CloseForInstaller", program);
         string swap = File.ReadAllText(Path.Combine(parent.FullName, "scripts", "Apply-UccSelfUpdate.ps1"));
         // The watchdog may terminate a failed replacement, never the active parent.
         string parentStep = swap[..swap.IndexOf("# 2. Preserve", StringComparison.Ordinal)];

@@ -4,9 +4,9 @@ const RELEASE_META = {
   ok: true,
   version: "10.51.3",
   tag: "v10.51.3",
-  publishedAt: "2026-12-31T13:43:39Z",
+  publishedAt: "2026-12-31T14:12:25Z",
   downloadUrl: "https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/v10.51.3/UltimateControlCenter-v10.51.3-Clean-Friend-Portable.zip",
-  sha256: "b985f3be445f4ffb103776777d0c8e2a322c1e192b9aae682ec82a547b7c461f",
+  sha256: "641a8464cf200fd285ddfbb5a235b56e74c9b768b81841f7a78b05fdb583328c",
   exeSha256: "58d4a31507a1ba5fce2a2acde577aedc02b343e69f986ed49f952fbf290890ed",
   primaryDomain: "https://ucc.zuhal.dev",
   secondaryDomain: "https://ucc.zuhalkaradavut.me",
@@ -194,6 +194,15 @@ async function handlePrivateReleaseDownload(request, env, ctx = null) {
       redirect: 'follow'
     });
     if (!response.ok || !response.body) return jsonResp({ ok: false, error: 'Release download unavailable.' }, 502);
+    if (cfCache && ctx && typeof ctx.waitUntil === 'function') {
+      try {
+        const cacheCopy = response.clone();
+        const cached = new Response(cacheCopy.body, {
+          headers: { 'Content-Type': 'application/zip', 'Cache-Control': 'public, max-age=86400' }
+        });
+        ctx.waitUntil(cfCache.put(edgeCacheReq, cached).catch(() => {}));
+      } catch { /* The download can proceed without an edge cache. */ }
+    }
     return new Response(response.body, {
       headers: {
         'Access-Control-Allow-Origin': '*',
@@ -2590,7 +2599,9 @@ async function runSyntheticEdgeCanary(env) {
     doSqliteRoundtrip: false,
     doLatencyMs: -1,
     releaseMetadataValid: Boolean(RELEASE_META.version && /^[a-f0-9]{64}$/i.test(RELEASE_META.sha256 || "")),
-    releaseDistributionConfigured: Boolean(env.RELEASE_BUCKET || env.GITHUB_RELEASE_TOKEN),
+    releaseDistributionConfigured: Boolean(env.RELEASE_BUCKET || env.GITHUB_RELEASE_TOKEN ||
+      RELEASE_META.downloadUrl === 'https://github.com/nubabanu/UltimateControlCenter-Public/releases/download/' +
+        RELEASE_META.tag + '/UltimateControlCenter-' + RELEASE_META.tag + '-Clean-Friend-Portable.zip'),
     r2BucketBound: Boolean(env.RELEASE_BUCKET),
     r2ObjectHealthy: null,
     turboChatReady: Boolean(env.CEREBRAS_API_KEY || env.GROQ_API_KEY || env.SAMBANOVA_API_KEY || env.MISTRAL_API_KEY || env.COHERE_API_KEY || env.OPENROUTER_API_KEY || env.AI),

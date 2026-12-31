@@ -34,6 +34,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch the previous tip when a push rewrites history
+        if: github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags origin "$BEFORE"
+          fi
       - name: Install CodeRabbit
         run: brew install --cask coderabbit
       - name: Authenticate CodeRabbit

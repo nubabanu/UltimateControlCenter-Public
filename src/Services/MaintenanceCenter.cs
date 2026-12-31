@@ -9,6 +9,22 @@ namespace UltimateControlCenter.Services;
 
 internal static class MaintenanceCenter
 {
+    internal static event Action? RestartRequested;
+
+    internal static IResult InstallerResponse(HttpResponse response, object result)
+    {
+        if (JsonSerializer.SerializeToElement(result).TryGetProperty("restarting", out var restarting)
+            && restarting.ValueKind == JsonValueKind.True)
+        {
+            response.OnCompleted(() =>
+            {
+                RestartRequested?.Invoke();
+                return Task.CompletedTask;
+            });
+        }
+        return Results.Json(result);
+    }
+
     internal static string SafeFlag(string root) => Path.Combine(root, "ControlCenter", "safe-next-start.flag");
     internal static bool IsSafeLaunch(string[] args, string root) =>
         args.Any(a => a.Equals("--safe-mode", StringComparison.OrdinalIgnoreCase)) || File.Exists(SafeFlag(root));

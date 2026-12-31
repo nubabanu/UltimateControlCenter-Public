@@ -3010,7 +3010,6 @@ try {{
         string roam = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
 
         // Razer Experience Service (2.1 GB DirectML leak) + Cortex/LampArray (NEVER kill or force-headless RazerAppEngine itself so BlackWidow volume wheel & mouse DPI stay 100% uninterrupted!)
-        AddIfExists("Razer Experience Service", Path.Combine(pf86, @"RazerExperienceService\RazerExperienceService\RazerExperienceService.exe"));
         AddIfExists("Razer Dynamic Lighting", Path.Combine(local, @"Razer\RazerAppEngine\User Data\Apps\Common\LampArray\razerwdl.exe"));
         AddIfExists("Razer Cortex", Path.Combine(pf86, @"Razer\Razer Cortex\RazerCortex.exe"));
 
@@ -3112,23 +3111,26 @@ try {{
                 }
             }
 
-            // Tame RazerExperienceService SessionAmbientAwareness 2+ GB DirectML VRAM leak in HKCU (zero UAC!)
-            try
+            // Routine GPU offload must not change Synapse lighting sessions.
+            if (elevateRazerService)
             {
-                using var rk = Registry.CurrentUser.OpenSubKey(@"Software\RazerExperienceService", writable: true);
-                if (rk != null)
+                try
                 {
-                    string? prevSess = rk.GetValue("ActiveSessions")?.ToString();
-                    if (createNewBackup || (!bk.HadRazerActiveSessions && !string.IsNullOrEmpty(prevSess)))
+                    using var rk = Registry.CurrentUser.OpenSubKey(@"Software\RazerExperienceService", writable: true);
+                    if (rk != null)
                     {
-                        bk.HadRazerActiveSessions = true;
-                        bk.PreviousRazerActiveSessions = prevSess ?? "";
+                        string? prevSess = rk.GetValue("ActiveSessions")?.ToString();
+                        if (createNewBackup || (!bk.HadRazerActiveSessions && !string.IsNullOrEmpty(prevSess)))
+                        {
+                            bk.HadRazerActiveSessions = true;
+                            bk.PreviousRazerActiveSessions = prevSess ?? "";
+                        }
+                        if (!string.IsNullOrEmpty(prevSess))
+                            rk.SetValue("ActiveSessions", "", RegistryValueKind.String);
                     }
-                    if (!string.IsNullOrEmpty(prevSess))
-                        rk.SetValue("ActiveSessions", "", RegistryValueKind.String);
                 }
+                catch { }
             }
-            catch { }
 
             File.WriteAllText(_vramBackupPath, JsonSerializer.Serialize(bk, UccJson.Indented), new UTF8Encoding(false));
 
@@ -3155,7 +3157,7 @@ try {{
             bool stoppedRazerSvc = false;
             bool promptedUac = false;
 
-            if (razerWorkerStillRunning)
+            if (elevateRazerService && razerWorkerStillRunning)
             {
                 if (IsElevated())
                 {
@@ -3192,8 +3194,8 @@ try {{
             lock (_lock) _cachedOverview = null;
             string msg = $"Pinned {pinnedNow} background helper executable(s) to Power-Saving iGPU (Undo backup saved)"
                 + (restartedRazerApp ? " and moved Razer Synapse onto iGPU (mouse/keyboard DPI active)." : ".")
-                + (stoppedRazerSvc ? " Stopped RazerExperienceService DirectML VRAM leak (~2.2 GB freed)." : "")
-                + (promptedUac ? " Approve the Windows UAC prompt to stop RazerExperienceService's live 2.2 GB DirectML worker right now." : "")
+                + (stoppedRazerSvc ? " Stopped Razer Experience Service." : "")
+                + (promptedUac ? " Approve the Windows UAC prompt to stop Razer Experience Service." : "")
                 + (!stoppedRazerSvc && !promptedUac && razerWorkerStillRunning ? " Click 'Free Razer VRAM (UAC)' to stop the active RazerExperienceService worker immediately (already disabled for next boot)." : "");
 
             _runner.Log("VRAM Offload", msg);
@@ -5029,6 +5031,8 @@ try {{
                 if (!svcMap.TryGetValue(rule.ServiceName, out var st)) continue;
                 bool isAutoOrRunning = st.StartDword == 2 || st.Status == ServiceControllerStatus.Running;
                 if (!isAutoOrRunning) continue;
+                // Keep the daemon available for the Cloudflare tray client. Preserve historical undo support.
+                if (rule.ServiceName.Equals("CloudflareWARP", StringComparison.OrdinalIgnoreCase)) continue;
                 if (rule.OnlyWhenVpnStacked && activeVpns.Count < 2) continue;
                 if (rule.OnlyWhenRgbConflict && rgbStacks.Count < 2) continue;
 
@@ -5244,6 +5248,11 @@ try {{
             else if (id.StartsWith("svc:", StringComparison.OrdinalIgnoreCase))
             {
                 string svcName = id["svc:".Length..].Trim();
+                if (svcName.Equals("CloudflareWARP", StringComparison.OrdinalIgnoreCase))
+                {
+                    logs.Add("Kept Cloudflare One Client available for its tray application.");
+                    continue;
+                }
                 if (!allowedSvcSet.TryGetValue(svcName, out var rule))
                 {
                     failed++;

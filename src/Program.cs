@@ -678,7 +678,9 @@ internal static class Program
                 mobileRemoteVoice,
                 webApp.Services.GetRequiredService<IDesktopInputActuator>(),
                 headlessTest || isolatedTest);
-            Application.Run(form);
+            MaintenanceCenter.RestartRequested += form.CloseForInstaller;
+            try { Application.Run(form); }
+            finally { MaintenanceCenter.RestartRequested -= form.CloseForInstaller; }
         }
 
         // Release ShowEvent and Single-Instance Mutex IMMEDIATELY after the UI exits so re-clicking the app icon
@@ -1145,6 +1147,21 @@ builder.Services.AddSingleton<UniversalCleanupService>();
 
 internal sealed class MainShellForm : Form
 {
+    internal void CloseForInstaller()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed || Disposing) return;
+                _allowRealExit = true;
+                Close();
+            }));
+        }
+        catch (InvalidOperationException) { /* Already closing. */ }
+    }
+
     private WebView2? _webView;
     private CoreWebView2SharedBuffer? _sharedTelemetryBuffer;
     private long _sharedTelemetrySeq;

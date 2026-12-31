@@ -22,7 +22,7 @@ export const EXTENDED_PHRASES_TR = {
   "Roll back": "Önceki sürüme dön",
   "Downloads are staged separately. Installation and rollback require confirmation.": "İndirilen dosyalar ayrı tutulur. Kurulum ve geri yükleme onay gerektirir.",
   "Download automatically, ask before installing": "Otomatik indir, kurmadan önce sor",
-  "UCC keeps up to 30 local settings snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.": "UCC en çok 30 yerel ayar yedeği tutar. Ekran, GPU, giriş ve güncelleme değişikliklerinden önce yedek alır. Ayarları geri yüklemek Windows veya sürücü değişikliklerini geri almaz.",
+  "UCC keeps manual backups and up to 30 automatic snapshots. It saves one before major display, GPU, input and update changes. Restoring settings does not undo Windows or driver changes.": "UCC manuel yedekleri ve en çok 30 otomatik yedeği saklar. Ekran, GPU, giriş ve güncelleme değişikliklerinden önce yedek alır. Ayarları geri yüklemek Windows veya sürücü değişikliklerini geri almaz.",
   "Checks the app files and saved settings for missing assets or invalid JSON.": "Eksik uygulama dosyalarını ve geçersiz JSON ayarlarını denetler.",
   "Start the recovery window without plug-ins, background watchers or network connections. If UCC cannot open, run": "Kurtarma penceresini eklentiler, arka plan izleyicileri ve ağ bağlantıları olmadan açar. UCC açılmazsa şu komutu çalıştırın",
   "--draft-max 8) for faster speculative decoding when compatible\">": "--draft-max 8) uyumlu olduğunda daha hızlı spekülatif çözümleme için\">",
