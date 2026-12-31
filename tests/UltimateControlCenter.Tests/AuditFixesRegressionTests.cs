@@ -156,6 +156,15 @@ public sealed class AuditFixesRegressionTests
         Assert.DoesNotContain("getOrCreatePeerConn('__room__')", friendsVue);
         Assert.Contains("/api/party/pending-uri", friendsVue);
 
+        string shell = File.ReadAllText(Path.Combine(repo, "src", "Program.cs"));
+        int pause = shell.IndexOf("private void PauseWebViewRecovery", StringComparison.Ordinal);
+        int init = shell.IndexOf("private async Task InitOrRecreateWebViewAsync", StringComparison.Ordinal);
+        Assert.True(pause >= 0 && init > pause);
+        Assert.Contains("_wvWatchdog.Stop()", shell[pause..init]);
+        Assert.Contains("_wvReady = false", shell[pause..init]);
+        Assert.Contains("browser.Click +=", shell[pause..init]);
+        Assert.DoesNotContain("LaunchDetached", shell[init..shell.IndexOf("protected override void WndProc", init, StringComparison.Ordinal)]);
+
         // 3) GameStudioModal.vue: ownedDlcs Paradox binding, anticheat tab target, Advanced OptiScaler & local DLC toggle
         string studioVue = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "components", "GameStudioModal.vue"));
         Assert.Contains("ownedDlcs", studioVue);

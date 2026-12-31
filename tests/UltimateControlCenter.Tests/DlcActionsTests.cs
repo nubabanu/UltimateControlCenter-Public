@@ -32,6 +32,14 @@ public sealed class DlcActionsTests : IDisposable
         _service.DlcPolicy(false);
         Assert.Equal("Requested", _service.DispatchDlc("100").State);
     }
+    [Fact]
+    public void AcceptedStoreNamesAreCaseInsensitive()
+    {
+        Assert.Equal("Requested", _service.DispatchDlc("100", " steam ").State);
+        Assert.Equal("Requested", _service.DispatchDlc("gog-123", "gog", "https://www.gog.com/en/game/demo").State);
+        Assert.Equal("Rejected", _service.DispatchDlc("100", "unknown").State);
+        Assert.Equal(2, _sent.Count);
+    }
     public void Dispose() => Directory.Delete(_root, true);
     private static JsonElement Json(object input) => JsonSerializer.SerializeToElement(input);
     private JsonElement ActionFor(string file, bool preview, string? approved = "") =>

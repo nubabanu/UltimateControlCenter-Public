@@ -1181,6 +1181,7 @@ internal sealed class MainShellForm : Form
     private bool _wvInitializing;
     private bool _wvReady;
     private int _wvRecoveryAttempts;
+    private Panel? _recoveryPanel;
     private DateTime _lastRecoveryUtc = DateTime.MinValue;
     private Action<int>? _onDeviceChange;
 
@@ -1497,9 +1498,17 @@ internal sealed class MainShellForm : Form
 
     private bool IsWebViewBrowserAlive()
     {
-        if (_webView == null || _webView.IsDisposed || _webView.CoreWebView2 == null)
+        uint bpid;
+        try
+        {
+            if (_webView == null || _webView.IsDisposed || _webView.CoreWebView2 == null)
+                return false;
+            bpid = _webView.CoreWebView2.BrowserProcessId;
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
             return false;
-        uint bpid = _webView.CoreWebView2.BrowserProcessId;
+        }
         if (bpid == 0) return false;
         IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, bpid);
         if (hProc == IntPtr.Zero) return false;
@@ -1564,9 +1573,59 @@ internal sealed class MainShellForm : Form
             _ => "application/octet-stream"
         };
 
+    // Terminal failures need an explicit user choice. Never spawn browsers from a repeating timer.
+    private void PauseWebViewRecovery(string reason)
+    {
+        if (_recoveryPanel != null || _isShuttingDown || IsDisposed) return;
+        _wvReady = false;
+        _wvWatchdog.Stop();
+        _sharedTelemetryTimer.Stop();
+        _runner.Log("WebView2", "Recovery paused. Choose Retry or Open in browser.", reason, true);
+        var panel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, BackColor = Color.FromArgb(8, 17, 26),
+            ForeColor = Color.White, Padding = new Padding(28), AutoScroll = true,
+            FlowDirection = FlowDirection.TopDown, WrapContents = false
+        };
+        _recoveryPanel = panel;
+        panel.Controls.Add(new Label
+        {
+            Text = "UCC could not keep its embedded window open.\r\nAutomatic retries paused. The local service is still running.\r\n" + reason,
+            AutoSize = true, Padding = new Padding(0, 0, 0, 14), MaximumSize = new Size(640, 0)
+        });
+        var retry = new Button { Text = "Retry embedded window", AutoSize = true, ForeColor = Color.Black, BackColor = Color.White };
+        var browser = new Button { Text = "Open in browser", AutoSize = true, ForeColor = Color.Black, BackColor = Color.White };
+        var exit = new Button { Text = "Exit UCC", AutoSize = true, ForeColor = Color.Black, BackColor = Color.White };
+        panel.Controls.AddRange(new Control[] { retry, browser, exit });
+        Controls.Add(panel);
+        panel.BringToFront();
+        retry.Click += async (_, _) =>
+        {
+            if (_wvInitializing || _recoveryPanel != panel) return;
+            _recoveryPanel = null;
+            Controls.Remove(panel);
+            panel.Dispose();
+            _wvRecoveryAttempts = 0;
+            await InitOrRecreateWebViewAsync("Manual recovery", true);
+            if (_wvReady && !_isShuttingDown && !IsDisposed) _wvWatchdog.Start();
+        };
+        browser.Click += (_, _) =>
+        {
+            try
+            {
+                string edge = UniversalPlatformResolver.ResolveEdgeBrowserExe();
+                if (File.Exists(edge)) _runner.LaunchDetached(edge, $"--app=\"{_appUrl}\"");
+                else _runner.LaunchDetached(_appUrl);
+                Hide();
+            }
+            catch (Exception e) { browser.Text = "Open failed · " + e.GetType().Name + " · retry"; }
+        };
+        exit.Click += (_, _) => { _allowRealExit = true; Close(); };
+    }
+
     private async Task InitOrRecreateWebViewAsync(string reason, bool forceRecreate)
     {
-        if (_isShuttingDown || IsDisposed || _wvInitializing) return;
+        if (_isShuttingDown || IsDisposed || _wvInitializing || _recoveryPanel != null) return;
 
         if (DateTime.UtcNow - _lastRecoveryUtc > TimeSpan.FromMinutes(2))
             _wvRecoveryAttempts = 0;
@@ -1577,9 +1636,7 @@ internal sealed class MainShellForm : Form
             _lastRecoveryUtc = DateTime.UtcNow;
             if (_wvRecoveryAttempts > 4)
             {
-                _runner.Log("WebView2", "Max WebView2 recoveries reached — falling back to Edge App Host", reason, true);
-                _runner.LaunchDetached(UniversalPlatformResolver.ResolveEdgeBrowserExe(), $"--app=\"{_appUrl}\"");
-                Hide();
+                PauseWebViewRecovery("Retry limit reached · " + reason);
                 return;
             }
             _runner.Log("WebView2", $"Recreating WebView2 ({reason}) [attempt {_wvRecoveryAttempts}/4]", "", true);
@@ -1591,15 +1648,15 @@ internal sealed class MainShellForm : Form
         {
             if (_webView != null)
             {
-                try
-                {
-                    _sharedTelemetryTimer.Stop();
-                    DisposeSharedTelemetryBuffer();
-                    Controls.Remove(_webView);
-                    _webView.Dispose();
-                }
-                catch { }
+                var old = _webView;
                 _webView = null;
+                _sharedTelemetryTimer.Stop();
+                DisposeSharedTelemetryBuffer();
+                Controls.Remove(old);
+                try { old.Dispose(); } catch { }
+                // Give the old browser process time to release the user data directory.
+                if (forceRecreate) await Task.Delay(500 * Math.Max(1, _wvRecoveryAttempts));
+                if (_isShuttingDown || IsDisposed) return;
             }
 
             var wv = new WebView2
@@ -1694,13 +1751,21 @@ internal sealed class MainShellForm : Form
             };
             wv.CoreWebView2.ProcessFailed += (_, pf) =>
             {
+                if (_webView != wv || _recoveryPanel != null || _wvInitializing || !_wvReady) return;
                 _runner.Log("WebView2", $"ProcessFailed: {pf.ProcessFailedKind}", pf.Reason.ToString(), true);
                 if (_isShuttingDown || IsDisposed || !IsHandleCreated) return;
 
                 bool needsFullRecreate = pf.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited;
                 if (needsFullRecreate)
                 {
-                    try { BeginInvoke(new Action(async () => await InitOrRecreateWebViewAsync($"ProcessFailed:{pf.ProcessFailedKind}", forceRecreate: true))); } catch { }
+                    try
+                    {
+                        BeginInvoke(new Action(async () =>
+                        {
+                            if (_webView == wv && _wvReady) await InitOrRecreateWebViewAsync("Browser process exited", true);
+                        }));
+                    }
+                    catch { }
                 }
                 else if (pf.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
                       || pf.ProcessFailedKind == CoreWebView2ProcessFailedKind.FrameRenderProcessExited)
@@ -1711,6 +1776,7 @@ internal sealed class MainShellForm : Form
                         {
                             try
                             {
+                                if (_webView != wv || !_wvReady || _recoveryPanel != null) return;
                                 if (_webView?.CoreWebView2 != null) _webView.CoreWebView2.Reload();
                                 else await InitOrRecreateWebViewAsync($"ProcessFailed:{pf.ProcessFailedKind}", forceRecreate: true);
                             }
@@ -1815,9 +1881,7 @@ internal sealed class MainShellForm : Form
             string edgeExe = UniversalPlatformResolver.ResolveEdgeBrowserExe();
             if (File.Exists(edgeExe))
             {
-                _runner.LaunchDetached(edgeExe, $"--app=\"{_appUrl}\"");
-                _runner.Log("WebView2", "Fallback to Edge App Host", ex.Message, true);
-                Hide();
+                PauseWebViewRecovery("Initialization error · " + ex.GetType().Name);
                 return;
             }
 
@@ -1847,8 +1911,7 @@ internal sealed class MainShellForm : Form
                 catch { }
             }
 
-            _runner.LaunchDetached(_appUrl);
-            Hide();
+            PauseWebViewRecovery("WebView2 initialization failed · " + ex.GetType().Name);
         }
         finally
         {
@@ -2199,7 +2262,7 @@ internal sealed class MainShellForm : Form
         if (_initialStartupStarted || _isShuttingDown || IsDisposed) return;
         _initialStartupStarted = true;
         await InitOrRecreateWebViewAsync("Initial startup", forceRecreate: false);
-        if (!_isShuttingDown && !IsDisposed)
+        if (_wvReady && !_isShuttingDown && !IsDisposed)
             _wvWatchdog.Start();
     }
 

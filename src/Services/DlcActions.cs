@@ -86,7 +86,8 @@ public sealed partial class DlcAndIntegrityService
     {
         string key = "request-" + Guid.NewGuid().ToString("N");
         string target = "", label = "";
-        bool gog = store == "GOG";
+        store = store.Trim();
+        bool gog = store.Equals("GOG", StringComparison.OrdinalIgnoreCase);
         var item = new Delivery(id.Length <= 24 && Regex.IsMatch(id, @"^[\w-]+$") ? id : "", "", gog ? "GOG" : "Steam",
             "Rejected", "", "", DateTimeOffset.UtcNow, ValidId(parent) ? parent : "");
         Delivery Finish(string state, string detail)
@@ -105,7 +106,7 @@ public sealed partial class DlcAndIntegrityService
             }
             else
             {
-                if (store != "Steam" || !ValidId(id)) return Finish("Rejected", "Unsupported store or invalid Steam DLC ID.");
+                if (!store.Equals("Steam", StringComparison.OrdinalIgnoreCase) || !ValidId(id)) return Finish("Rejected", "Unsupported store or invalid Steam DLC ID.");
                 if (ReadRecord<DeliveryPreference>("policy")?.StoreOnly == true)
                     return Finish("Rejected", "Store only is enabled in the DLC dashboard. No download requested.");
                 CachedSteamDlcMeta? known;
