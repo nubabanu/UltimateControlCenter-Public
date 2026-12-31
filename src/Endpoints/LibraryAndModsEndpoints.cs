@@ -13,6 +13,14 @@ public static class LibraryAndModsEndpoints
 {
     public static void MapLibraryAndModsEndpoints(this IEndpointRouteBuilder app)
     {
+        app.MapPost("/api/av/desk", async (AvRequest request, CinemaAndSystemService cinemaSys,
+            GamesCoopAndOverlaysService games, GameOptimizationEngineService tuning, GameMetricsOverlayService metrics, CancellationToken ct) =>
+        {
+            try { return Results.Json(await cinemaSys.AvDeskAsync(request, games, tuning, metrics, ct)); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            { return Results.Json(new { ok=false, message="AV check failed", reason=ex.GetType().Name }); }
+        });
+
         // 1. Enriched Games Library (Metacritic, Steam %, Genres, Size, Ludusavi Safety & Match %)
         app.MapGet("/api/games", (HttpRequest req, TasteDiscoveryAndSpaceService tasteSpace) =>
         {

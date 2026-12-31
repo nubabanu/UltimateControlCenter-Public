@@ -13,7 +13,8 @@ UCC brings game libraries, media playback, display switching and audio controls 
 
 Windows sign-in startup is optional and opens Standard Edition in the system tray. Fresh installations check this repository for updates. Device control depends on your hardware. Some optional features require a network connection, third-party tools or your own service credentials.
 
-## Games, recovery and updates in v10.51.5
+## Games, recovery and updates in v10.51.6
+- **v10.51.6** adds Picture & sound under Movies and Games. Inspect source and output, set per-title profiles, review game file changes, compare samples and run read-only preflight checks.
 
 Open **Games → Updates & DLC → DLC dashboard** to review add-ons, evidence and launcher options. UCC separates your own ownership notes from local files, store prices and installation requests. Steam handles licenses and downloads. A matching depot number is only a hint. Other stores offer manual download links or launcher instructions. The **Store only** preference blocks Steam download requests from UCC, including AI actions.
 

@@ -28,6 +28,8 @@ public sealed class PerGameTuneRequest
     public string? OverrideLocalAppData { get; set; }
     public string? OverrideConfigDir { get; set; }
     public int? OverridePeakNits { get; set; }
+    public int? OverrideFps { get; set; }
+    public int? RenderPercent { get; set; }
 }
 
 public sealed record BackupFileEntry(string Original, string Backup);
@@ -829,6 +831,7 @@ public sealed partial class GameOptimizationEngineService
         bool isOptimal = qMode == "optimal";
         bool isHighFps = qMode == "high_fps";
         bool isMaxQ = qMode == "quality";
+        int cap=req.OverrideFps is >0 and <=1000 ? req.OverrideFps.Value : hw.RecommendedVrrCap;
         int targetPeakNits = req.OverridePeakNits ?? GetActivePeakNits(hw);
 
         JsonObject? optProfile = isOptimal
@@ -906,6 +909,7 @@ public sealed partial class GameOptimizationEngineService
                 {
                     foreach (var (k, v) in optEng) engMerged[k] = v;
                 }
+                if(req.RenderPercent is >=50 and <=100)engMerged["r.ScreenPercentage"]=req.RenderPercent.Value.ToString();
                 if (engMerged.Count > 0)
                 {
                     var (u, ch) = UpsertIniKeys(nxt, "SystemSettings", engMerged.Select(kv => (kv.Key, kv.Value)));
@@ -946,13 +950,18 @@ public sealed partial class GameOptimizationEngineService
                     var (u, ch) = UpsertIniKeys(nxt, "ScalabilityGroups", gusMerged.Select(kv => (kv.Key, kv.Value)));
                     if (ch.Count > 0) { nxt = u; fileChanges.AddRange(ch); }
                 }
+                if(!req.ExclusiveFullscreenVsyncOff && req.OverrideFps is >0 and <=1000)
+                {
+                    var (capped, capChanges)=UpsertIniKeys(nxt,"/Script/Engine.GameUserSettings",new[]{("FrameRateLimit",$"{cap}.000000")});
+                    if(capChanges.Count>0){nxt=capped;fileChanges.AddRange(capChanges);}
+                }
                 if (req.ExclusiveFullscreenVsyncOff)
                 {
                     var (u, ch) = UpsertIniKeys(nxt, "/Script/Engine.GameUserSettings", new[]
                     {
                         ("bUseVSync", "False"),
                         ("FullscreenMode", "0"),
-                        ("FrameRateLimit", $"{hw.RecommendedVrrCap}.000000")
+                        ("FrameRateLimit", $"{cap}.000000")
                     });
                     if (ch.Count > 0) { nxt = u; fileChanges.AddRange(ch); }
                 }
@@ -980,8 +989,9 @@ public sealed partial class GameOptimizationEngineService
                 if (req.ExclusiveFullscreenVsyncOff)
                 {
                     pairs.Add(("mat_vsync", "0"));
-                    pairs.Add(("fps_max", hw.RecommendedVrrCap.ToString()));
+                    pairs.Add(("fps_max", cap.ToString()));
                 }
+                else if(req.OverrideFps is >0 and <=1000)pairs.Add(("fps_max",cap.ToString()));
                 if (req.RawMouse) pairs.Add(("m_rawinput", "1"));
                 var (u, ch) = UpsertSpaceCfg(nxt, pairs);
                 if (ch.Count > 0) { nxt = u; fileChanges.AddRange(ch); }
@@ -1027,10 +1037,10 @@ public sealed partial class GameOptimizationEngineService
             LiveEventBus.Emit(
                 category: "action_applied",
                 title: $"Adaptive Tune Applied ({qMode}): {req.GameName}",
-                summary: $"Tuned {changes.Count} file(s) for {hw.GpuName} ({hw.TextureBudget} textures, {hw.RecommendedVrrCap} FPS cap)",
+                summary: $"Tuned {changes.Count} file(s) for {hw.GpuName} ({hw.TextureBudget} textures, {cap} FPS cap)",
                 severity: "success",
                 beforeValue: "Previous Config",
-                afterValue: $"{qMode} • {hw.RecommendedVrrCap} FPS Cap",
+                afterValue: $"{qMode} • {cap} FPS Cap",
                 details: changes,
                 refreshTargets: new[] { "games" },
                 source: "Game Optimization Engine");
@@ -1047,10 +1057,10 @@ public sealed partial class GameOptimizationEngineService
             skippedReadOnly = skippedRo,
             backupDir = (!req.DryRun && manifest.Files.Count > 0) ? bkDir : null,
             message = changes.Count == 0
-                ? $"Already optimally tuned ({qMode}) for {hw.GpuName} @ {hw.ActiveHz}Hz!"
+                ? $"No writable setting changes ({qMode}). Check skipped files and supported settings."
                 : req.DryRun
-                    ? $"Preview ({qMode}): {changes.Count} file(s) would be tuned for {hw.GpuName} ({hw.TextureBudget} textures, {hw.RecommendedVrrCap} cap)."
-                    : $"Tuned {changes.Count} file(s) [{qMode}] for {hw.GpuName} ({hw.TextureBudget} textures, {hw.RecommendedVrrCap} cap) with 1-click Undo backup!"
+                    ? $"Preview ({qMode}): {changes.Count} file(s) would be tuned for {hw.GpuName} ({hw.TextureBudget} textures, {cap} cap)."
+                    : $"Tuned {changes.Count} file(s) [{qMode}] for {hw.GpuName} ({hw.TextureBudget} textures, {cap} cap) with 1-click Undo backup!"
         };
     }
 
@@ -1226,7 +1236,11 @@ public sealed partial class GameOptimizationEngineService
         if (!File.Exists(mp)) return new { ok = false, message = "Backup manifest missing." };
 
         var manifest = JsonSerializer.Deserialize<TuneBackupManifest>(File.ReadAllText(mp), JsonOpts);
+        if(manifest==null || manifest.Files.Any(x=>!File.Exists(x.Backup)))
+            return new {ok=false,message="Incomplete backup. Recovery files retained."};
         int restored = RestoreManifest(manifest);
+        if(restored==0 || restored!=manifest.Files.Count+manifest.Registry.Count)
+            return new {ok=false,restored,message="Partial restore. Recovery files retained."};
         Directory.Delete(latest.FullName, recursive: true);
         _runner.Log("Adaptive Tune", $"Reverted {restored} file(s) for {manifest?.GameName ?? gameId}");
         LiveEventBus.Emit(

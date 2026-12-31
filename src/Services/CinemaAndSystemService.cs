@@ -82,7 +82,7 @@ public sealed class JellyfinBridgeConfig
     public bool ActiveStreamGuard { get; set; } = true;
 }
 
-public sealed class CinemaAndSystemService
+public sealed partial class CinemaAndSystemService
 {
     private static readonly HttpClient SharedMetaHttp = CreateMetaHttp();
     private static readonly HttpClient OpenSubHttp = CreateOpenSubHttp();
@@ -2861,13 +2861,7 @@ end)
             {
                 int tvNits = new HdrGuardAndModUpdaterService(_runner).LoadNitsConfig().Tv48PeakNits;
                 if (tvNits < 400) tvNits = 800;
-                string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
-                if (File.Exists(mpvConf))
-                {
-                    string raw = File.ReadAllText(mpvConf);
-                    string next = Regex.Replace(raw, @"(?m)^target-peak=\d+", $"target-peak={tvNits}");
-                    if (next != raw) File.WriteAllText(mpvConf, next, new UTF8Encoding(false));
-                }
+                // mpv output is scoped to this file through launch options.
                 using var vrKey = Registry.CurrentUser.OpenSubKey(@"Software\MPC-BE Filters\MPC Video Renderer", writable: true);
                 vrKey?.SetValue("HdrDisplayNits", tvNits, RegistryValueKind.DWord);
             }
@@ -2886,7 +2880,8 @@ end)
             {
                 var nCfg = new HdrGuardAndModUpdaterService(_runner).LoadNitsConfig();
                 bool onTvNow = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode.Contains("TV", StringComparison.OrdinalIgnoreCase);
-                int activeNits = onTvNow ? nCfg.Tv48PeakNits : nCfg.Desk32PeakNits;
+                int activeNits = onTvNow ? nCfg.Tv48PeakNits : NativeDisplaySwitchHelper.GetPrimaryRefreshRateHz() >= 360
+                    ? nCfg.Desk480PeakNits : nCfg.Desk32PeakNits;
                 if (activeNits < 400) activeNits = onTvNow ? 800 : 1200;
                 string mpvConf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "mpv", "mpv.conf");
                 if (File.Exists(mpvConf))
@@ -2939,35 +2934,37 @@ end)
             string extAudioOpt = preferredDub != null ? ",ucc_ext_audio=1" : "";
             string secSubOpt = !string.IsNullOrEmpty(dualSlangList) ? $",ucc_sec_slang={dualSlangList}" : "";
             string subFilesAutoArg = !string.IsNullOrEmpty(dualSlangList) ? " --sub-auto=fuzzy --secondary-sub-pos=8" : "";
-            string delayArgs = (subDelayMs != 0 ? $" --sub-delay={(subDelayMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture)}" : "")
-                             + (audioDelayMs != 0 ? $" --audio-delay={(audioDelayMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture)}" : "");
-
-            // Skip heavy 2x CNN luma upscaler compile/load when source video is already native 2160p/4K (keep KrigBilateral chroma!)
-            bool isAlreadyNative4K = Regex.IsMatch(Path.GetFileName(videoFile), @"(?i)(2160p|\b4K\b|\bUHD\b)");
-            string native4KShaderOverride = (isAlreadyNative4K && (playState.MpvUpscaler ?? "").Contains("FSRCNNX", StringComparison.OrdinalIgnoreCase))
-                ? " --glsl-shaders=\"~~/shaders/KrigBilateral.glsl;~~/shaders/SSimDownscaler.glsl\""
-                : "";
+            var media = await ProbeAvAsync(videoFile);
+            var activeScreen = ScreenNow();
+            var outputs = Outputs();
+            string avKey = AvKey("film", videoFile);
+            var policy = ActiveRules(avKey, activeScreen, outputs);
+            var german = effSubLang is "de" or "deu" or "ger" ? GermanSidecar(videoFile) : null;
+            var measured = KnownTiming(avKey, videoFile, german);
+            var options = AvOptions(media, activeScreen, policy with {Timing="off"}, null, false, subDelayMs, audioDelayMs);
+            string delayArgs = string.Concat(options.Select(opt => $" --{opt.Key}={opt.Value}"));
+            if (outputs.Any(o=>o.Id==policy.Route) && WasapiRoute(policy.Route) is {} route)
+                delayArgs += " --audio-device=" + route;
+            if (german != null && effDualSub == "off")
+                delayArgs += $" --sub-auto=no --sub-file=\"{german}\"";
+            string native4KShaderOverride = ShaderPolicy(policy, media, activeScreen, playState.MpvUpscaler);
 
             string scriptArg = File.Exists(luaPath) ? $" --script=\"{luaPath}\" --script-opts=ucc_out=\"{telDir}\"{extAudioOpt}{secSubOpt}" : "";
             string mpvArgs = $"\"{videoFile}\" --fullscreen --d3d11-flip=no --video-sync=audio --idle=no --gpu-shader-cache-dir=\"{shaderCacheDir}\"{native4KShaderOverride} --input-ipc-server=\\\\.\\pipe\\ucc-mpv --save-position-on-quit=yes --resume-playback=yes --write-filename-in-watch-later-config=yes --watch-later-dir=\"{wlDir}\"{startArg}{mpvLang}{subFilesAutoArg}{delayArgs}{mpvDubArgs}{scriptArg}";
             _runner.LaunchDetached(mpvExe, mpvArgs);
+            _ = FollowPlaybackAsync(videoFile, media, activeScreen, german, german!=null && measured==null && media.Subs.Length>0, subDelayMs, audioDelayMs, measured);
 
             if (needBgPrimarySub || needBgDualSub)
             {
                 _ = FetchAndHotAttachSubtitlesToRunningMpvAsync(videoFile, effSubLang, needBgPrimarySub, effDualSub, needBgDualSub);
             }
-            string msg = player switch
-            {
-                "CoupleCouchTv" => $"Date-Night Neural 4K on 48\" LG TV + 2 Headphones (800 nits): {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}",
-                "TvSpeakersCinema" => $"Big-Screen Neural 4K on 48\" LG TV + TV Speakers (800 nits): {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}",
-                "TvPlusSpeakersCinema" => $"Room-Surround Neural 4K on 48\" LG TV + Logitech Speakers (800 nits): {Path.GetFileName(videoFile)}{langTag}{resumeSuffix}",
-                _ => $"Launched {Path.GetFileName(videoFile)} in mpv Neural 4K ({playState.MpvUpscaler} + KrigBilateral + 10-bit HDR){langTag}{resumeSuffix}!"
-            };
+            string msg = $"mpv • {Path.GetFileName(videoFile)} • {media.Width}×{media.Height} • {media.Transfer} → {options.GetValueOrDefault("target-trc","player")} • {activeScreen.Mode}{langTag}{resumeSuffix}";
             return new
             {
                 ok = true,
                 player = "mpv",
-                upscaler = playState.MpvUpscaler,
+                upscaler = native4KShaderOverride.Length > 0 ? "native" : playState.MpvUpscaler,
+                requested = options,
                 audioLang = effAudioLang,
                 subLang = effSubLang,
                 resumedAt = resumedLabel,
@@ -3230,17 +3227,19 @@ end)
             var sync = new LinearSyncSolution(1.0, 0, isExactMovieHash ? "exact_moviehash" : "not_needed", 0, 1.0, false);
             if (!isExactMovieHash && durationSec >= 180 && cues.Count >= 10)
             {
-                var (refOnsets, _) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: verdict.IssueCode == "fps_speed_drift");
+                var (refOnsets, _) = await GetReferenceOnsetsForVideoAsync(allowFullPacketScan: embeddedSubStreams > 0);
                 if (refOnsets.Count >= 8)
                 {
-                    sync = UniversalSubtitleMatchAndSyncEngine.SolveLinearSubtitleSync(refOnsets, cues);
+                    var measuredFit = CinemaTiming.Measure(cues.Select(x=>x.StartMs), refOnsets);
+                    sync = new LinearSyncSolution(measuredFit.Speed, measuredFit.DelayMs, measuredFit.Reason, measuredFit.After,
+                        measuredFit.After/(double)Math.Max(1,measuredFit.Samples),measuredFit.Reliable);
                     if (sync.HasChange)
                     {
                         cleanSrt = UniversalSubtitleMatchAndSyncEngine.TransformSrtTimestampsLinear(cleanSrt, sync.Scale, sync.OffsetMs);
                         cues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(cleanSrt);
                         var postVerdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(cues, cleanSrt, durationSec, isSilentOrShort);
-                        if (postVerdict.IsValidForSave)
-                            verdict = postVerdict;
+                        if (!postVerdict.IsValidForSave) return (false, "", postVerdict, sync);
+                        verdict = postVerdict;
                     }
                 }
             }
@@ -4864,6 +4863,7 @@ end)
                         var nCfg = hdrSvc.LoadNitsConfig();
                         bool onTvNow = NativeDisplaySwitchHelper.GetActiveDisplayInfo().Mode.Contains("TV", StringComparison.OrdinalIgnoreCase);
                         if (onTvNow) nCfg.Tv48PeakNits = Math.Clamp(clampedNits, 400, 1500);
+                        else if (NativeDisplaySwitchHelper.GetPrimaryRefreshRateHz() >= 360) nCfg.Desk480PeakNits = Math.Clamp(clampedNits, 400, 2000);
                         else nCfg.Desk32PeakNits = Math.Clamp(clampedNits, 400, 2000);
                         hdrSvc.SaveNitsConfig(nCfg);
                     }
@@ -5504,7 +5504,7 @@ end)
                 }
                 catch { }
             }
-            return (string.IsNullOrEmpty(lastErr), lastErr);
+            return (seen == expected && string.IsNullOrEmpty(lastErr), seen == expected ? lastErr : "Missing mpv acknowledgement");
         }
         catch (Exception ex)
         {

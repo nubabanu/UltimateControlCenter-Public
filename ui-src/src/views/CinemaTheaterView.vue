@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
 import {
   store, api, notify, filmPosterUrl, setAmbientAura, loadFilms,
   openAutoTuneModal, quickAutoTuneAndLaunch, loadDashboard, switchTab, openWatchOrPlayTogether,
@@ -759,6 +759,7 @@ function spinRoulette() {
   if (!pool.length) { notify('No downloaded local films in current filter!', true); return; }
   rouletteWinner.value = pool[Math.floor(Math.random() * pool.length)];
 }
+const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
 </script>
 
 <template>
@@ -769,6 +770,7 @@ function spinRoulette() {
         <p class="section-desc">{{ store.films.length }} Local Vault • {{ addedOnlyFilms.length }} Added (Not Downloaded) — Per-Film 35mm/4K Shaders, Resume Playback &amp; built-in Discover &amp; Acquire.</p>
       </div>
       <div class="btn-row">
+        <AvDesk kind="film" />
         <button class="btn btn-gold" :class="subTab === 'library' ? 'tab-active' : 'tab-idle'" @click="subTab = 'library'">
           <BreezeIcon name="film" :size="13" /> Library ({{ store.films.length + addedOnlyFilms.length }})
         </button>

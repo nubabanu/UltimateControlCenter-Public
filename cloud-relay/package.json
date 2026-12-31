@@ -1,6 +1,6 @@
 {
   "name": "ucc-party-relay",
-  "version": "10.51.5",
+  "version": "10.51.6",
   "private": true,
   "type": "module",
   "scripts": {

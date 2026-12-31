@@ -78,11 +78,13 @@ const installedCount = computed(() => store.games.length ? store.games.filter(g 
 const coopCount = computed(() => store.games.length ? store.games.filter(g => g.isCoop).length : '--');
 const vortexCount = computed(() => store.vortexData?.enabledModsCount ?? '--');
 const isStreamlined = computed(() => store.uiMode === 'streamlined');
+const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
 </script>
 
 <template>
   <div class="hub-shell">
     <div class="hub-subnav" role="tablist" aria-label="Consolidated Games Hub">
+        <AvDesk kind="game" />
       <button class="btn btn-sm btn-emerald" :class="section === 'library' ? 'tab-active' : 'tab-idle'" @click="section = 'library'">
         <BreezeIcon name="gamepad" :size="13" /> Library
         <span class="hub-pill">{{ totalGames }}</span>

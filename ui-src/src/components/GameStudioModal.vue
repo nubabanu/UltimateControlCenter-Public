@@ -1470,7 +1470,7 @@ async function openDossierMediaBridge(kind) {
             <div style="font-size:11.5px;color:var(--text-muted);">
               <span>RTSS D3D12/DXGI Hook:</span>
               <span class="badge" :class="rtssHookEnabled ? 'badge-emerald' : 'badge-amber'" style="margin-left:6px;">
-                {{ rtssHookEnabled ? 'Hook Active (ON)' : 'Hook Disabled (Safe D3D12)' }}
+                {{ rtssHookEnabled ? 'Hook allowed' : 'Hook disabled' }}
               </span>
             </div>
             <button class="btn btn-sm" :class="rtssHookEnabled ? 'btn-amber' : 'btn-emerald'" @click="toggleGameRtssHook">

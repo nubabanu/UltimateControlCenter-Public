@@ -1049,6 +1049,53 @@ public sealed class GamesCoopAndOverlaysService
         }
 
         // Order: Installed first (alphabetical) or pure alphabetical? Pure alphabetical makes searching/browsing predictable while filter chips let user view All / Installed / Cloud!
+        // Keep separate library identities and play history. Share evidence only for identical executable paths.
+        var appGroups = games.Where(x => x["isInstalled"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true
+                && Path.IsPathFullyQualified(x["exe"]?.ToString()??""))
+            .GroupBy(x=>x["exe"]!.ToString(),StringComparer.OrdinalIgnoreCase);
+        var installs=hdrList.Concat(skList).Concat(optiList).Concat(dxvkList).Where(m=>m["installed"]?.GetValue<bool>()==true).ToArray();
+        foreach(var group in appGroups)
+        {
+            var primary=group.OrderByDescending(g=>g["hasCustomRtss"]?.GetValue<bool>()==true)
+                .ThenByDescending(g=>!string.IsNullOrEmpty(g["profileFile"]?.ToString())).First();
+            string exeName=Path.GetFileName(group.Key);
+            var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(exeName);
+            var evidence=new JsonArray();
+            string folder=Path.GetDirectoryName(group.Key)??"";
+            foreach(var mod in installs.Where(x=>string.Equals(x["exe_dir"]?.ToString().TrimEnd('\\'),folder,StringComparison.OrdinalIgnoreCase)
+                || group.Any(g=>MatchesGame(x,g["name"]?.ToString()??"",g["dir"]?.ToString()??""))))
+            {
+                var files=new JsonArray();
+                if(mod["files_added"] is JsonArray additions)
+                foreach(var entry in additions)
+                {
+                    if(entry==null) continue;
+                    string path=entry.ToString();
+                    if(Path.GetExtension(path).ToLowerInvariant() is not (".dll" or ".asi" or ".addon" or ".addon32" or ".addon64"))continue;
+                    if(!Path.IsPathFullyQualified(path))path=Path.Combine(folder,path);
+                    if(path.StartsWith(@"\\",StringComparison.Ordinal)||UniversalPlatformResolver.ShouldSkipSleepingStorage(path))continue;
+                    files.Add(new JsonObject{["name"]=Path.GetFileName(path),["present"]=File.Exists(path)});
+                }
+                evidence.Add(new JsonObject{["tool"]=mod["mod"]?.ToString(),["files"]=files});
+            }
+            foreach(var rec in group)
+            {
+                if(rec!=primary)
+                    foreach(string field in new[]{"fpsCap4K240","fpsCapFHD480","fpsCapTV120","hasCustomRtss"})
+                        if(primary[field]!=null)rec[field]=primary[field]!.DeepClone();
+                foreach(var (flag,id) in new[]{("hasRenoOrLuma","hdrGameKey"),("hasOptiScaler","optiGameKey"),("hasDxvk","dxvkGameKey"),("hasSpecialK","skGameKey")})
+                {
+                    var provider=group.FirstOrDefault(c=>c[flag]?.GetValue<bool>()==true);
+                    if(provider==null || provider==rec)continue;
+                    rec[flag]=true;
+                    rec[id]=provider[id]?.DeepClone();
+                    if(flag is "hasRenoOrLuma" or "hasSpecialK")rec["hdrStatus"]=provider["hdrStatus"]?.DeepClone();
+                }
+                if(hook.HasValue)rec["rtssHookEnabled"]=hook.Value;
+                rec["avHookOverride"]=hook;
+                rec["avEvidence"]=evidence.DeepClone();
+            }
+        }
         _cachedGames = games.OrderBy(g => g["name"]!.GetValue<string>(), StringComparer.OrdinalIgnoreCase).ToList();
         _lastGamesLoad = DateTime.UtcNow;
         return _cachedGames;

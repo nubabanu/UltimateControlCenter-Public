@@ -849,7 +849,7 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
     /// Extracts exact packet PTS timestamps (in ms) from ANY embedded subtitle stream (0:s:0) in &lt; 2s —
     /// works even for non-OCR DVD VobSub and BluRay PGS bitmap subtitle tracks!
     /// </summary>
-    public static async Task<List<long>> ExtractEmbeddedSubtitlePacketTimestampsMsAsync(ProcessRunner runner, string videoPath)
+    public static async Task<List<long>> ExtractEmbeddedSubtitlePacketTimestampsMsAsync(ProcessRunner runner, string videoPath, int? trackIndex = null, bool pgs = false)
     {
         var list = new List<long>();
         if (string.IsNullOrWhiteSpace(videoPath) || !File.Exists(videoPath) || !File.Exists(ProcessRunner.FfprobeExe))
@@ -859,7 +859,8 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
         {
             var res = await runner.RunProcessAsync(
                 ProcessRunner.FfprobeExe,
-                ["-v", "error", "-select_streams", "s:0", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", videoPath],
+                ["-v", "error", "-protocol_whitelist", "file", "-select_streams", trackIndex?.ToString(CultureInfo.InvariantCulture) ?? "s:0",
+                 "-show_entries", "packet=pts_time,size", "-of", "csv=p=0", videoPath],
                 35_000,
                 logActivity: false);
             if (!res.Ok || string.IsNullOrWhiteSpace(res.StdOut))
@@ -868,7 +869,10 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
             long lastMs = -5000;
             foreach (var rawLine in res.StdOut.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
             {
-                string firstCol = rawLine.Split(',')[0].Trim();
+                var cols = rawLine.Split(',');
+                // PGS clear packets are not new dialogue onsets. Short text cues are valid.
+                if (pgs && cols.Length > 1 && int.TryParse(cols[1], out int bytes) && bytes <= 100) continue;
+                string firstCol = cols[0].Trim();
                 if (double.TryParse(firstCol, NumberStyles.Float, CultureInfo.InvariantCulture, out double ptsSec) && ptsSec >= 0)
                 {
                     long ms = (long)Math.Round(ptsSec * 1000.0);
