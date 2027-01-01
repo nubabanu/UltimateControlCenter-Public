@@ -79,6 +79,30 @@ public sealed class OverlayHudTests
     }
 
     [Fact]
+    public void HardwareWarningsCountAsProblematicRegardlessOfScore()
+    {
+        var record = new GamePerfRecord { AvgFps = 100, Low1Fps = 50, WheaTotal = 1 };
+        var result = GameMetricsOverlayService.DiagnoseGame(record, (false, 0, "", false, ""));
+        Assert.Equal("Check hardware", result.Tier);
+        Assert.True(GameMetricsOverlayService.IsProblematicTier(result.Tier));
+        Assert.True(GameMetricsOverlayService.IsProblematicTier("Problematic"));
+        Assert.False(GameMetricsOverlayService.IsProblematicTier("Smooth"));
+        Assert.False(GameMetricsOverlayService.IsProblematicTier("Minor Dips"));
+    }
+
+    [Fact]
+    public void RtssCleanupRetriesOnlyAtShutdownAndGivesUpIfStillBusy()
+    {
+        int checks = 0;
+        bool FreeAfterTwoChecks() => ++checks > 2;
+        Assert.False(GameMetricsOverlayService.WaitForRtssSlot(FreeAfterTwoChecks, shutdown: false));
+        Assert.Equal(1, checks);
+        Assert.True(GameMetricsOverlayService.WaitForRtssSlot(FreeAfterTwoChecks, shutdown: true));
+        Assert.Equal(3, checks);
+        Assert.False(GameMetricsOverlayService.WaitForRtssSlot(() => false, shutdown: true));
+    }
+
+    [Fact]
     public void RefuseUnsupportedAndOutOfBoundsSlotTables()
     {
         Assert.True(GameMetricsOverlayService.ValidOsdBounds(128,512,2,1152));

@@ -142,7 +142,7 @@ public sealed class GameAutoDiagnosticsService
         try { perfRaw = await _perf.GetOverviewAsync(false); } catch { }
         try { adrRaw = _perf.GetAdrenalinHealth(); } catch { }
 
-        bool gameModeOn = true, gameDvrOff = true, expoLikelyOff = false, pcieHealthy = true, isAmd = true;
+        bool gameModeOn = true, gameDvrOff = true, belowReference = false, pcieHealthy = true, isAmd = true;
         int whea14d = 0, problemDevices = 0, disabledDevices = 0;
         double shaderMb = 0;
         string powerPlan = "Unknown", powerPlanGuid = "", hagsLabel = "Default", gpuProfile = _hwTv.GetCurrentGpuProfile();
@@ -163,7 +163,7 @@ public sealed class GameAutoDiagnosticsService
                     if (osEl.TryGetProperty("powerPlanGuid", out var ppg)) powerPlanGuid = ppg.GetString() ?? "";
                     if (osEl.TryGetProperty("hagsLabel", out var hg)) hagsLabel = hg.GetString() ?? "Default";
                 }
-                if (pr.TryGetProperty("ram", out var rEl) && rEl.TryGetProperty("expoLikelyOff", out var ex)) expoLikelyOff = ex.GetBoolean();
+                if (pr.TryGetProperty("ram", out var rEl) && rEl.TryGetProperty("belowReference", out var ex)) belowReference = ex.GetBoolean();
                 if (pr.TryGetProperty("gpu", out var gEl))
                 {
                     if (gEl.TryGetProperty("isAmd", out var amd)) isAmd = amd.GetBoolean();
@@ -224,16 +224,13 @@ public sealed class GameAutoDiagnosticsService
             if (rec.WheaTotal > 0)
             {
                 causes.Add(MakeCause("WHEA_UNSTABLE", "critical", "stability", "Hardware Faults During Gameplay", $"{rec.WheaTotal} WHEA error(s) logged while running {rec.ExeName}."));
-                if (isAmd && !gpuProfile.Equals("Stock", StringComparison.OrdinalIgnoreCase))
-                    fixes.Add(MakeFix("gpu_stock", "Switch GPU Back to AMD Stock", "Eliminate GPU/VRAM overclock instability while troubleshooting WHEA errors.", "High", "Undoable", true, "setGpuProfile", new { mode = "Stock" }, "Restores factory clocks/voltage; reversible anytime."));
+                fixes.Add(MakeFix("hardware_baseline", "Review hardware stability", "Save custom settings and check one factory baseline at a time. Review Windows events before loading the GPU.", "High", "Manual", false, "", null, "Compare repeatable sessions after the problem is resolved."));
             }
-            if (rec.MaxThermalLimitPct >= 98 || rec.PeakCpuTemp >= 88 || rec.PeakGpuHotSpot >= 95 || rec.PeakGpuMemTemp >= 94)
+            if (rec.MaxThermalLimitPct >= 98 || rec.PeakCpuTemp >= 88 || rec.PeakGpuTemp >= 90 || rec.PeakGpuHotSpot >= 95 || rec.PeakGpuMemTemp >= 94)
             {
-                causes.Add(MakeCause("THERMAL_THROTTLE", "critical", "thermal", "Thermal Throttling Detected",
-                    $"Peaks: CPU {F1(rec.PeakCpuTemp)} °C • GPU Hot Spot {F1(rec.PeakGpuHotSpot)} °C • Mem {F1(rec.PeakGpuMemTemp)} °C • Thermal Limit {rec.MaxThermalLimitPct:0}%."));
-                if (isAmd && !gpuProfile.Equals("Quiet", StringComparison.OrdinalIgnoreCase))
-                    fixes.Add(MakeFix("gpu_quiet", "Switch GPU to Quiet Efficiency (~260 W)", "Lowers Hot Spot & GDDR6 memory temps dramatically with quieter fan acoustics.", "High", "Undoable", true, "setGpuProfile", new { mode = "Quiet" }, "Drops peak heat ~8–15 °C vs 347 W OC."));
-                fixes.Add(MakeFix("bios_thermals", "Check AIO Pump & BIOS PBO Limits", "Ensure DeepCool pump curve is 70–100% and ASRock PBO stays at 142/110/170 W (not unlocked 293 W).", "Medium", "Manual", false, "", null, "Prevents CPU clock drops and thermal shutdowns."));
+                causes.Add(MakeCause("THERMAL_REVIEW", "critical", "thermal", "Check cooling before increasing load",
+                    $"Recorded peaks in °C (zero means unavailable). CPU {F1(rec.PeakCpuTemp)} · GPU {F1(rec.PeakGpuTemp)} · Hotspot {F1(rec.PeakGpuHotSpot)} · Memory {F1(rec.PeakGpuMemTemp)}."));
+                fixes.Add(MakeFix("cooling_review", "Check fan response and airflow", "Pause load tests. Check the driver settings and fan readings in Performance. Verify all fans with the card maker's diagnostics.", "High", "Manual", false, "", null, "If overheating continues at factory clocks, arrange a cooling inspection."));
             }
             if (rec.MaxPptLimitPct >= 99 || rec.MaxTdcLimitPct >= 99 || rec.MaxEdcLimitPct >= 99)
             {
@@ -244,8 +241,8 @@ public sealed class GameAutoDiagnosticsService
             {
                 causes.Add(MakeCause("GPU_BOUND", rec.AvgFps < 60 ? "warn" : "info", "bottleneck", "GPU-Bound Workload",
                     $"Average GPU utilization {F1(rec.AvgGpuUtil)}% at {F1(rec.AvgFps)} AVG FPS."));
-                if (isAmd && rec.AvgFps < 90 && !gpuProfile.Equals("Tuned", StringComparison.OrdinalIgnoreCase) && rec.WheaTotal == 0 && rec.PeakGpuHotSpot < 94)
-                    fixes.Add(MakeFix("gpu_tuned", "Enable Validated Max OC (347 W)", "GPU is the bottleneck and temperatures are safe — extra headroom boosts FPS directly.", "High", "Undoable", true, "setGpuProfile", new { mode = "Tuned" }, "Typically +6–12% GPU FPS."));
+                if (rec.WheaTotal==0 && rec.PeakGpuTemp is >0 and <90 && rec.PeakGpuHotSpot is >0 and <95 && rec.PeakGpuMemTemp<94)
+                    fixes.Add(MakeFix("gpu_compare", "Compare two graphics settings", "Use Benchmark lab with the same gameplay route. Keep output resolution fixed and test one effect or quality upscaling.", "Medium", "Manual", false, "", null, "Check 1% lows, P99 frame time and temperature before choosing."));
             }
             else if (rec.AvgGpuUtil > 5 && rec.AvgGpuUtil < 84)
             {
@@ -309,14 +306,6 @@ public sealed class GameAutoDiagnosticsService
                 "Sets High Performance power plan, turns Windows Game Mode ON, and disables silent background GameDVR recording.",
                 "Medium", "Undoable", true, "applyOptimalOsPreset", new { }, "Lower background CPU/GPU overhead (Undo backup saved)."));
         }
-        if (isAmd && UserCustomizationAndRulesService.DetectIsOwnerRigFast() && gpuProfile.Equals("Quiet", StringComparison.OrdinalIgnoreCase) && whea14d == 0 && (liveSnap.GpuHotSpot ?? 50) < 90 && !fixes.Any(f => f.Id == "gpu_tuned"))
-        {
-            causes.Add(MakeCause("GPU_QUIET_CAP", "info", "bottleneck", "GPU Currently in Quiet Efficiency Profile (~260 W)",
-                "Quiet profile lowers max clocks & power cap (-8%). Switch to Tuned (347 W) when you want maximum 4K FPS and 1% Lows."));
-            fixes.Add(MakeFix("gpu_tuned", "Switch GPU to Validated Max OC (347 W)",
-                "Restores full 2650 MHz core / 2248 MHz VRAM / +20% power headroom (0 WHEA errors, thermals healthy).",
-                "High", "Undoable", true, "setGpuProfile", new { mode = "Tuned" }, "Full RX 6950 XT performance headroom."));
-        }
         if (liveSnap.TopVramStealers != null && liveSnap.TopVramStealers.Count > 0)
         {
             double stealerMbTotal = 0;
@@ -350,10 +339,10 @@ public sealed class GameAutoDiagnosticsService
                 "Forces games to rebuild clean shaders (first launch may briefly stutter). Only needed after driver updates or corruption.",
                 "Low", "Safe", true, "clearShaderCache", new { }, "Fixes post-driver-update corruption; skip if games run cleanly."));
         }
-        if (expoLikelyOff)
+        if (belowReference)
         {
-            causes.Add(MakeCause("RAM_EXPO_OFF", "warn", "bios", "RAM Below Rated Speed (EXPO/XMP Off)", "Low memory bandwidth directly hurts 1% Low framerates."));
-            fixes.Add(MakeFix("bios_expo", "Enable EXPO / XMP in BIOS", "Windows cannot safely toggle RAM profiles — enable EXPO/XMP in ASRock OC Tweaker.", "High", "Manual", false, "", null, "Significant 1% Low uplift in CPU-bound games."));
+            causes.Add(MakeCause("RAM_REFERENCE", "warn", "bios", "Memory below this kit's reference", "A lower configured rate does not identify a firmware reset or establish an FPS loss."));
+            fixes.Add(MakeFix("bios_memory", "Review memory rate", "Check the comparison target in Performance. Review supported profiles in your board manual after the PC is stable.", "Medium", "Manual", false, "", null, "Check stability and compare the same gameplay route after a change."));
         }
         if (!pcieHealthy)
             causes.Add(MakeCause("PCIE_DOWNGRADED", "warn", "bios", "GPU PCIe Link Below Max Spec", "Check riser cable / slot seating / BIOS PCIe Gen setting."));
@@ -434,7 +423,7 @@ public sealed class GameAutoDiagnosticsService
             systemHealth = new
             {
                 gpuProfile, isAmd, powerPlan, powerPlanGuid, gameModeOn, gameDvrOff, hagsLabel,
-                expoLikelyOff, pcieHealthy, whea14d, problemDevices, disabledDevices, shaderMb,
+                belowReference, pcieHealthy, whea14d, problemDevices, disabledDevices, shaderMb,
                 adlConnected = liveSnap.AdlConnected,
                 gpuTemp = liveSnap.GpuTemp,
                 gpuHotSpot = liveSnap.GpuHotSpot,

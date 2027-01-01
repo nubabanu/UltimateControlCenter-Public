@@ -7,7 +7,7 @@ namespace UltimateControlCenter.Services;
 
 public sealed record ExperienceRequest(string Kind,string Id="",string Action="inspect",string Goal="auto",
     string Scope="title",string Revision="",AvProfile? Profile=null,int Seconds=15,int Wait=0,int MinFps=0,
-    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85,bool Confirmed=false);
+    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85,bool Confirmed=false,string KitId="",int? MemoryTargetMt=null);
 
 public sealed record ExperienceTitle(string Id,string Title,string File,JsonObject? Game=null);
 
@@ -144,13 +144,32 @@ public sealed partial class CinemaAndSystemService
 
     public async Task<object> ExperienceAsync(ExperienceRequest r,GamesCoopAndOverlaysService games,HardwareAndTvService hw,
         TvSeriesService series,CollectionsAndMusicDlService music,MusicAndQobuzService ost,GameMetricsOverlayService metrics,
-        InputTuningService input,UniversalGameUpdaterService updates,DlcAndIntegrityService dlc,CancellationToken ct)
+        InputTuningService input,UniversalGameUpdaterService updates,DlcAndIntegrityService dlc,CancellationToken ct,PerformanceDriversService? perf=null)
     {
         static object Error(string message)=>new {ok=false,message};
         if(r.Kind is not ("game" or "film" or "music" or "tv") || r.Scope is not ("library" or "title" or "output")
             || r.Goal is not ("auto" or "balanced" or "detail" or "latency" or "quiet" or "night" or "voice" or "clean")
-            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start"))
+            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start" or "tuning-health" or "memory-target"))
             return Error("Unknown choice.");
+        if(r.Action is "tuning-health" or "memory-target")
+        {
+            if(r.Kind!="game")return Error("Choose Games.");
+            if(r.Action=="memory-target" && (!r.Confirmed || string.IsNullOrWhiteSpace(r.KitId) || PcProfileManager.LocalOnly))
+                return Error("Confirm the comparison target on this PC first.");
+            return await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var memory = r.Action=="memory-target" ? TuningHealth.SetTarget(r.KitId,r.MemoryTargetMt) : TuningHealth.Read();
+                if (r.Action=="memory-target" && memory.Ok) perf?.InvalidateOverviewCache();
+                var live = metrics.GetLiveSnapshot();
+                bool fresh = live.SampledAtTick>0 && Environment.TickCount64-live.SampledAtTick is >=0 and <=2500;
+                var tuning = GpuTuningReadback.Read();
+                return new {ok=memory.Ok,message=memory.Message,memory,requested=hw.GetCurrentGpuProfile(),tuning,
+                    blocked=HardwareAndTvService.TuningBlock(memory,live,Environment.TickCount64),
+                    sampledUtc=DateTimeOffset.UtcNow, fresh, sensors=fresh ? new {live.GpuTemp,live.GpuHotSpot,live.GpuMemTemp,
+                        live.GpuFanRpm,live.GpuFanPct,live.GpuPower,live.GpuPowerSource,live.GpuUtil,live.GpuVoltageMv,live.TelemetryBackend} : null};
+            },ct);
+        }
         if(r.Action=="prepare" && r.Kind!="music")return Error("Choose a local music track.");
         if(r.Kind=="music" && r.Action=="inspect" && r.Id=="")
             return new {ok=true,trackPid=_currentMusic?.Launch.Pid??0,session=_currentMusic?.Snapshot()};

@@ -216,7 +216,10 @@ public sealed class ActiveProcessSnapshotService
         }
     }
 
-    private static ProcessTableSnapshot CaptureFromKernel()
+    // A cached result is fine for a status panel, never for a launch decision.
+    internal static ProcessTableSnapshot CaptureForLaunch() => CaptureFromKernel(requireComplete: true);
+
+    private static ProcessTableSnapshot CaptureFromKernel(bool requireComplete = false)
     {
         var stems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mutablePids = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
@@ -246,6 +249,9 @@ public sealed class ActiveProcessSnapshotService
                         list.Add(pid);
                     }
                     while (Process32NextW(hSnap, ref pe));
+                    const int ErrorNoMoreFiles = 18;
+                    if (requireComplete && Marshal.GetLastWin32Error() != ErrorNoMoreFiles)
+                        return new ProcessTableSnapshot();
                 }
             }
             finally

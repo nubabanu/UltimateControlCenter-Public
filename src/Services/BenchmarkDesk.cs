@@ -23,6 +23,15 @@ public sealed partial class CinemaAndSystemService
         return "";
     }
 
+    internal static string BenchmarkAvailability(bool recording, bool provider, ProcessTableSnapshot processes)
+    {
+        if (!recording) return "Enable automatic recording before starting this test.";
+        if (!provider) return "No frame provider available. Connect RTSS or enable and install PresentMon.";
+        if (processes.TotalProcesses <= 0 || processes.Stems.Count == 0)
+            return "Could not verify running processes. Retry before launching a test.";
+        return "";
+    }
+
     private static object BenchmarkDashboard(IEnumerable<ExperienceTitle> library,GameMetricsOverlayService metrics,CancellationToken ct)
     {
         var items=new List<object>();
@@ -66,12 +75,13 @@ public sealed partial class CinemaAndSystemService
         {
             if(!BenchmarkInventory.TryGetRecipe(file,out _,out _))return "No verified automatic test for this installation.";
             if(PcProfileManager.LocalOnly)return "Automatic launches are disabled in isolated sessions.";
-            if(!metrics.BenchmarkRecording)return "Enable automatic recording before starting this test.";
+            var snapshot=ActiveProcessSnapshotService.CaptureForLaunch();
+            string missing=BenchmarkAvailability(metrics.BenchmarkRecording, metrics.CanRecordBenchmark(), snapshot);
+            if(missing.Length!=0)return missing;
             if(title.Game==null || games.BenchmarkOverridden(title.Game))return "Preserve the launcher, protection or custom launch options. Use ordinary gameplay.";
-            if(metrics.LastRun(file)?.Run is { } run && (run.WheaDelta>0 || run.PeakGpuHotSpot>=98))
+            if(metrics.LastRun(file) is { } last && GameLearning.Safety(last.Run,last.HotspotWarningC).Length>0)
                 return "Last recorded session reported a hardware alert. Check cooling and hardware before testing again.";
-            var snapshot=ActiveProcessSnapshotService.Shared.GetSnapshot(0);
-            bool busy=snapshot.TotalProcesses<=0 || library.Any(x=>snapshot.IsRunning(x.File));
+            bool busy=library.Any(x=>snapshot.IsRunning(x.File));
             bool anti=UniversalPlatformResolver.HasActiveKernelAntiCheat(snapshot.Stems) ||
                 Wave4SemanticMediaAndHardwareService.DetectAntiCheatProtection(title.Title,title.Game?["dir"]?.ToString()).IsProtected;
             return BenchmarkBlock(metrics.GetLiveSnapshot(),Environment.TickCount64,displayReady,incident,anti,busy);
@@ -101,7 +111,7 @@ public sealed partial class CinemaAndSystemService
                 using var process=Process.Start(start);
                 if(process==null)return new {ok=false,message="The game did not start."};
                 _lastBenchmarkStart=Environment.TickCount64;
-                return new {ok=true,pid=process.Id,message="Test process started. Review the saved session after exit."};
+                return new {ok=true,pid=process.Id,message="Test started. After exit, check whether a foreground sample was captured."};
             }
             catch(Exception e) when(e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
             { return new {ok=false,message="The game could not start. Check your installation and permissions."}; }

@@ -37,6 +37,21 @@ public sealed class BenchmarkDeskTests
     }
 
     [Fact]
+    public void RecordingRequiresFreshProcessesAndAProvider()
+    {
+        var good = new ProcessTableSnapshot { TotalProcesses = 1, Stems = new HashSet<string>{"viewer"} };
+        Assert.Contains("recording", CinemaAndSystemService.BenchmarkAvailability(false,true,good));
+        Assert.Contains("provider", CinemaAndSystemService.BenchmarkAvailability(true,false,good));
+        Assert.Contains("processes", CinemaAndSystemService.BenchmarkAvailability(true,true,new()));
+        Assert.Contains("processes", CinemaAndSystemService.BenchmarkAvailability(true,true,new(){TotalProcesses=1}));
+        Assert.Empty(CinemaAndSystemService.BenchmarkAvailability(true,true,good));
+        var real = ActiveProcessSnapshotService.CaptureForLaunch();
+        Assert.True(real.TotalProcesses>0);
+        Assert.NotEmpty(real.Stems);
+        Assert.Contains(real.PidsByStem.Values, pids => pids.Contains(Environment.ProcessId));
+    }
+
+    [Fact]
     public void BlockBusyProtectedAndIncidentStarts()
     {
         var s=new OverlayLiveSnapshot { SampledAtTick=9000,GpuTemp=40,GpuHotSpot=45 };

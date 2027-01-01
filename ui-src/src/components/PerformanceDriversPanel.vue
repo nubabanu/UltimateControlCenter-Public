@@ -4,7 +4,10 @@ import { store, api, notify, loadDashboard, navigateToFeature } from '../stores/
 import { setViewPref } from '../utils/viewPrefs';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import { askConfirm } from '../composables/useConfirm';
+import { uiLang as ramLanguage } from '../composables/useI18n';
 import BreezeIcon from './BreezeIcon.vue';
+import TuningHealthPanel from './TuningHealthPanel.vue';
+const tuningHealth=ref(null);
 
 const props = defineProps({
   viewMode: { type: String, default: 'all' } // 'performance' | 'drivers' | 'all'
@@ -92,6 +95,11 @@ const hudNumbers = [
 ];
 const hudLayoutKey = computed(()=>ovLive.value.hudGameKey || '');
 const hudMode = computed(()=>ovStatus.value?.effectiveMode || ovCfg.value.mode);
+const hudRoute = computed(() => {
+  const cfg = ovCfg.value, live = ovLive.value;
+  if (!cfg.enabled || hudMode.value === 'Off' || (!live.isGameActive && cfg.showDesktop === false)) return 'HUD hidden';
+  return cfg.rtssMirror && live.isGameActive && live.rtssMirrored ? 'RTSS text sent' : 'Native HUD';
+});
 function saveGameHud(mode) {
   const gameModes={...ovCfg.value.gameModes};
   if(!hudLayoutKey.value)return;
@@ -279,10 +287,10 @@ async function optimizeAllPendingPillars() {
 }
 
 function ovTierBadge(tier) {
-  if (tier === 'Problematic') return 'badge-rose';
+  if (tier === 'Problematic' || tier === 'Check hardware') return 'badge-rose';
   if (tier === 'Minor Dips') return 'badge-amber';
-  if (tier === 'Ready (Post-Fix)') return 'badge-cyan';
-  return 'badge-emerald';
+  if (tier === 'Smooth') return 'badge-emerald';
+  return 'badge-cyan';
 }
 
 const CLOSABLE_STEALER_APPS = new Set([
@@ -1015,10 +1023,12 @@ async function runOpt(action, payload = {}, label = '') {
 }
 
 async function setGpuProfile(mode) {
+  if(mode!=='Stock'&&tuningHealth.value?.blocked){notify(tuningHealth.value.blocked,true);return;}
+  if(!await askConfirm({title:'GPU preference · '+mode,message:'Current driver limits · '+(tuningHealth.value?.tuning?.profile||'unverified')+'\nReview the saved preset and save any custom settings in your GPU utility before applying. This can change clocks, cooling and power. Continue?'}))return;
   busyAction.value = `gpu-${mode}`;
   try {
     const r = await api('/api/gpu/profile', { mode });
-    notify(r?.message || `GPU profile set to ${mode}.`, !r?.ok);
+    notify(r?.message || (r?.ok?'GPU preference recorded. Check this PC to verify driver limits.':'GPU change failed.'), !r?.ok);
     await Promise.all([loadDashboard(true), loadOverview(true), loadOverlayStatus()]);
   } finally {
     busyAction.value = '';
@@ -1262,18 +1272,23 @@ const activePlanKey = computed(() => {
 });
 
 const ramSpeedSummary = computed(() => {
-  const mods = data.value?.ram?.modules || [];
-  if (!mods.length) return { cfg: 'Unknown', sub: 'No DIMMs detected', badge: 'Auto' };
-  const cfgNum = Math.min(...mods.map(m => m.configuredMhz || m.ratedMhz || 0).filter(Boolean));
-  const spdNum = Math.max(...mods.map(m => m.ratedMhz || 0).filter(Boolean));
-  const cfg = cfgNum ? `${cfgNum} MT/s` : 'Auto';
-  if (data.value?.ram?.expoLikelyOff) {
-    return { cfg, sub: `${mods.length} DIMM(s) • Rated ${spdNum} MT/s (below rated)`, badge: 'Check BIOS' };
-  }
-  if (cfgNum && spdNum && cfgNum > spdNum) {
-    return { cfg, sub: `${mods.length} DIMM(s) • JEDEC base ${spdNum} MT/s (EXPO/XMP on)`, badge: 'EXPO / XMP' };
-  }
-  return { cfg, sub: `${mods.length} DIMM(s) • Configured ${spdNum ? spdNum + ' MT/s' : 'Auto'}`, badge: 'Configured' };
+  const ram = data.value?.ram || {};
+  const lang = ramLanguage.value;
+  const text = lang === 'de'
+    ? { unknown: 'Unbekannt', missing: 'Kein Vergleich verfügbar', target: 'Lokales Ziel', prior: 'Bisheriges Maximum', below: 'Darunter', meets: 'Erreicht' }
+    : lang === 'tr'
+      ? { unknown: 'Bilinmiyor', missing: 'Karşılaştırma yok', target: 'Yerel hedef', prior: 'Önceki en yüksek değer', below: 'Altında', meets: 'Ulaşıldı' }
+      : { unknown: 'Unknown', missing: 'No comparison available', target: 'Local target', prior: 'Prior maximum', below: 'Below', meets: 'Met' };
+  const valid = value => Number.isInteger(value) && value > 0 && value < 65535;
+  const cfg = valid(ram.currentMt) ? `${ram.currentMt} MT/s` : '—';
+  const sub = valid(ram.referenceMt)
+    ? `${valid(ram.targetMt) ? text.target : text.prior} ${ram.referenceMt} MT/s`
+    : text.missing;
+  if (!valid(ram.currentMt) || !valid(ram.referenceMt) || typeof ram.belowReference !== 'boolean')
+    return { cfg, sub, badge: text.unknown, tone: 'badge-cyan', color: 'var(--sky)' };
+  return ram.belowReference
+    ? { cfg, sub, badge: text.below, tone: 'badge-amber', color: 'var(--amber)' }
+    : { cfg, sub, badge: text.meets, tone: 'badge-emerald', color: 'var(--emerald)' };
 });
 
 function setDriverScope(scope) {
@@ -1461,7 +1476,7 @@ onUnmounted(() => {
   <div class="perf-panel">
     <!-- Loading State -->
     <div v-if="loading && !data" class="card accent-copper" style="padding:26px;text-align:center;">
-      <div class="card-title" style="justify-content:center;">Scanning ALL Drivers, Problem Devices, RAM EXPO/XMP, WHEA Events &amp; Shader Caches…</div>
+      <div class="card-title" style="justify-content:center;">Scanning ALL Drivers, Problem Devices, RAM, WHEA Events &amp; Shader Caches…</div>
       <div class="card-sub" style="margin-bottom:0;">Running read-only Windows CIM, Event Log, Registry &amp; tool detection probes.</div>
     </div>
 
@@ -1560,7 +1575,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Cross-Vendor Hardware Readiness Alerts (60Hz Trap, Mouse Accel, Laptop Battery, Arc ReBAR, RTX HAGS, JEDEC XMP/EXPO) -->
+      <!-- Cross-Vendor Hardware Readiness Alerts (60Hz Trap, Mouse Accel, Laptop Battery, Arc ReBAR, RTX HAGS, RAM) -->
       <div v-if="data.crossVendorChecks?.alerts?.length" class="card accent-amber" style="margin-bottom:13px;">
         <div class="card-title">
           <span>Hardware-Specific Optimization Alerts ({{ data.crossVendorChecks.alerts.length }} Actionable Check{{ data.crossVendorChecks.alerts.length === 1 ? '' : 's' }})</span>
@@ -1600,14 +1615,14 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="hw-strip-tile" :style="{ borderLeft: data.ram?.expoLikelyOff ? '3px solid var(--amber)' : '3px solid var(--emerald)' }">
+        <div class="hw-strip-tile" :style="{ borderLeft: '3px solid ' + ramSpeedSummary.color }">
           <div class="hw-strip-head">
-            <span>RAM &amp; EXPO/XMP</span>
-            <span class="badge" :class="data.ram?.expoLikelyOff ? 'badge-amber' : 'badge-emerald'">
+            <span>RAM</span>
+            <span class="badge" :class="ramSpeedSummary.tone">
               {{ ramSpeedSummary.badge }}
             </span>
           </div>
-          <div class="hw-strip-val">{{ data.ram?.totalGb || 0 }} GB @ {{ ramSpeedSummary.cfg }}</div>
+          <div class="hw-strip-val">{{ data.ram?.totalGb || '—' }} GB @ {{ ramSpeedSummary.cfg }}</div>
           <div class="hw-strip-sub">{{ ramSpeedSummary.sub }}</div>
         </div>
 
@@ -2380,22 +2395,23 @@ onUnmounted(() => {
                 Enable SAM/ReBAR (UEFI)
               </button>
               <span class="badge" :class="data.gpu?.isAmd ? 'badge-copper' : 'badge-cyan'">
-                {{ data.gpu?.isAmd ? `ADL2: ${data.gpu?.profile || 'Stock'}` : 'External Vendor Tuner' }}
+                {{ 'UCC preference · '+(data.gpu?.profile||'Unknown') }}
               </span>
             </div>
           </div>
           <div class="card-sub">
             {{ data.gpu?.isAmd
-              ? 'Direct AMD ADL2 silicon profiles plus detected OC/monitoring utilities and BIOS safety checks.'
+              ? 'Compare the saved preference with actual driver readings. Other adapters may support preferences only.'
               : 'Use MSI Afterburner or your vendor tuner for GPU OC/undervolt; CPU/RAM OC stays guided via BIOS & WHEA checks.' }}
           </div>
 
+          <TuningHealthPanel @changed="loadOverview(true)" @health="tuningHealth=$event" />
           <div v-if="data.gpu?.isAmd" class="btn-row" style="margin-bottom:12px;">
             <button class="btn btn-sm btn-copper" :disabled="!!busyAction" @click="setGpuProfile('Tuned')">
-              {{ store.dash?.profile?.isOwnerRig !== false ? '347W Max OC' : 'Tuned OC Profile' }}
+              Tuned preference
             </button>
             <button class="btn btn-sm btn-emerald" :disabled="!!busyAction" @click="setGpuProfile('Quiet')">
-              {{ store.dash?.profile?.isOwnerRig !== false ? '260W Quiet' : 'Quiet Efficiency' }}
+              Quiet preference
             </button>
             <button class="btn btn-sm btn-amber" :disabled="!!busyAction" @click="setGpuProfile('Stock')">AMD Stock</button>
           </div>
@@ -2550,15 +2566,6 @@ onUnmounted(() => {
             >
               <BreezeIcon :name="ovCfg.enabled ? 'check' : 'eye'" :size="13" />
               {{ ovCfg.enabled ? 'Overlay ON (Ctrl+Alt+O)' : 'Overlay OFF (Ctrl+Alt+O)' }}
-            </button>
-            <button
-              v-if="data.gpu?.isAmd && (ovLive.gpuProfile || data.gpu?.profile) !== 'Tuned'"
-              class="btn btn-sm btn-copper"
-              :disabled="!!busyAction"
-              @click="setGpuProfile('Tuned')"
-              :title="`Switch ${data.gpu?.name || 'AMD Radeon GPU'} from Quiet/Stock to Tuned Max OC Profile`"
-            >
-              <BreezeIcon name="zap" :size="13" /> Switch to Tuned OC
             </button>
             <button
               v-if="!ovLive.hwInfoConnected"
@@ -2722,7 +2729,7 @@ onUnmounted(() => {
             <div class="hw-strip-head"><span>Active App</span><span class="badge" :class="ovLive.isGameActive ? 'badge-emerald' : 'badge-cyan'">{{ ovLive.activeApi || (ovLive.isGameActive ? '3D' : 'Desktop') }}</span></div>
             <div class="hw-strip-val" style="font-size:13.5px;overflow-wrap:anywhere;">{{ ovLive.isGameActive ? ovLive.activeApp : (ovLive.backgroundGame || 'Desktop') }}</div>
             <div class="hw-strip-sub">{{hudStatus}}</div>
-            <div class="hw-strip-sub">{{ovLive.rtssMirrored ? 'RTSS text sent' : !ovCfg.enabled || hudMode==='Off' || (!ovLive.isGameActive && ovCfg.showDesktop===false) ? 'HUD hidden' : 'Native HUD'}} · {{ovLive.displayLabel || 'Display'}}</div>
+            <div class="hw-strip-sub">{{ hudRoute }} · {{ovLive.displayLabel || 'Display'}}</div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">

@@ -449,9 +449,7 @@ public sealed class HardwareAndTvService
                 try { _cachedGpuJson = JsonNode.Parse(gpuRes.StdOut.Trim()); _lastGpuFetch = DateTime.UtcNow; } catch { }
             }
         }
-        bool gpuStockFlag = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag"));
-        bool gpuQuietFlag = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag"));
-        string gpuProfile = gpuStockFlag==gpuQuietFlag ? "Unconfirmed" : gpuQuietFlag ? "Quiet" : "Stock";
+        string gpuProfile = GetCurrentGpuProfile();
         var gpuDriverGuard = GetGpuDriverGuardStatus();
 
         // 5. System & Gaming Parity Flags (OS-build-aware MPO, VBS, GameMode, Lighting, WOLED Grayscale, CRT ShaderBeam, Esports 480Hz)
@@ -705,16 +703,51 @@ public sealed class HardwareAndTvService
         });
     }
 
-    public string GetCurrentGpuProfile()
+    internal static string RequestedPreset(bool stock,bool quiet,bool tuned) =>
+        (stock,quiet,tuned) switch
+        {
+            (true,false,false) => "Stock",
+            (false,true,false) => "Quiet",
+            (false,false,true) => "Tuned",
+            _ => "Unconfirmed"
+        };
+
+    public string GetCurrentGpuProfile() => RequestedPreset(
+        File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag")),
+        File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag")),
+        File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-tuned.flag")));
+
+    private static void SaveGpuPreference(string mode)
     {
-        if (File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag"))) return "Stock";
-        if (File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag"))) return "Quiet";
-        return "Tuned";
+        foreach (var name in new[] {"Stock","Quiet","Tuned"})
+        {
+            var flag=Path.Combine(ProcessRunner.GameToolsDir,"gpu-"+name.ToLowerInvariant()+".flag");
+            if(name==mode) AtomicJsonStore.WriteText(flag,"1");
+            else File.Delete(flag);
+        }
+    }
+
+    internal static string TuningBlock(TuningHealth.Snapshot health,OverlayLiveSnapshot? live,long now)
+    {
+        if (health.Whea.Count>0 || health.UnexpectedShutdown.Count>0 || health.DisplayReset.Count>0)
+            return "A hardware event, unexpected shutdown or display reset was logged in the last 24 hours. Review PC health before tuning.";
+        if (live==null || live.SampledAtTick<=0 || now-live.SampledAtTick is <0 or >2500 || live.GpuTemp is not (>0 and <80)
+            || live.GpuHotSpot>=90 || live.GpuMemTemp>=94 || live.WheaErrors>0)
+            return "Fresh, cool GPU readings are required before tuning. Check the live sensors in Performance.";
+        return "";
     }
 
     public async Task<ExecResult> SetGpuProfileAsync(string mode, bool fromAutomation = false, bool captureUndo = true)
     {
         // Mode: Tuned | Quiet | Stock
+        if (mode is not ("Tuned" or "Quiet" or "Stock")) return new ExecResult(-1, "", "Unknown GPU preset.", 0);
+        if (mode!="Stock")
+        {
+            if (PcProfileManager.LocalOnly) return new ExecResult(-1,"","GPU changes are disabled in isolated sessions.",0);
+            var health=await Task.Run(TuningHealth.Read);
+            string block=TuningBlock(health,_gameOverlay?.GetLiveSnapshot(),Environment.TickCount64);
+            if (block.Length!=0) return new ExecResult(-1,"",block,0);
+        }
         if (!fromAutomation && captureUndo)
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"GPU Profile -> {mode}"); } catch { }
@@ -735,20 +768,19 @@ public sealed class HardwareAndTvService
                 if (q.ExitCode == 0 && !string.IsNullOrWhiteSpace(q.StdOut))
                 {
                     var parts = q.StdOut.Split(',').Select(s => double.TryParse(s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) ? v : 0).ToArray();
-                    if (parts.Length >= 3 && parts[0] > 40)
+                    if (parts.Length == 3 && Array.TrueForAll(parts,double.IsFinite) && parts[1] > 0 &&
+                        parts[1]<=parts[0] && parts[0]>40 && parts[0]<=parts[2])
                     {
                         int targetWatts = mode.Equals("Quiet", StringComparison.OrdinalIgnoreCase)
                             ? (int)Math.Max(parts[1], Math.Round(parts[0] * 0.80))
                             : (mode.Equals("Tuned", StringComparison.OrdinalIgnoreCase) ? (int)Math.Min(parts[2], Math.Round(parts[0] * 1.05)) : (int)Math.Round(parts[0]));
-                        string stockFlag = Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag");
-                        string quietFlag = Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag");
-                        try { File.Delete(stockFlag); File.Delete(quietFlag); } catch { }
-                        if (mode.Equals("Stock", StringComparison.OrdinalIgnoreCase)) File.WriteAllText(stockFlag, "1");
-                        else if (mode.Equals("Quiet", StringComparison.OrdinalIgnoreCase)) File.WriteAllText(quietFlag, "1");
-                        var plRes = await _runner.RunProcessAsync("nvidia-smi", new[] { "-pl", targetWatts.ToString() }, 5000);
+                        var plRes = await _runner.RunProcessAsync("nvidia-smi", new[] { "-i", "0", "-pl", targetWatts.ToString() }, 5000);
                         if (plRes.ExitCode == 0)
+                        {
+                            SaveGpuPreference(mode);
                             return new ExecResult(0, $"Applied NVIDIA '{mode}' Power Limit ({targetWatts} W) on {gpu}!", "", 0);
-                        return new ExecResult(0, $"Saved '{mode}' profile preference for {gpu} (run as Admin or use NVIDIA App to apply {targetWatts}W hardware power limit).", "", 0);
+                        }
+                        return new ExecResult(-1, "", $"The driver declined the {targetWatts} W request. Check the NVIDIA utility. No preference saved.", 0);
                     }
                 }
             }
@@ -761,14 +793,12 @@ public sealed class HardwareAndTvService
         // On any other AMD Radeon GPU (RX 6600, RX 7800 XT, RX 9070 XT, Radeon 780M iGPU), persist preference flags safely without touching silicon voltages!
         if (!gpu.Contains("6950 XT", StringComparison.OrdinalIgnoreCase))
         {
-            string stockFlag = Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag");
-            string quietFlag = Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag");
-            try { File.Delete(stockFlag); File.Delete(quietFlag); } catch { }
-            if (mode.Equals("Stock", StringComparison.OrdinalIgnoreCase)) File.WriteAllText(stockFlag, "1");
-            else if (mode.Equals("Quiet", StringComparison.OrdinalIgnoreCase)) File.WriteAllText(quietFlag, "1");
-            return new ExecResult(0, $"Saved '{mode}' profile preference for {gpu} (skipped RX 6950 XT silicon voltage table to keep {gpu} 100% hardware-safe).", "", 0);
+            SaveGpuPreference(mode);
+            return new ExecResult(0, $"Saved '{mode}' preference for {gpu}. This adapter requires the vendor utility for actual driver changes.", "", 0);
         }
 
+        if (mode!="Stock" && GpuTuningReadback.Read()==null)
+            return new ExecResult(-1,"","Could not verify an unambiguous supported adapter and driver table. No preset applied.",0);
         // Driver-mismatch safety guard: never apply an OC/undervolt table saved for a different AMD driver version
         if (!mode.Equals("Stock", StringComparison.OrdinalIgnoreCase))
         {

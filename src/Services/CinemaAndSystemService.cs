@@ -7121,7 +7121,7 @@ end)
             }
             case "tuningCheck":
             {
-                var res = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Check-Tuning.ps1"), null, 25000, true, "GPU OC + DDR5-5600 + Power Plan Check");
+                var res = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Check-Tuning.ps1"), null, 25000, true, "GPU preference, memory rate and power plan check");
                 return new { ok = res.Ok, message = res.Combined };
             }
             case "applyNetAndJellyfinAdmin":

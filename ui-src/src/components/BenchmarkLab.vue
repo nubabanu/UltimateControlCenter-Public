@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import TuningHealthPanel from './TuningHealthPanel.vue';
 import { askConfirm } from '../composables/useConfirm';
 import { translatePhrase as tr } from '../composables/useI18n';
 const props=defineProps({query:Function, selected:String, report:Object, goals:Object, locked:Boolean, canPreview:Boolean});
@@ -105,6 +106,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
         <div v-for="[title,value] in [['Average FPS',shown(first.metrics.avgFps)],['1% low',shown(first.metrics.low1Fps)],['0.1% low',shown(first.metrics.low01Fps)],['P99 ms',shown(first.metrics.p99Ms)],['Stutters / min',first.metrics.stuttersPerMin??'—'],['Hotspot °C',shown(first.metrics.peakGpuHotSpot)]]" :key="title"><small>{{tr(title)}}</small><strong>{{value}}</strong></div>
       </div>
       <small v-if="first">{{tr('Latest sample')}} · {{first.date}} · {{first.outputMode||'—'}} · {{first.captureBackend||'—'}} · {{first.metrics.frames}} {{tr('frames')}} · {{first.metrics.coveragePct??'—'}}% {{tr('coverage')}}</small>
+      <TuningHealthPanel @changed="load()" />
       <details>
         <summary>{{tr('This PC')}} · {{hw.gpu||tr('GPU unknown')}} · {{hw.ramGb??'—'}} GB</summary>
         <p>{{hw.cpu}} · {{hw.cores??'—'}} {{tr('cores')}} · {{hw.threads??'—'}} {{tr('threads')}} · {{tr(hw.onBattery==null?'Power source unknown':hw.onBattery?'On battery':'AC power')}}</p>
@@ -128,6 +130,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
       <section>
         <strong>{{tr('Compare the same route')}} · A / B</strong>
         <p>{{tr('Record at least 30 seconds and 1,000 frames per run at 95–102% coverage. Mark the original A, change one setting, then mark the repeat B. Repeat both for a suggestion.')}}</p>
+        <p v-if="learning.preferredTuning"><strong>{{tr('Best repeated GPU result')}} · {{learning.preferredTuning.label}}</strong> · {{learning.preferredTuning.driverTuning}} · {{learning.preferredTuning.driverFanCurve}}</p>
         <p v-if="diff"><b>{{tr(diff.verdict)}}</b> · B − A</p>
         <div v-if="diff" class="line"><span>FPS {{change(diff.fpsChange)}}</span><span>1% {{change(diff.lowChange)}}</span><span>0.1% {{change(diff.low01Change)}}</span><span>P99 {{change(diff.p99ChangeMs,' ms')}}</span><span>{{tr('Stutters / min')}} {{change(diff.stuttersChange)}}</span></div>
         <small>{{tr(learning.rule)}} {{tr(learning.scope)}}</small>
@@ -135,6 +138,9 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
           <summary>{{run.label||'·'}} · {{run.date}} · {{tr(goals[run.goal]||run.goal||'Unknown')}} · {{shown(run.metrics.avgFps)}} FPS · {{run.metrics.frames}} {{tr('frames')}}</summary>
           <p>{{tr(run.reason)}}</p>
           <div class="line"><button v-for="tag in ['A','B','ignore','clear']" :key="tag" :disabled="working||locked||(!run.eligible&&['A','B'].includes(tag))||!run.id" class="btn" :aria-pressed="run.label===tag" @click="labelRun(run,tag)">{{tr(tag)}}</button></div>
+          <p>{{run.driverTuning||tr('Driver tuning unverified')}} · {{run.driverFanCurve}} · {{tr('UCC preference')}} {{run.uccGpuPreset||'—'}}</p>
+          <p>GPU {{shown(run.metrics.peakGpuTemp)}} °C · {{tr('Hotspot')}} {{shown(run.metrics.peakGpuHotSpot)}} °C · VRAM {{shown(run.metrics.peakGpuMemTemp)}} °C · {{tr('GPU power')}} {{shown(run.metrics.avgGpuPower)}} W</p>
+          <p>{{tr('Fan at peak GPU temperature')}} · {{run.metrics.fanRpmAtPeakEdge??'—'}} RPM · {{run.metrics.fanPctAtPeakEdge??'—'}}% · {{tr('Peak fan')}} {{run.metrics.peakFanRpm??'—'}} RPM</p>
           <p>{{run.outputMode}} · {{run.windowSize}} · {{run.captureBackend}} · {{run.metrics.sampleSeconds}} s</p>
           <div class="line"><span v-for="q in ['50','90','95','99','999']" :key="q">P{{q==='999'?'99.9':q}} {{shown(run.metrics['p'+q+'Ms'])}} ms</span></div>
           <p v-if="run.metrics.stutterEvents?.length">{{tr(run.metrics.eventScope)}}</p>

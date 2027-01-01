@@ -47,7 +47,7 @@ public sealed class PerfJobStatus
 public sealed class PerformanceDriversService
 {
     // Schema 3 supersedes the cached Anti-Lag and Reflex guidance from v11.0.0.
-    private const int OverviewSchema = 3;
+    private const int OverviewSchema = 4;
     private readonly ProcessRunner _runner;
     private readonly HardwareAndTvService _hwTv;
     private readonly string _backupPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "perf-optimizer-backup.json");
@@ -226,7 +226,7 @@ if ($dgpu) {
         _ = Task.Run(async () =>
         {
             await Task.Delay(1400);
-            try { await GetOverviewAsync(forceRefresh: _cachedOverview == null); } catch { }
+            try { await GetOverviewAsync(); } catch { }
         });
     }
 
@@ -945,7 +945,7 @@ if ($dgpu) {
         return new { ok = true, isNvidia = true, driverVersion = drv, pState = pstate, powerDrawW = pDraw, powerLimitW = pLim, defaultLimitW = pDef, maxLimitW = pMax, checklist };
     }
 
-    private static object BuildCrossVendorReadinessChecks(string gpuName, string cpuName, int gpuBarMb, bool rebarActive, bool expoLikelyOff, string boardMfg, int hags)
+    private static object BuildCrossVendorReadinessChecks(string gpuName, string cpuName, int gpuBarMb, bool rebarActive, TuningHealth.Snapshot memory, int hags)
     {
         var monitors = AuditActiveMonitorRefreshRates();
         var stuckMons = monitors.Where(m => m.StuckBelowMax).ToList();
@@ -980,10 +980,10 @@ if ($dgpu) {
         {
             alerts.Add(new { id = "rtx_hags_off", severity = "warn", title = "HAGS Is Disabled on GeForce RTX 40/50 Series", detail = "NVIDIA DLSS 3/4 Frame Generation requires Windows Hardware-Accelerated GPU Scheduling (HAGS) = ON.", fixAction = "setHags", fixLabel = "Enable HAGS" });
         }
-        if (expoLikelyOff)
+        if (memory.BelowReference)
         {
-            string mfgLabel = string.IsNullOrWhiteSpace(boardMfg) ? "Motherboard UEFI" : boardMfg;
-            alerts.Add(new { id = "ram_jedec_slow", severity = "warn", title = "RAM Running at Base JEDEC Speed (XMP / EXPO Likely OFF)", detail = $"Enable XMP / EXPO / DOCP in your {mfgLabel} BIOS to unlock rated memory bandwidth and boost 1% lows by 8–18%.", fixAction = "", fixLabel = "" });
+            string source = memory.TargetMt.HasValue ? "your local target" : "the previous maximum recorded for this kit";
+            alerts.Add(new { id = "ram_below_reference", severity = "warn", title = "RAM speed below reference", detail = $"Windows reports {memory.CurrentMt} MT/s, below {source} of {memory.ReferenceMt} MT/s. Check the reading and your intended memory settings.", fixAction = "", fixLabel = "" });
         }
 
         if (mpoStatus.LegacyOnly)
@@ -1780,7 +1780,7 @@ if ($dgpu) {
             }
             if (_inflightOverview != null && !_inflightOverview.IsCompleted)
                 return _inflightOverview;
-            _inflightOverview = Task.Run(RunOverviewCoreAsync);
+            _inflightOverview = Task.Run(() => RunOverviewCoreAsync(compareRam: forceRefresh));
             return _inflightOverview;
         }
     }
@@ -1901,7 +1901,9 @@ if ($dgpu) {
         return count;
     }
 
-    private async Task<object> RunOverviewCoreAsync()
+    private Task<object> RunOverviewCoreAsync() => RunOverviewCoreAsync(compareRam: false);
+
+    private async Task<object> RunOverviewCoreAsync(bool compareRam)
     {
 
         var (ppGuid, ppName) = GetActivePowerPlan();
@@ -1970,6 +1972,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         var problemDevices = new List<object>();
         var disabledDevices = new List<object>();
         var ramModules = new List<object>();
+        var configuredRates = new List<int?>();
         var wheaEvents = new List<object>();
         var categorySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string cpuName = "";
@@ -1979,7 +1982,6 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         var usbSleepDevices = new List<string>();
         bool hwInfoSilentTask = false;
         int coreCount = 0, thirdPartyCount = 0, outdatedCoreCount = 0, agingCoreCount = 0;
-        bool expoLikelyOff = false;
 
         var coreClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { "DISPLAY", "NET", "MEDIA", "BLUETOOTH", "SCSIADAPTER", "SYSTEM" };
@@ -2145,14 +2147,11 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                         {
                             long cap = el.TryGetProperty("Capacity", out var cEl) && cEl.ValueKind == JsonValueKind.Number ? cEl.GetInt64() : 0;
                             int spd = el.TryGetProperty("Speed", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : 0;
-                            int cfgSpd = el.TryGetProperty("ConfiguredClockSpeed", out var csEl) && csEl.ValueKind == JsonValueKind.Number ? csEl.GetInt32() : spd;
+                            int? cfgSpd = el.TryGetProperty("ConfiguredClockSpeed", out var csEl) && csEl.ValueKind == JsonValueKind.Number
+                                && csEl.TryGetInt32(out int rate) && rate is > 0 and < 65535 ? rate : null;
+                            configuredRates.Add(cfgSpd);
                             string mfg = el.TryGetProperty("Manufacturer", out var mEl) ? (mEl.GetString() ?? "").Trim() : "";
                             string part = el.TryGetProperty("PartNumber", out var pEl) ? (pEl.GetString() ?? "").Trim() : "";
-                            bool isSolderedLpddr = part.Contains("LPDDR", StringComparison.OrdinalIgnoreCase);
-                            if (spd > 0 && cfgSpd > 0 && cfgSpd < spd) expoLikelyOff = true;
-                            // True JEDEC base-clock detection: when XMP/EXPO is OFF in BIOS, both Speed and ConfiguredClockSpeed report JEDEC 4800 (DDR5) or 2133/2400 (DDR4)!
-                            if (!isSolderedLpddr && (cfgSpd is >= 4000 and <= 4800 || cfgSpd is >= 1866 and <= 2400))
-                                expoLikelyOff = true;
                             ramModules.Add(new
                             {
                                 gb = Math.Round(cap / (1024.0 * 1024 * 1024), 1),
@@ -2194,16 +2193,22 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                 ? BuildRebarBiosGuidance(boardMfg, gpuBarMb)
                 : "Requires Above 4G Decoding = Enabled + CSM = Disabled + ReBAR = Auto/Enabled in BIOS.";
 
+        // A prewarm already has the module readings. Keep the extra health probe off startup.
+        var memory = (compareRam ? TuningHealth.Read() : TuningHealth.Peek()) ?? new TuningHealth.Snapshot
+        {
+            CurrentMt = configuredRates.Count > 0 && configuredRates.All(x => x.HasValue) ? configuredRates.Min() : null
+        };
+        string memoryStatus = memory.CurrentMt == null || memory.ReferenceMt == null ? "info" : memory.BelowReference ? "warn" : "ok";
         var biosChecklist = new[]
         {
-            new { id = "expo", label = "RAM EXPO / XMP Profile Enabled", status = expoLikelyOff ? "check" : "ok", detail = expoLikelyOff ? "RAM running below rated speed — enable EXPO/XMP in BIOS." : "RAM running at configured profile speed." },
+            new { id = "ram_rate", label = "RAM speed comparison", status = memoryStatus, detail = memory.Status },
             new { id = "rebar", label = "Resizable BAR / Smart Access Memory (SAM)", status = rebarActive ? "ok" : (rebarBiosOff ? "warn" : "info"), detail = rebarDetail },
             new { id = "pbo", label = "CPU PBO / Curve Optimizer / Undervolt", status = wheaEvents.Count > 0 ? "warn" : "info", detail = wheaEvents.Count > 0 ? $"{wheaEvents.Count} WHEA error(s) in last 14 days — dial back CO/undervolt!" : "0 WHEA errors in 14 days. Tune conservatively in BIOS and verify with OCCT/HWiNFO64." },
             new { id = "gpu_oc", label = "GPU Tuning / Undervolt Profile", status = hw.GpuName.Contains("AMD", StringComparison.OrdinalIgnoreCase) ? "ok" : "info", detail = hw.GpuName.Contains("AMD", StringComparison.OrdinalIgnoreCase) ? $"AMD ADL2 direct profiles supported (current: {_hwTv.GetCurrentGpuProfile()})." : "Use MSI Afterburner or vendor tuner for NVIDIA/Intel GPUs." }
         };
 
         var rigBlueprint = UniversalPlatformResolver.BuildHardwareOptimalRigBlueprint(cpuName, hw.GpuName);
-        var crossVendorChecks = BuildCrossVendorReadinessChecks(hw.GpuName, cpuName, gpuBarMb, rebarActive, expoLikelyOff, boardMfg, hags);
+        var crossVendorChecks = BuildCrossVendorReadinessChecks(hw.GpuName, cpuName, gpuBarMb, rebarActive, memory, hags);
         var optimizationAudit = BuildLiveOptimizationReadinessAudit(
             rigBlueprint,
             ppGuid,
@@ -2269,7 +2274,13 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                 hagsLabel = hags == 2 ? "Enabled (ON)" : hags == 1 ? "Disabled (OFF)" : "Windows Default"
             },
             shaderCache = new { totalMb = cacheMb, fileCount = cacheFiles, folders = cacheFolders },
-            ram = new { modules = ramModules, totalGb = ramModules.Sum(x => (double)(x.GetType().GetProperty("gb")?.GetValue(x) ?? 0.0)), expoLikelyOff },
+            ram = new
+            {
+                modules = ramModules,
+                totalGb = ramModules.Sum(x => (double)(x.GetType().GetProperty("gb")?.GetValue(x) ?? 0.0)),
+                currentMt = memory.CurrentMt, referenceMt = memory.ReferenceMt, targetMt = memory.TargetMt,
+                belowReference = memory.BelowReference
+            },
             stability = new { wheaCount14d = wheaEvents.Count, events = wheaEvents, healthy = wheaEvents.Count == 0 },
             drivers = new
             {
@@ -2303,6 +2314,8 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
             _cachedOverview = payload;
             _cacheUtc = DateTime.UtcNow;
         }
+        // A comparison applies only to this PC and the currently observed kit.
+        if (memory.ReferenceMt.HasValue) return payload;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_overviewCachePath)!);

@@ -73,9 +73,9 @@ public static class LibraryAndModsEndpoints
         app.MapPost("/api/experience", async (ExperienceRequest req, CinemaAndSystemService cinemaSys,
             GamesCoopAndOverlaysService games, HardwareAndTvService hw, TvSeriesService series,
             CollectionsAndMusicDlService music, MusicAndQobuzService ost, GameMetricsOverlayService metrics,
-            InputTuningService input, UniversalGameUpdaterService updates, DlcAndIntegrityService dlc, CancellationToken ct) =>
+            InputTuningService input, UniversalGameUpdaterService updates, DlcAndIntegrityService dlc, PerformanceDriversService perf, CancellationToken ct) =>
         {
-            try { return Results.Json(await cinemaSys.ExperienceAsync(req,games,hw,series,music,ost,metrics,input,updates,dlc,ct)); }
+            try { return Results.Json(await cinemaSys.ExperienceAsync(req,games,hw,series,music,ost,metrics,input,updates,dlc,ct,perf)); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             { return Results.Json(new { ok=false, message="Inspection stopped", reason=ex.GetType().Name }); }
         });

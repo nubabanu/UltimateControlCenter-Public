@@ -26,6 +26,7 @@ public sealed class GameLearningTests
         WindowSize="1920 × 1080",OutputMode="1920 × 1080 @ 144 Hz", CaptureBackend="RTSS",
         EvidenceReadings=10,DurationSec=60,SampleSeconds=59,Frames=5900,AvgFps=fast?110:100,
         Low1Fps=fast?94:80, Low01Fps=fast?85:70,P50Ms=9,P90Ms=10,P95Ms=11,P99Ms=fast?11:12,P999Ms=15,
+        EvidenceVersion=1,GpuProfile="Stock",StutterFloorMs=22,StutterMultiplier=2.2,
         Stutters=1, StuttersPerMin=1, StutterThresholdMs=22, StutterEvents=[new(7,38)]
     };
 
@@ -33,6 +34,65 @@ public sealed class GameLearningTests
         JsonSerializer.SerializeToElement(GameLearning.Build(rows,"installation","machine","screen",98),
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
     private static string Status(params GamePerfSession[] rows) => View(rows).GetProperty("status").GetString()!;
+
+    [Fact]
+    public void TuningRequiresTwoRepeatsAndMatchingGameplayWithoutThermalWarnings()
+    {
+        var runs = new[] { Run("B",true),Run("A"),Run("B",true),Run("A") };
+        foreach (var run in runs)
+        {
+            run.RecordedGoal="balanced";
+            run.GameplayPolicyKey="unchanged";
+            run.DriverTuningKey=run.ReviewLabel;
+            run.DriverTuning="Tuning "+run.ReviewLabel;
+            run.PeakGpuTemp=69;
+            run.PeakGpuHotSpot=82;
+        }
+        Assert.Equal("comparison",Status(runs[..2]));
+        Assert.Equal("suggestion",Status(runs));
+        Assert.Equal("B",View(runs).GetProperty("preferredTuning").GetProperty("label").GetString());
+        runs[0].GameplayPolicyKey="different";
+        Assert.Equal("incompatible",Status(runs));
+        runs[0].GameplayPolicyKey="unchanged";
+        var hot=Run("ignore");
+        hot.DriverTuningKey="B";
+        hot.PeakGpuTemp=104;
+        Assert.Equal("blocked",Status([..runs,hot]));
+        runs[0].DriverTuningKey="unavailable";
+        Assert.Equal("incompatible",Status(runs));
+    }
+
+    [Fact]
+    public void DriverChangesInOneSessionCannotCountAsAPreset()
+    {
+        var mixed=new GamePerfSession{DriverTuningKey="Mixed"};
+        Assert.False(GameMetricsOverlayService.StampCaptureEvidence(mixed,"policy","Stock",22,2.2));
+        Assert.Empty(mixed.SettingsKey);
+    }
+
+    [Theory]
+    [InlineData(false,false,false,"Unconfirmed")]
+    [InlineData(true,false,false,"Stock")]
+    [InlineData(false,true,false,"Quiet")]
+    [InlineData(false,false,true,"Tuned")]
+    [InlineData(true,true,false,"Unconfirmed")]
+    [InlineData(false,true,true,"Unconfirmed")]
+    public void PresetRequiresOneExplicitChoice(bool stock,bool quiet,bool tuned,string expected) =>
+        Assert.Equal(expected,HardwareAndTvService.RequestedPreset(stock,quiet,tuned));
+
+    [Fact]
+    public void NonFactorySwitchChecksEventsAndHeat()
+    {
+        var live=new OverlayLiveSnapshot{SampledAtTick=5000,GpuTemp=42,GpuHotSpot=50};
+        var healthy=new TuningHealth.Snapshot{Whea=new(0),DisplayReset=new(0),UnexpectedShutdown=new(0)};
+        Assert.Empty(HardwareAndTvService.TuningBlock(healthy,live,5100));
+        Assert.NotEmpty(HardwareAndTvService.TuningBlock(healthy,live,8200));
+        Assert.NotEmpty(HardwareAndTvService.TuningBlock(healthy with {UnexpectedShutdown=new(1)},live,5100));
+        Assert.NotEmpty(HardwareAndTvService.TuningBlock(healthy with {Whea=new(1)},live,5100));
+        Assert.NotEmpty(HardwareAndTvService.TuningBlock(healthy with {DisplayReset=new(1)},live,5100));
+        live.GpuTemp=96;
+        Assert.NotEmpty(HardwareAndTvService.TuningBlock(healthy,live,5100));
+    }
 
     [Fact]
     public void FullPinnedHistoryKeepsEveryComparisonAndTheNewestReviewCandidate()
@@ -133,6 +193,92 @@ public sealed class GameLearningTests
         hot.PeakGpuHotSpot=50;
         hot.WheaDelta=1;
         Assert.Equal("blocked",Status(hot,Run("B",true),Run("A")));
+    }
+
+    [Theory]
+    [InlineData(90,50,48,"edge")]
+    [InlineData(89,94,94,"memory")]
+    [InlineData(89,95,93,"hotspot")]
+    public void RecordedGpuWarningsBlockBothAdviceAndNewLabels(double edge,double hotspot,double memory,string sensor)
+    {
+        var hot=Run("B",true);
+        hot.PeakGpuTemp=edge;
+        hot.PeakGpuHotSpot=hotspot;
+        hot.PeakGpuMemTemp=memory;
+        Assert.Equal("blocked",Status(hot,Run("A"),Run("B",true),Run("A")));
+        Assert.Contains(sensor,GameLearning.Quality(hot,98));
+        Assert.Contains(sensor,GameRunReport.Describe(hot,null).Assessment);
+        bool wrote=false;
+        Assert.NotNull(GameMetricsOverlayService.SetReviewLabel([hot],"game",hot.SessionId,"A",98,()=>wrote=true));
+        Assert.False(wrote);
+        Assert.Equal("B",hot.ReviewLabel);
+        hot.PeakGpuTemp=89;
+        hot.PeakGpuHotSpot=94;
+        hot.PeakGpuMemTemp=93;
+        Assert.Empty(GameLearning.Safety(hot,98));
+        Assert.Contains("hotspot",GameLearning.Safety(hot,92));
+    }
+
+    [Theory]
+    [InlineData(0,2.2)]
+    [InlineData(22,0)]
+    [InlineData(23,2.2)]
+    [InlineData(22,2.4)]
+    public void AnalysisThresholdsMustBeKnownAndEqualAcrossGroups(double floor,double multiple)
+    {
+        var a=Run("A");
+        var b=Run("B",true);
+        b.StutterFloorMs=floor;
+        b.StutterMultiplier=multiple;
+        Assert.Equal("incompatible",Status(b,a,Run("B",true),Run("A")));
+        Assert.Null(GameRunReport.Describe(b,a).LowChange);
+        a.StutterFloorMs=floor;
+        a.StutterMultiplier=multiple;
+        Assert.Equal(floor>0 && multiple>0,GameLearning.Comparable(a,b));
+    }
+
+    [Fact]
+    public void CaptureUsesObservedGpuPresetAndRejectsMixedPresets()
+    {
+        var tuned=new GamePerfSession{GpuProfile="Quiet"};
+        var quiet=new GamePerfSession();
+        Assert.True(GameMetricsOverlayService.StampCaptureEvidence(tuned,"policy","Tuned",18,2.4));
+        Assert.True(GameMetricsOverlayService.StampCaptureEvidence(quiet,"policy","Quiet",18,2.4));
+        Assert.NotEqual(quiet.SettingsKey,tuned.SettingsKey);
+        Assert.Equal("Tuned",tuned.GpuProfile);
+        var restored=JsonSerializer.SerializeToElement(tuned).Deserialize<GamePerfSession>()!;
+        Assert.Equal(18,restored.StutterFloorMs);
+        Assert.Equal(2.4,restored.StutterMultiplier);
+        string mixed=GameMetricsOverlayService.MergeReading("Tuned","Quiet");
+        var changed=new GamePerfSession();
+        Assert.False(GameMetricsOverlayService.StampCaptureEvidence(changed,"policy",mixed,18,2.4));
+        Assert.Empty(changed.SettingsKey);
+        Assert.Empty(changed.SessionKey);
+        Assert.Equal("Mixed",changed.GpuProfile);
+    }
+
+    [Fact]
+    public void OnlyGenuineLegacyPairsCanUseUnlabelledDeltas()
+    {
+        static GamePerfSession Old()=>new()
+        {
+            GameKey="game",WindowSize="1920 × 1080",OutputMode="1920 × 1080 @ 144 Hz",
+            CaptureBackend="RTSS",DurationSec=60,SampleSeconds=59,AvgFps=100,Low1Fps=85
+        };
+        var a=Old();
+        var b=Old();
+        Assert.Equal(0d,GameRunReport.Describe(b,a).LowChange);
+        b.ReviewLabel="ignore";
+        Assert.Null(GameRunReport.Describe(b,a).FpsChange);
+        Assert.Null(GameRunReport.Describe(a,b).LowChange);
+        Assert.Equal("Excluded sample",GameRunReport.Describe(b,a).Assessment);
+        b.ReviewLabel="";
+        Assert.False(GameMetricsOverlayService.StampCaptureEvidence(b,"Mixed","Stock",22,2.2));
+        Assert.Empty(b.SessionKey);
+        Assert.Equal(1,b.EvidenceVersion);
+        Assert.Equal("Partial sample",GameRunReport.Describe(b,a).Assessment);
+        Assert.Null(GameRunReport.Describe(b,a).FpsChange);
+        Assert.Null(GameRunReport.Describe(a,b).LowChange);
     }
 
     [Fact]

@@ -35,11 +35,20 @@ internal static class GameLearning
         { "quality"=>"detail", "high_fps"=>"latency", "balanced"=>"balanced", _=>"auto" };
 
     internal static bool Known(string? value) => !string.IsNullOrWhiteSpace(value) && value!="Mixed";
+    internal static string CoolingAlert(GamePerfSession run,int warning)
+    {
+        if(run.PeakGpuHotSpot>=Math.Clamp(warning,70,98))return "GPU hotspot warning";
+        if(run.PeakGpuTemp>=90)return "GPU edge temperature warning";
+        if(run.PeakGpuMemTemp>=94)return "GPU memory temperature warning";
+        // The hardware review tier is independent of the configurable live overlay alert.
+        return run.PeakGpuHotSpot>=95 ? "GPU hotspot reached the 95 °C hardware review threshold" : "";
+    }
+
     internal static string Safety(GamePerfSession run,int warning)
     {
         if (run.WheaDelta>0) return "Hardware event recorded. Check Windows hardware events before testing again.";
-        return run.PeakGpuHotSpot>=Math.Clamp(warning,70,98)
-            ? "GPU hotspot warning. Pause testing and verify cooling before increasing load." : "";
+        return CoolingAlert(run,warning) is {Length:>0} alert
+            ? alert+". Pause testing and verify cooling before increasing load." : "";
     }
 
     internal static string Quality(GamePerfSession s,int warning)
@@ -60,9 +69,11 @@ internal static class GameLearning
     private static object Metrics(GamePerfSession s) => new
     {
         s.AvgFps,s.Low1Fps,s.Low01Fps,s.P50Ms,s.P90Ms,s.P95Ms,s.P99Ms,s.P999Ms,
-        s.Stutters,s.StuttersPerMin,s.StutterThresholdMs,s.StutterEvents,s.SampleSeconds,s.DurationSec,s.Frames,
+        s.Stutters,s.StuttersPerMin,s.StutterFloorMs,s.StutterMultiplier,s.StutterThresholdMs,s.StutterEvents,
+        s.SampleSeconds,s.DurationSec,s.Frames,
         coveragePct=s.DurationSec>0 ? Math.Round(100*s.SampleSeconds/s.DurationSec,1) : (double?)null,
-        s.PeakGpuHotSpot,s.PeakGpuTemp,s.PeakCpuTemp,s.WheaDelta,s.AvgGpuUtil,
+        s.PeakGpuHotSpot,s.PeakGpuTemp,s.PeakGpuMemTemp,s.PeakCpuTemp,s.WheaDelta,s.AvgGpuUtil,s.AvgGpuPower,
+        s.PeakFanRpm,s.PeakFanPct,s.FanRpmAtPeakEdge,s.FanPctAtPeakEdge,
         eventScope="Up to the 32 longest spikes. Seconds are relative to the captured frame stream, excluding gaps."
     };
 
@@ -80,7 +91,7 @@ internal static class GameLearning
                 _=>"Scene unknown. Label only comparable gameplay. Ignore menus, loading screens and idle time."
             },
             goal=s.RecordedGoal,s.OutputMode,s.WindowSize,s.CaptureBackend,s.HardwareKey,s.InstallKey,s.OutputKey,
-            s.SettingsKey,s.SessionKey,s.Scheduling,s.Api,metrics=Metrics(s)
+            s.SettingsKey,s.SessionKey,s.EvidenceVersion,s.Scheduling,s.Api,uccGpuPreset=s.GpuProfile,s.DriverTuning,s.DriverFanCurve,s.DriverTuningKey,s.GameplayPolicyKey,metrics=Metrics(s)
         };
     }
 
@@ -89,6 +100,8 @@ internal static class GameLearning
         a.GameKey==b.GameKey && a.InstallKey==b.InstallKey && a.HardwareKey==b.HardwareKey &&
         a.OutputKey==b.OutputKey && a.WindowSize==b.WindowSize && a.OutputMode==b.OutputMode &&
         a.CaptureBackend==b.CaptureBackend && a.Api==b.Api &&
+        a.StutterFloorMs is >=8 and <=250 && a.StutterFloorMs==b.StutterFloorMs &&
+        a.StutterMultiplier is >=1.1 and <=10 && a.StutterMultiplier==b.StutterMultiplier &&
         Math.Min(a.SampleSeconds,b.SampleSeconds)>=.8*Math.Max(a.SampleSeconds,b.SampleSeconds);
 
     private static bool Beats(GamePerfSession candidate,GamePerfSession other) =>
@@ -118,11 +131,12 @@ internal static class GameLearning
         var a=accepted.FirstOrDefault(s=>s.ReviewLabel=="A");
         var b=accepted.FirstOrDefault(s=>s.ReviewLabel=="B");
         object? comparison=null;
+        object? preferredTuning=null;
         object Result(string status,string reason,string nextCheck,string? suggestedGoal=null) => new
         {
-            ok=true,status,reason,nextCheck,sessions=rows,baseline=a==null?null:Row(a,warning),comparison,suggestedGoal,
+            ok=true,status,reason,nextCheck,sessions=rows,baseline=a==null?null:Row(a,warning),comparison,suggestedGoal,preferredTuning,
             metrics=latest==null?null:Metrics(latest), current=new{installKey=install,hardwareKey=hardware,outputKey=output,outputSource},
-            scope="Frame timing only. Labels confirm the same gameplay route. In-game graphics, audio and input latency are unverified.",
+            scope="Frame timing only. Labels confirm the same gameplay route. The UCC GPU preset cannot confirm driver tuning. In-game graphics, audio and input latency are unverified.",
             rule="Two runs per setting. Require at least 5% better 1% lows, no more than 2% regression in average FPS, 0.1% lows or P99, and at most 0.5 more stutters per minute."
         };
         if(latest==null)return Result("no-data","No matching recorded foreground session.","Record a repeatable gameplay scene.");
@@ -132,8 +146,8 @@ internal static class GameLearning
                 "Automatic recording cannot distinguish gameplay from a menu.",
                 a==null?"Mark a gameplay sample A. Ignore non-gameplay samples.":"Change one setting, repeat the same route and mark B.");
         if(!Comparable(a,b) || a.InstallKey!=install || a.HardwareKey!=hardware || a.OutputKey!=output)
-            return Result("incompatible","Build, hardware, output, window, recorder, API or duration differs.",
-                "Repeat A and B on this PC and display. Keep durations within 20%.");
+            return Result("incompatible","Build, hardware, output, window, recorder, API, stutter thresholds or duration differ or are unknown.",
+                "Repeat A and B on this PC and display with the same stutter floor and multiplier. Keep durations within 20%.");
         bool sameSettings=a.SettingsKey==b.SettingsKey;
         bool betterB=Beats(b,a), betterA=Beats(a,b);
         string verdict=sameSettings?"Same recorded settings":betterB?"B improved frame pacing":betterA?"A improved frame pacing":"No clear winner";
@@ -148,6 +162,25 @@ internal static class GameLearning
         var others=Pair(betterB?a:b);
         if(winners.Length<2 || others.Length<2 || !winners.All(w=>others.All(o=>Comparable(w,o) && Beats(w,o))))
             return Result("comparison",verdict+". Repeatability not established.","Repeat the same route twice for each setting.");
+        if (a.DriverTuningKey!=b.DriverTuningKey)
+        {
+            if(!Known(a.DriverTuningKey) || !Known(b.DriverTuningKey) ||
+                a.DriverTuningKey=="unavailable" || b.DriverTuningKey=="unavailable" ||
+                !Known(a.DriverTuning) || !Known(b.DriverTuning) || !Known(a.GameplayPolicyKey) ||
+                a.GameplayPolicyKey!=b.GameplayPolicyKey || a.RecordedGoal!=b.RecordedGoal)
+                return Result("incompatible","Different driver tuning and game settings, or missing readback.",
+                    "Hold game settings constant and verify both tuning readings before comparing.");
+            if (winners.Concat(others).Any(s=>s.PeakGpuTemp<=0 || s.PeakGpuHotSpot<=0 || s.WheaDelta>0))
+                return Result("needs-review","Missing thermal or stability evidence.",
+                    "Verify both edge and hotspot readings before comparing driver profiles.");
+            var best=winners[0];
+            if(newestFirst.Any(s=>s.DriverTuningKey==best.DriverTuningKey && Safety(s,warning)!=""))
+                return Result("blocked","A session with the faster tuning recorded a hardware warning.",
+                    "Resolve the cooling or stability warning before choosing this profile.");
+            preferredTuning=new {label=best.ReviewLabel,best.DriverTuning,best.DriverFanCurve,best.DriverTuningKey};
+            return Result("suggestion","Profile "+best.ReviewLabel+" gave better measured pacing on this PC in both repeats.",
+                "Verify sustained temperatures and stability. This comparison does not apply driver changes.");
+        }
         if(a.RecordedGoal==b.RecordedGoal || winners[0].RecordedGoal is not ("auto" or "balanced" or "detail" or "latency" or "quiet"))
             return Result("comparison",verdict,"The two settings do not identify different goals. Review the saved profiles.");
         return Result("suggestion",verdict+" in both repeated comparisons.",
@@ -159,7 +192,7 @@ public sealed partial class GameMetricsOverlayService
 {
     private sealed class LearningCapture
     {
-        internal string Output="",Install="",Policy="",Goal="";
+        internal string Output="",Install="",Policy="",Goal="",GpuProfile="",TuningKey="",Tuning="",FanCurve="";
         internal int Readings;
         internal DateTime Start;
     }
@@ -185,6 +218,14 @@ public sealed partial class GameMetricsOverlayService
             state.Install=MergeReading(state.Install,installation);
             state.Policy=MergeReading(state.Policy,GameLearning.Key(policy,_floorMs,_multiple));
             state.Goal=MergeReading(state.Goal,GameLearning.Goal(policy));
+            state.GpuProfile=MergeReading(state.GpuProfile,_hwTv.GetCurrentGpuProfile());
+            var driver=GpuTuningReadback.Read();
+            state.TuningKey=MergeReading(state.TuningKey,driver==null?"unavailable":GameLearning.Key(driver.Key));
+            if(driver!=null)
+            {
+                state.Tuning=MergeReading(state.Tuning,driver.Profile);
+                state.FanCurve=MergeReading(state.FanCurve,driver.FanCurve);
+            }
             state.Readings++;
         }
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or
@@ -203,10 +244,26 @@ public sealed partial class GameMetricsOverlayService
             if(Environment.TickCount64<_nextLearningProbe)return _learningHardware;
             _learningHardware="";
             _nextLearningProbe=Environment.TickCount64+2500;
-            _learningHardware=GameLearning.Hardware(_hwTv.GetHardwareTierProfile(),HardwareAndTvService.DisplayDrivers());
+            string rig=GameLearning.Hardware(_hwTv.GetHardwareTierProfile(),HardwareAndTvService.DisplayDrivers());
+            var ram=TuningHealth.Read();
+            _learningHardware=rig.Length==0?"":GameLearning.Key(rig,ram.KitId,ram.CurrentMt);
             _nextLearningProbe=Environment.TickCount64+2500;
             return _learningHardware;
         }
+    }
+
+    internal static bool StampCaptureEvidence(GamePerfSession session,string policy,string gpuProfile,
+        double floorMs,double multiple)
+    {
+        session.EvidenceVersion=1;
+        session.StutterFloorMs=floorMs;
+        session.StutterMultiplier=multiple;
+        session.GpuProfile=gpuProfile;
+        if(!GameLearning.Known(policy) || !GameLearning.Known(gpuProfile))return false;
+        if(session.DriverTuningKey=="Mixed")return false;
+        session.GameplayPolicyKey=GameLearning.Key(policy,session.UpscalerAndMods);
+        session.SettingsKey=GameLearning.Key(session.GameplayPolicyKey,gpuProfile,session.DriverTuningKey);
+        return true;
     }
 
     private void StampLearning(GamePerfSession session)
@@ -216,11 +273,13 @@ public sealed partial class GameMetricsOverlayService
         session.OutputKey=state.Output;
         session.RecordedGoal=state.Goal;
         session.EvidenceReadings=state.Readings;
-        if(!GameLearning.Known(state.Policy))return;
+        session.DriverTuningKey=state.TuningKey;
+        session.DriverTuning=state.Tuning;
+        session.DriverFanCurve=state.FanCurve;
+        if(!StampCaptureEvidence(session,state.Policy,state.GpuProfile,_floorMs,_multiple))return;
         try
         {
             session.HardwareKey=LearningHardware();
-            session.SettingsKey=GameLearning.Key(state.Policy,session.GpuProfile,session.UpscalerAndMods);
             session.SessionKey=GameLearning.Key(session.GameKey,state.Install,session.HardwareKey,state.Output,
                 session.SettingsKey,session.CaptureBackend,session.WindowSize,session.SessionId,state.Start);
         }
