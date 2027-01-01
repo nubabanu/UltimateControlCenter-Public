@@ -49,6 +49,74 @@ public static class AtomicJsonStore
     public static string ComputeSha256Hex(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
+    private static void WriteFlushed(string tmpPath, byte[] payload)
+    {
+        using var stream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            65536, FileOptions.WriteThrough);
+        stream.Write(payload);
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static bool TryStagePreviousSnapshot(string path, string stagedPath)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            byte[] previous = File.ReadAllBytes(path);
+            using var document = JsonDocument.Parse(previous);
+            WriteFlushed(stagedPath, previous);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false; // Preserve the last good backup if this snapshot cannot be verified.
+        }
+    }
+
+    // The per-path gate serializes writers. Readers only wait for the final generation
+    // check and renames, never for JSON validation, write-through I/O or a backup copy.
+    internal static bool TryWriteSnapshot(string path, string jsonText, Lock publicationGate, Func<bool> isCurrent)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (IsCorruptJsonContent(jsonText))
+            throw new InvalidOperationException("Refusing to cache an invalid snapshot.");
+        string fullPath = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        string tmpPath = $"{fullPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        string previousTmp = tmpPath + ".prev.tmp";
+        try
+        {
+            WriteFlushed(tmpPath, Utf8NoBom.GetBytes(jsonText));
+            lock (GetLock(fullPath))
+            {
+                bool rotate = TryStagePreviousSnapshot(fullPath, previousTmp);
+                lock (publicationGate)
+                {
+                    if (!isCurrent()) return false;
+                    // Never move the primary out of the way. A failed publication must
+                    // leave the startup cache and the previous backup at their original paths.
+                    File.Move(tmpPath, fullPath, overwrite: true);
+                    if (rotate)
+                    {
+                        try { File.Move(previousTmp, fullPath + ".prev", overwrite: true); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            // A locked backup does not invalidate the new primary.
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        finally
+        {
+            try { File.Delete(tmpPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            try { File.Delete(previousTmp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     /// <summary>
     /// Atomically persists JSON text to disk with Flush(flushToDisk: true), rotating the last
     /// verified-good file to "{path}.prev" and writing a "{path}.sha256" integrity sidecar.
@@ -74,11 +142,7 @@ public static class AtomicJsonStore
             try
             {
                 // 1. Write full payload to unique PID+GUID temp file and flush OS kernel buffers to physical disk
-                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
-                {
-                    fs.Write(payloadBytes, 0, payloadBytes.Length);
-                    fs.Flush(flushToDisk: true);
-                }
+                WriteFlushed(tmpPath, payloadBytes);
 
                 // 2. Rotate existing valid target file to .prev before replacing it
                 if (File.Exists(fullPath))

@@ -2344,10 +2344,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         try
         {
             string json=JsonSerializer.Serialize(payload);
-            lock (_lock)
-            {
-                if (_overviewWork.IsCurrent(generation)) AtomicJsonStore.WriteText(_overviewCachePath,json);
-            }
+            AtomicJsonStore.TryWriteSnapshot(_overviewCachePath, json, _lock, () => _overviewWork.IsCurrent(generation));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
         return payload;
