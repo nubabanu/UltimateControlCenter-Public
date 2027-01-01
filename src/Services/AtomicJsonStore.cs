@@ -57,8 +57,24 @@ public static class AtomicJsonStore
         stream.Flush(flushToDisk: true);
     }
 
+    private static bool TryStagePreviousSnapshot(string path, string stagedPath)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            byte[] previous = File.ReadAllBytes(path);
+            using var document = JsonDocument.Parse(previous);
+            WriteFlushed(stagedPath, previous);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false; // Preserve the last good backup if this snapshot cannot be verified.
+        }
+    }
+
     // The per-path gate serializes writers. Readers only wait for the final generation
-    // check and rename, never for JSON validation, write-through I/O or a backup copy.
+    // check and renames, never for JSON validation, write-through I/O or a backup copy.
     internal static bool TryWriteSnapshot(string path, string jsonText, Lock publicationGate, Func<bool> isCurrent)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -67,29 +83,27 @@ public static class AtomicJsonStore
         string fullPath = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         string tmpPath = $"{fullPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        string previousTmp = tmpPath + ".prev.tmp";
         try
         {
             WriteFlushed(tmpPath, Utf8NoBom.GetBytes(jsonText));
             lock (GetLock(fullPath))
             {
-                bool rotate = File.Exists(fullPath) && !IsCorruptJsonContent(File.ReadAllText(fullPath));
+                bool rotate = TryStagePreviousSnapshot(fullPath, previousTmp);
                 lock (publicationGate)
                 {
                     if (!isCurrent()) return false;
+                    // Never move the primary out of the way. A failed publication must
+                    // leave the startup cache and the previous backup at their original paths.
+                    File.Move(tmpPath, fullPath, overwrite: true);
                     if (rotate)
                     {
-                        try
-                        {
-                            File.Replace(tmpPath, fullPath, fullPath + ".prev");
-                            return true;
-                        }
+                        try { File.Move(previousTmp, fullPath + ".prev", overwrite: true); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
-                            // A locked backup need not block publication. Keep the generation
-                            // protected through the fallback and propagate any move failure.
+                            // A locked backup does not invalidate the new primary.
                         }
                     }
-                    File.Move(tmpPath, fullPath, overwrite: true);
                     return true;
                 }
             }
@@ -97,6 +111,8 @@ public static class AtomicJsonStore
         finally
         {
             try { File.Delete(tmpPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            try { File.Delete(previousTmp); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }

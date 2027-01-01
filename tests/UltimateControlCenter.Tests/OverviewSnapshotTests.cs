@@ -19,9 +19,9 @@ public sealed class OverviewSnapshotTests : IDisposable
         File.WriteAllText(Cache+".prev","[1]");
         bool Prepared()
         {
-            var file=_root.GetFiles("*.tmp").SingleOrDefault();
-            if(file==null)return false;
-            try { return File.ReadAllText(file.FullName)=="[3]"; }
+            var files=_root.GetFiles("*.tmp");
+            if(files.Length!=2)return false;
+            try { return files.Select(f=>File.ReadAllText(f.FullName)).Order().SequenceEqual(["[2]","[3]"]); }
             catch(IOException) { return false; } // The writer still has exclusive access.
         }
         bool ready;
@@ -37,7 +37,26 @@ public sealed class OverviewSnapshotTests : IDisposable
             work.Invalidate();
         }
         Assert.False(await writer);
-        Assert.True(ready,"The writer could not prepare the snapshot while a reader held the overview lock.");
+        Assert.True(ready,"The writer could not stage the snapshot and backup while a reader held the overview lock.");
+        Assert.Equal("[2]",File.ReadAllText(Cache));
+        Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void FailureAfterStagingLeavesThePrimaryAndBackupInPlace()
+    {
+        File.WriteAllText(Cache,"[2]");
+        File.WriteAllText(Cache+".prev","[1]");
+        bool RemoveStagedSnapshot()
+        {
+            Assert.True(_gate.IsHeldByCurrentThread);
+            var files=_root.GetFiles("*.tmp");
+            Assert.Equal(2,files.Length);
+            files.Single(f=>File.ReadAllText(f.FullName)=="[3]").Delete();
+            return true;
+        }
+        Assert.Throws<FileNotFoundException>(()=>AtomicJsonStore.TryWriteSnapshot(Cache,"[3]",_gate,RemoveStagedSnapshot));
         Assert.Equal("[2]",File.ReadAllText(Cache));
         Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
         Assert.Empty(_root.GetFiles("*.tmp"));
