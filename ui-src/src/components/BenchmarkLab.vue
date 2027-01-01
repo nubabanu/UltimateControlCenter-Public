@@ -90,7 +90,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
     <p v-if="error" role="alert" class="warn">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
     <template v-if="learning">
       <section class="summary" :class="{alert:learning.status==='blocked'}">
-        <div class="line"><b>{{state(learning.status)}}</b><span>{{report.title}}</span><span>{{learning.sessions.length}} {{tr('sessions')}}</span></div>
+        <div class="line"><b>{{state(learning.status)}}</b><span>{{report.title}}</span><span>{{learning.sessions.length}} {{tr(learning.sessions.length===1?'session':'sessions')}}</span></div>
         <p>{{tr(learning.reason)}}</p><p><strong>{{tr('Next step')}}</strong> · {{tr(learning.nextCheck)}}</p>
         <div class="line">
           <button v-if="learning.suggestedGoal" class="btn btn-emerald" :disabled="!canPreview||working||locked" @click="emit('preview',learning.suggestedGoal)">{{tr('Preview')}} · {{tr(goals[learning.suggestedGoal])}}</button>
@@ -104,7 +104,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
       <div v-if="first" class="tiles">
         <div v-for="[title,value] in [['Average FPS',shown(first.metrics.avgFps)],['1% low',shown(first.metrics.low1Fps)],['0.1% low',shown(first.metrics.low01Fps)],['P99 ms',shown(first.metrics.p99Ms)],['Stutters / min',first.metrics.stuttersPerMin??'—'],['Hotspot °C',shown(first.metrics.peakGpuHotSpot)]]" :key="title"><small>{{tr(title)}}</small><strong>{{value}}</strong></div>
       </div>
-      <small v-if="first">{{tr('Latest sample')}} · {{first.date}} · {{first.outputMode}} · {{first.captureBackend}} · {{first.metrics.frames}} {{tr('frames')}} · {{first.metrics.coveragePct??'—'}}% {{tr('coverage')}}</small>
+      <small v-if="first">{{tr('Latest sample')}} · {{first.date}} · {{first.outputMode||'—'}} · {{first.captureBackend||'—'}} · {{first.metrics.frames}} {{tr('frames')}} · {{first.metrics.coveragePct??'—'}}% {{tr('coverage')}}</small>
       <details>
         <summary>{{tr('This PC')}} · {{hw.gpu||tr('GPU unknown')}} · {{hw.ramGb??'—'}} GB</summary>
         <p>{{hw.cpu}} · {{hw.cores??'—'}} {{tr('cores')}} · {{hw.threads??'—'}} {{tr('threads')}} · {{tr(hw.onBattery==null?'Power source unknown':hw.onBattery?'On battery':'AC power')}}</p>

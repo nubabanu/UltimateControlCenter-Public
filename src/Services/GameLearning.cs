@@ -96,7 +96,21 @@ internal static class GameLearning
         candidate.AvgFps>=other.AvgFps*.98 && candidate.P99Ms<=other.P99Ms*1.02 &&
         candidate.StuttersPerMin<=other.StuttersPerMin+.5;
 
-    internal static object Build(GamePerfSession[] newestFirst,string install,string hardware,string output,int warning)
+    internal sealed record LiveDisplay(string GameKey,string OutputKey,long Tick);
+
+    // The foreground game can be on a different monitor from the UCC window or
+    // Windows primary. After it exits, keep the context of its last recorded run.
+    internal static (string Key,string Source) DisplayFor(string gameKey,LiveDisplay? live,
+        GamePerfSession? latest,long now)
+    {
+        if(live?.GameKey==gameKey && now-live.Tick is >=0 and <=5500)
+            return Known(live.OutputKey)?(live.OutputKey,"foreground game"):("","unverified");
+        return latest?.GameKey==gameKey && Known(latest.OutputKey)
+            ?(latest.OutputKey,"last recorded game display"):("","unverified");
+    }
+
+    internal static object Build(GamePerfSession[] newestFirst,string install,string hardware,string output,int warning,
+        string outputSource="recorded")
     {
         var latest=newestFirst.FirstOrDefault();
         var rows=newestFirst.Select(s=>Row(s,warning)).ToArray();
@@ -107,7 +121,7 @@ internal static class GameLearning
         object Result(string status,string reason,string nextCheck,string? suggestedGoal=null) => new
         {
             ok=true,status,reason,nextCheck,sessions=rows,baseline=a==null?null:Row(a,warning),comparison,suggestedGoal,
-            metrics=latest==null?null:Metrics(latest), current=new{installKey=install,hardwareKey=hardware,outputKey=output},
+            metrics=latest==null?null:Metrics(latest), current=new{installKey=install,hardwareKey=hardware,outputKey=output,outputSource},
             scope="Frame timing only. Labels confirm the same gameplay route. In-game graphics, audio and input latency are unverified.",
             rule="Two runs per setting. Require at least 5% better 1% lows, no more than 2% regression in average FPS, 0.1% lows or P99, and at most 0.5 more stutters per minute."
         };
@@ -150,6 +164,7 @@ public sealed partial class GameMetricsOverlayService
         internal DateTime Start;
     }
     private LearningCapture _learningCapture=new();
+    private volatile GameLearning.LiveDisplay? _liveLearningDisplay;
 
     private void ObserveLearning(string file,AvCapture.Context target)
     {
@@ -160,6 +175,7 @@ public sealed partial class GameMetricsOverlayService
             state.Start=target.ProcessStart;
             var screen=target.Screen;
             string output=GameLearning.Output(screen);
+            _liveLearningDisplay=new(_gameKey,output,Environment.TickCount64);
             string installation=GameLearning.Installation(file);
             var active=GameSessionOptimizer.Last;
             var policy=active!=null && active.Pid==target.Pid && active.ImageStartUtc==target.ProcessStart &&
@@ -176,22 +192,20 @@ public sealed partial class GameMetricsOverlayService
         {state.Policy="Mixed";}
     }
 
-    // A library view can request hundreds of rows. Never enumerate display modes,
-    // adapter drivers or the active panel separately for each recorded title.
+    // Cache only hardware. A display key must be scoped to the game, never the PC.
     private readonly Lock _learningProbeLock=new();
     private long _nextLearningProbe;
-    private (string Hardware,string Output) _learningMachine;
-    private (string Hardware,string Output) LearningMachine()
+    private string _learningHardware="";
+    private string LearningHardware()
     {
         lock(_learningProbeLock)
         {
-            if(Environment.TickCount64<_nextLearningProbe)return _learningMachine;
-            _learningMachine=("","");
+            if(Environment.TickCount64<_nextLearningProbe)return _learningHardware;
+            _learningHardware="";
             _nextLearningProbe=Environment.TickCount64+2500;
-            _learningMachine=(GameLearning.Hardware(_hwTv.GetHardwareTierProfile(),HardwareAndTvService.DisplayDrivers()),
-                GameLearning.Output(CinemaAndSystemService.ScreenNow()));
+            _learningHardware=GameLearning.Hardware(_hwTv.GetHardwareTierProfile(),HardwareAndTvService.DisplayDrivers());
             _nextLearningProbe=Environment.TickCount64+2500;
-            return _learningMachine;
+            return _learningHardware;
         }
     }
 
@@ -205,7 +219,7 @@ public sealed partial class GameMetricsOverlayService
         if(!GameLearning.Known(state.Policy))return;
         try
         {
-            session.HardwareKey=LearningMachine().Hardware;
+            session.HardwareKey=LearningHardware();
             session.SettingsKey=GameLearning.Key(state.Policy,session.GpuProfile,session.UpscalerAndMods);
             session.SessionKey=GameLearning.Key(session.GameKey,state.Install,session.HardwareKey,state.Output,
                 session.SettingsKey,session.CaptureBackend,session.WindowSize,session.SessionId,state.Start);
@@ -228,18 +242,19 @@ public sealed partial class GameMetricsOverlayService
                 record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).Reverse().ToArray():[];
             warning=_cfg.HotspotWarningC;
         }
-        string install="",hardware="",output="";
+        string install="",hardware="";
+        var (output,source)=GameLearning.DisplayFor(key,_liveLearningDisplay,history.FirstOrDefault(),Environment.TickCount64);
         if(history.Length>0)
         {
             try
             {
                 install=GameLearning.Installation(file);
-                (hardware,output)=LearningMachine();
+                hardware=LearningHardware();
             }
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or
-                ArgumentException or System.ComponentModel.Win32Exception){output="";}
+                ArgumentException or System.ComponentModel.Win32Exception){hardware="";}
         }
-        return GameLearning.Build(history,install,hardware,output,warning);
+        return GameLearning.Build(history,install,hardware,output,warning,source);
     }
 
     internal static object? SetReviewLabel(IEnumerable<GamePerfSession> sessions,string key,string id,string label,

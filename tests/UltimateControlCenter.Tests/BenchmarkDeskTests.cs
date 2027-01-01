@@ -22,6 +22,20 @@ public sealed class BenchmarkDeskTests
         Assert.Equal(allow,CinemaAndSystemService.BenchmarkBlock(live,10000,true,false,false,false)=="");
     }
 
+    [Theory]
+    [InlineData(101,115)]
+    [InlineData(99,0)]
+    [InlineData(0,100)]
+    public void HeatAlertTakesPrecedenceOverFpsAdvice(int edge,int hot)
+    {
+        var record=new GamePerfRecord{PeakGpuTemp=edge,PeakGpuHotSpot=hot,AvgFps=48,Low1Fps=47};
+        var result=GameMetricsOverlayService.DiagnoseGame(record,(false,0,"",false,""));
+        Assert.Equal("Check hardware",result.Tier);
+        Assert.Contains(result.Recommendations,x=>x.Contains("Pause load tests"));
+        Assert.DoesNotContain(result.Recommendations,x=>x.Contains("OC") || x.Contains("347 W"));
+        Assert.DoesNotContain(result.Issues,x=>x.Contains(" 0.0 °C"));
+    }
+
     [Fact]
     public void BlockBusyProtectedAndIncidentStarts()
     {

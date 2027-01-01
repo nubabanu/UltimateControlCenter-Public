@@ -1123,7 +1123,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
     private static string F1(double v) => v.ToString("0.0", CultureInfo.InvariantCulture);
     private static string F2(double v) => v.ToString("0.00", CultureInfo.InvariantCulture);
 
-    private static (int Score, string Tier, List<string> Issues, List<string> Recommendations) DiagnoseGame(
+    internal static (int Score, string Tier, List<string> Issues, List<string> Recommendations) DiagnoseGame(
         GamePerfRecord g,
         (bool HasRtssVrrCap, int PrimaryCap, string CapSummary, bool FixAppliedAfterLastRun, string LatestFixAt)? fixOpt = null)
     {
@@ -1186,27 +1186,30 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         if (g.PeakCpuTemp >= 88)
         {
             issues.Add($"High CPU peak ({F1(g.PeakCpuTemp)} °C)");
-            recs.Add("Verify BIOS PBO limits (142/110/170) & DeepCool AIO pump curve.");
+            recs.Add("Check CPU cooling and the limits specified for this processor.");
         }
-        if (g.PeakGpuHotSpot >= 95 || g.PeakGpuMemTemp >= 94)
+        if (g.PeakGpuHotSpot >= 95 || g.PeakGpuMemTemp >= 94 || g.PeakGpuTemp >= 90)
         {
-            issues.Add($"High GPU temp (Hot Spot {F1(g.PeakGpuHotSpot)} °C / Mem {F1(g.PeakGpuMemTemp)} °C)");
-            recs.Add("Raise top fan curve points (85°C → 75%) or switch GPU profile to Quiet (~260 W).");
+            static string Sensor(double t) => t>0 ? F1(t)+" °C" : "unavailable";
+            issues.Add($"GPU temperature warning (GPU {Sensor(g.PeakGpuTemp)} / hotspot {Sensor(g.PeakGpuHotSpot)} / memory {Sensor(g.PeakGpuMemTemp)})");
+            recs.Add("Pause load tests. Check all fans, cooling and airflow. Compare driver temperatures with readings from the same workload.");
         }
         if (g.WheaTotal > 0)
         {
             issues.Add($"{g.WheaTotal} WHEA hardware error(s) recorded");
-            recs.Add("Back off CPU Curve Optimizer or GPU/VRAM overclock immediately!");
+            recs.Add("Review the Windows hardware event and verify the affected device before tuning.");
         }
         if (g.AvgFps > 0 && g.AvgFps < 55)
         {
             issues.Add($"Low average framerate ({F1(g.AvgFps)} FPS)");
-            recs.Add("Switch GPU profile to Validated Max OC (347 W) or enable OptiScaler / Balanced upscaling.");
+            if (g.PeakGpuHotSpot < 95 && g.PeakGpuTemp < 90 && g.PeakGpuMemTemp < 94 && g.WheaTotal == 0 && g.PeakCpuTemp < 88)
+                recs.Add("Check engine limits and frame caps first. Compare the same scene with quality upscaling if supported.");
         }
         if (issues.Count == 0)
-            recs.Add("Smooth frame pacing and healthy thermals — no changes needed.");
+            recs.Add("No issues flagged in the recorded metrics. Missing readings remain unverified.");
 
-        string tier = finalScore >= 80 ? "Smooth" : (finalScore >= 60 ? "Minor Dips" : "Problematic");
+        string tier = g.PeakGpuHotSpot >= 95 || g.PeakGpuTemp >= 90 || g.PeakGpuMemTemp >= 94 || g.WheaTotal > 0
+            ? "Check hardware" : finalScore >= 80 ? "Smooth" : (finalScore >= 60 ? "Minor Dips" : "Problematic");
         return (finalScore, tier, issues, recs);
     }
 
@@ -1256,15 +1259,18 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         if (lastBg != null) rec.TopBgProcesses = new List<string>(lastBg);
     }
 
-    private static void MergeSession(GamePerfRecord rec, GamePerfSession s)
+    internal static void MergeSession(GamePerfRecord rec, GamePerfSession s)
     {
         if (string.IsNullOrWhiteSpace(s.SessionId))
             s.SessionId = Guid.NewGuid().ToString("N")[..12];
         rec.Sessions.Add(s);
-        if (rec.Sessions.Count > 25)
+        // Keep confirmed A/B runs and the newest recording available for review.
+        // With 25 or more pinned runs only one unconfirmed recording is retained.
+        while (rec.Sessions.Count > 25)
         {
-            int oldest=rec.Sessions.FindIndex(0,rec.Sessions.Count-1,x=>x.ReviewLabel is not ("A" or "B"));
-            rec.Sessions.RemoveAt(Math.Max(0,oldest));
+            int oldest=rec.Sessions.FindIndex(x=>x.ReviewLabel is not ("A" or "B"));
+            if(oldest<0 || oldest==rec.Sessions.Count-1)break;
+            rec.Sessions.RemoveAt(oldest);
         }
         rec.TotalSessions++;
         rec.TotalPlaySec = Math.Round(rec.TotalPlaySec + s.DurationSec, 1);
@@ -2302,6 +2308,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
 
     private void FlushSession()
     {
+        _liveLearningDisplay=null;
         if (_sessPid == 0 || string.IsNullOrWhiteSpace(_sessExe)) return;
         double dur = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
         if (dur >= 15.0 && _sessionFrames.Count >= 90 && _sessionFrames.Seconds >= 2)
@@ -3333,7 +3340,7 @@ internal static class OverlayHud
         else rows.Add(new(state,accent));
         if(full)
         {
-            var display=string.Join("   ",new[]{s.DisplayLabel,s.GpuProfile,s.PcieGen.HasValue && s.PcieLanes.HasValue?$"PCIe {s.PcieGen}×{s.PcieLanes}":""}.Where(x=>!string.IsNullOrEmpty(x)));
+            var display=string.Join("   ",new[]{s.DisplayLabel,string.IsNullOrEmpty(s.GpuProfile)?"":"UCC preset "+s.GpuProfile,s.PcieGen.HasValue && s.PcieLanes.HasValue?$"PCIe {s.PcieGen}×{s.PcieLanes}":""}.Where(x=>!string.IsNullOrEmpty(x)));
             if(display!="")rows.Add(new(Clean(display),text));
         }
         if(c.ShowSensors)

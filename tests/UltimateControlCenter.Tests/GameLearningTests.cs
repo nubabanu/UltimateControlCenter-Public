@@ -35,6 +35,52 @@ public sealed class GameLearningTests
     private static string Status(params GamePerfSession[] rows) => View(rows).GetProperty("status").GetString()!;
 
     [Fact]
+    public void FullPinnedHistoryKeepsEveryComparisonAndTheNewestReviewCandidate()
+    {
+        var record=new GamePerfRecord();
+        var pinned=Enumerable.Range(0,25).Select(n=>Run(n%2==0?"A":"B")).ToArray();
+        foreach(var run in pinned)GameMetricsOverlayService.MergeSession(record,run);
+        var first=Run();
+        var latest=Run();
+        GameMetricsOverlayService.MergeSession(record,first);
+        Assert.All(pinned,s=>Assert.Contains(s,record.Sessions));
+        GameMetricsOverlayService.MergeSession(record,latest);
+        Assert.All(pinned,s=>Assert.Contains(s,record.Sessions));
+        Assert.DoesNotContain(first,record.Sessions);
+        Assert.Same(latest,record.Sessions[^1]);
+        Assert.Equal(26,record.Sessions.Count);
+        Assert.Equal(27,record.TotalSessions);
+        pinned[3].ReviewLabel="";
+        GameMetricsOverlayService.MergeSession(record,Run());
+        Assert.Equal(25,record.Sessions.Count);
+        Assert.DoesNotContain(pinned[3],record.Sessions);
+    }
+
+    [Fact]
+    public void SecondaryDisplayUsesGameOutputDuringPlaybackAndAfterExit()
+    {
+        var primary=new AvScreen("Monitor",144,500,true,1920,1080,true,"desk","screen","DISPLAY1");
+        string desk=GameLearning.Output(primary);
+        string tv=GameLearning.Output(primary with {Panel="TV",WindowsId="DISPLAY2"});
+        var runs=new[]{Run("A"),Run("B",true),Run("A"),Run("B",true)};
+        foreach(var s in runs)s.OutputKey=tv;
+        string StatusFor(GameLearning.LiveDisplay? active)
+        {
+            var (key,source)=GameLearning.DisplayFor("game",active,runs[0],10000);
+            return JsonSerializer.SerializeToElement(GameLearning.Build(runs,"installation","machine",key,98,source))
+                .GetProperty("status").GetString()!;
+        }
+        Assert.Equal("suggestion",StatusFor(new("game",tv,9900)));
+        Assert.Equal("suggestion",StatusFor(null));
+        Assert.Equal("suggestion",StatusFor(new("other",desk,9900)));
+        Assert.Equal("suggestion",StatusFor(new("game",desk,1000)));
+        Assert.Equal("incompatible",StatusFor(new("game",desk,9900)));
+        Assert.Equal("incompatible",StatusFor(new("game","Mixed",9900)));
+        runs[0].OutputKey="Mixed";
+        Assert.Empty(GameLearning.DisplayFor("game",null,runs[0],10000).Key);
+    }
+
+    [Fact]
     public void ConfirmedRepetitionRequiredForAdvice()
     {
         var a=Run("A");var b=Run("B",true);

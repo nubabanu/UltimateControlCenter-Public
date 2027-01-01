@@ -115,11 +115,11 @@ public sealed partial class CinemaAndSystemService
         return proc.Ok?JsonNode.Parse(proc.StdOut)?["streams"]?.AsArray().FirstOrDefault():null;
     }
     private IEnumerable<ExperienceTitle> Library(string kind,GamesCoopAndOverlaysService games,TvSeriesService series,
-        CollectionsAndMusicDlService music,MusicAndQobuzService ost)
+        CollectionsAndMusicDlService music,MusicAndQobuzService ost,bool passive=false)
     {
         if(kind=="game")
         {
-            foreach(var x in games.GetAllGames())
+            foreach(var x in passive?games.BenchmarkSnapshot():games.GetAllGames())
                 if(x["isInstalled"]?.GetValue<bool>()==true && x["exe"]?.ToString() is {Length:>0} file)
                     yield return new(x["id"]?.ToString()??"",x["name"]?.ToString()??"",file,x);
         }
@@ -161,7 +161,7 @@ public sealed partial class CinemaAndSystemService
             if (_currentMusic?.Launch.Key!=r.Id)return Error("This title is no longer playing.");
             return await MusicControlAsync(new("stop",r.SessionId));
         }
-        var library=Library(r.Kind,games,series,music,ost).Where(x=>!string.IsNullOrEmpty(x.Id)).DistinctBy(x=>x.Id);
+        var library=Library(r.Kind,games,series,music,ost,r.Action is "benchmark-dashboard" or "benchmark-review").Where(x=>!string.IsNullOrEmpty(x.Id)).DistinctBy(x=>x.Id);
         if(r.Action.StartsWith("benchmark-",StringComparison.Ordinal) && r.Kind!="game")return Error("Choose Games.");
         if(r.Action=="benchmark-dashboard")return BenchmarkDashboard(library,metrics,ct);
         if(r.Action=="check-files")

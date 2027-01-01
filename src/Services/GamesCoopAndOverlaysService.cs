@@ -202,6 +202,10 @@ public sealed class GamesCoopAndOverlaysService
         return list;
     }
 
+    // Passive reads of a loaded benchmark panel reuse the installed catalog. Folder
+    // watchers clear this reference. Launch and catalog requests use GetAllGames.
+    internal IReadOnlyList<JsonObject> BenchmarkSnapshot() => Volatile.Read(ref _cachedGames) ?? GetAllGames();
+
     public List<JsonObject> GetAllGames(bool forceReload = false)
     {
         var fastSnap = _cachedGames;
