@@ -40,7 +40,8 @@ public sealed record AvProfile
     public string InputPrimaries {get;init;}="auto";
     public string InputCurve {get;init;}="auto";
     public string Session {get;init;}="auto";
-    public string UnityDisplay {get;init;}="keep";
+    public string UnityDisplay {get;init;}="auto";
+    public string GameStyle {get;init;}="auto";
     public string Gpu {get;init;}="auto";
     public bool PaceSession {get;init;}
     public string Picture { get; init; } = "auto";
@@ -76,7 +77,8 @@ public sealed record AvProfile
         && InputPrimaries is "auto" or "player" or "bt.601-525" or "bt.601-625" or "bt.709" or "bt.2020"
         && Session is "auto" or "balanced" or "responsive" or "off"
         && Gpu is "auto" or "keep" or "prefer"
-        && UnityDisplay is "keep" or "desktop" or "1080p" or "borderless"
+        && GameStyle is "auto" or "shooter" or "souls" or "story" or "precision" or "balanced"
+        && UnityDisplay is "auto" or "keep" or "desktop" or "1080p" or "borderless"
         && Scaling is "auto" or "native" or "player"
         && Banding is "auto" or "yes" or "no" or "player"
         && Layout is "auto-safe" or "stereo" or "auto" or "5.1" or "7.1"
@@ -181,6 +183,10 @@ public sealed partial class CinemaAndSystemService
         return "Monitor";
     }
     public static AvScreen ScreenNow() => ResolveScreen(null);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="GetForegroundWindow")]
+    private static extern nint ActiveMonitorWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="GetWindowThreadProcessId")]
+    private static extern uint ActiveMonitorOwner(nint handle,out int pid);
     internal static AvScreen ProcessScreen(int pid)
     {
         if(pid>0)
@@ -189,6 +195,12 @@ public sealed partial class CinemaAndSystemService
             {
                 using var process=Process.GetProcessById(pid);
                 var hwnd=process.MainWindowHandle;
+                var foreground=ActiveMonitorWindow();
+                if(foreground!=0)
+                {
+                    ActiveMonitorOwner(foreground,out var owner);
+                    if(owner==pid)hwnd=foreground;
+                }
                 if(hwnd!=0)return ResolveScreen(System.Windows.Forms.Screen.FromHandle(hwnd).DeviceName);
             }
             catch(Exception ex) when(ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception){ }
@@ -421,9 +433,9 @@ public sealed partial class CinemaAndSystemService
             if(EmptyMediaHeader(file))return Error(Path.GetExtension(file).Equals(".mkv",StringComparison.OrdinalIgnoreCase)?"empty-mkv-header":"empty-media-header");
             var args=new List<string>{"-v","error","-protocol_whitelist","file","-threads","2"};
             if(sample)args.AddRange(["-read_intervals","%+#240","-show_frames"]);
-            args.AddRange(["-show_entries","stream=index,codec_type,codec_name,width,height,avg_frame_rate,color_range,color_space,color_transfer,color_primaries,pix_fmt,field_order,channels:stream_disposition=attached_pic,forced,comment:stream_tags=language,title:stream_side_data=side_data_type:format=duration"+(sample?":frame=media_type":""),"-of","json",file]);
+            args.AddRange(["-show_entries","stream=index,codec_type,codec_name,width,height,avg_frame_rate,color_range,color_space,color_transfer,color_primaries,pix_fmt,field_order,channels:stream_disposition=attached_pic,forced,comment:stream_tags=language,title:stream_side_data=side_data_type:format=duration"+(sample?":frame=media_type,stream_index":""),"-of","json",file]);
             var p=await _runner.RunProcessAsync(ProcessRunner.FfprobeExe,args,sample?22000:6500,logActivity:false);
-            if(!p.Ok)return Error("probe-failed");
+            if(!p.Ok)return Error(sample && p.ExitCode==-1 ? "sample-timeout" : "probe-failed");
             var data=JsonNode.Parse(p.StdOut);
             var streams=data?["streams"]?.AsArray().OfType<JsonObject>().ToList()??[];
             var v=streams.FirstOrDefault(s=>s["codec_type"]?.ToString()=="video" && s["disposition"]?["attached_pic"]?.ToString()!="1");
@@ -434,14 +446,15 @@ public sealed partial class CinemaAndSystemService
                     Partial=s["disposition"]?["forced"]?.ToString()=="1" || s["disposition"]?["comment"]?.ToString()=="1" ||
                         PartialTrackTitle(s["tags"]?["title"]?.ToString())
                 }).ToArray();
-            bool decoded=data?["frames"]?.AsArray().Any(x=>x?["media_type"]?.ToString()=="video")==true;
+            string state=sample?VideoSampleState(file,length,stamp,data?["frames"] as JsonArray,
+                v["index"]?.GetValue<int>(),p.StdErr):"metadata";
             double.TryParse(data?["format"]?["duration"]?.ToString(), System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture,out double duration);
             var media=new AvMedia(v["width"]!.GetValue<int>(),v["height"]!.GetValue<int>(),v["color_transfer"]?.ToString()??"unknown",
                 v["color_primaries"]?.ToString()??"unknown",v["pix_fmt"]?.ToString()??"",v["field_order"]?.ToString()??"",
                 v["side_data_list"]?.ToString().Contains("DOVI",StringComparison.OrdinalIgnoreCase)==true,
-                v["avg_frame_rate"]?.ToString()??"",Tracks("audio"),Tracks("subtitle"),sample ? decoded?"sample-decoded":"no-frames" : "metadata",v["color_space"]?.ToString()??"unknown",v["color_range"]?.ToString()??"unknown",double.IsFinite(duration)?duration:0);
-            if(media.Width>0 && (!sample || decoded))lock(AvLock)
+                v["avg_frame_rate"]?.ToString()??"",Tracks("audio"),Tracks("subtitle"),state,v["color_space"]?.ToString()??"unknown",v["color_range"]?.ToString()??"unknown",double.IsFinite(duration)?duration:0);
+            if(media.Width>0 && (!sample || state=="sample-decoded"))lock(AvLock)
             {
                 if(Metadata.Count>=512)Metadata.Clear();
                 Metadata[file]=(length,stamp,media with {State="metadata"});

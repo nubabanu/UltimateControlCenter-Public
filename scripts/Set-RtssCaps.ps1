@@ -10,6 +10,11 @@
     Modes:
       - auto (default): detects active display mode -> 4K240 (230), FHD480 (460), TV120 (116), or VRR_<Hz>HZ (universal formula).
       - Explicit: 4K240 | FHD480 | TV120 | VRR_<50..1000>HZ | UNCAPPED_SAFE | UNCAPPED_ALL | CUSTOM_<1..1000>FPS.
+    A 64 Hz VRR mode requires confirmation from the active physical display path.
+    Use CUSTOM_64FPS for an intentional fixed cap independent of the display.
+    Only confirmed writes are remembered, separately for Global and each profile.
+    In the protected LastAppliedV1 key, DWORD -1 (0xffffffff) pins an existing
+    limit. Remove its entry to re-evaluate the profile against legacy presets.
 #>
 param(
     [string]$Mode = 'auto',
@@ -30,23 +35,12 @@ $RequireElevation = $true
 $ProfDir = Join-Path $RtssDir 'Profiles'
 $LocalTableFile = Join-Path $SysDir 'rtss-caps.json'
 $SourcePtrFile = Join-Path $SysDir 'rtss-source-path.txt'
-$LastCustomFile = Join-Path $SysDir 'rtss-last-custom-cap.txt'
+$StateSubKey = 'SOFTWARE\UltimateControlCenter\RtssCaps\LastAppliedV1'
 $LogFile = Join-Path $SysDir 'rtss-caps.log'
 $ModeNames = @('4K240', 'FHD480', 'TV120')
-$StandardGlobalKnown = @(
-    0, 60, 72, 75, 86, 90, 96, 100, 115, 116, 117, 120,
-    138, 144, 158, 163, 165, 168, 172, 175, 180, 192, 200,
-    230, 236, 237, 240, 268, 280, 288, 300, 345, 346, 360,
-    374, 390, 460, 470, 472, 477, 479, 480, 500, 518, 540
-)
-if (Test-Path -LiteralPath $LastCustomFile -PathType Leaf) {
-    try {
-        $prevCust = 0
-        if ([int]::TryParse(([System.IO.File]::ReadAllText($LastCustomFile)).Trim(), [ref]$prevCust) -and $prevCust -ge 0 -and $prevCust -le 1000) {
-            if ($StandardGlobalKnown -notcontains $prevCust) { $StandardGlobalKnown += $prevCust }
-        }
-    } catch { }
-}
+# Legacy first-run defaults only. A common frame rate alone is not evidence
+# that UCC set it, and per-game profiles have their own migration values.
+$StandardGlobalKnown = @(0, 116, 230, 460)
 $Latin1 = [System.Text.Encoding]::GetEncoding(28591)
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $Multi = [System.Text.RegularExpressions.RegexOptions]::Multiline
@@ -107,6 +101,48 @@ using System;
 using System.Runtime.InteropServices;
 namespace GameToolsRtssNative {
     public static class Mode {
+        // QDC_ONLY_ACTIVE_PATHS, without virtual-mode indices. Only the primary
+        // source (desktop origin) can corroborate EnumDisplaySettingsW(null).
+        [StructLayout(LayoutKind.Explicit, Size = 72)]
+        struct PathInfo {
+            [FieldOffset(12)] public uint sourceIndex;
+            [FieldOffset(48)] public uint numerator;
+            [FieldOffset(52)] public uint denominator;
+            [FieldOffset(60)] public int available;
+        }
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        struct ModeInfo {
+            [FieldOffset(0)] public uint type;
+            [FieldOffset(16)] public uint width;
+            [FieldOffset(20)] public uint height;
+            [FieldOffset(28)] public int x;
+            [FieldOffset(32)] public int y;
+        }
+        [DllImport("user32.dll")]
+        static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+        [DllImport("user32.dll")]
+        static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] PathInfo[] pathInfo,
+            ref uint modes, [Out] ModeInfo[] modeInfo, IntPtr topology);
+        public static double PrimaryRate(int width, int height) {
+            uint np, nm;
+            if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0 || np == 0 || nm == 0) return 0;
+            PathInfo[] paths = new PathInfo[np];
+            ModeInfo[] modes = new ModeInfo[nm];
+            if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return 0;
+            double rate = 0;
+            for (int i = 0; i < np; i++) {
+                PathInfo path = paths[i];
+                if (path.sourceIndex >= nm) continue;
+                ModeInfo source = modes[path.sourceIndex];
+                if (source.type != 1 || source.x != 0 || source.y != 0 ||
+                    source.width != width || source.height != height) continue;
+                if (path.available == 0 || path.denominator == 0) return 0;
+                double current = (double)path.numerator / path.denominator;
+                if (current <= 0 || (rate > 0 && Math.Abs(rate-current) > 0.5)) return 0;
+                rate = current;
+            }
+            return rate;
+        }
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern bool EnumDisplaySettingsW(string deviceName, int modeNum, IntPtr devMode);
         public static int[] Current() {
@@ -135,6 +171,47 @@ function Select-ModeName($m) {
     if ($m[0] -eq 3840 -and $m[1] -eq 2160 -and $m[2] -ge 100 -and $m[2] -le 144) { return 'TV120' }
     if ($m[2] -ge 50 -and $m[2] -le 1000) { return ('VRR_{0}HZ' -f $m[2]) }
     return $null
+}
+
+function Get-RtssPrimaryRate([int]$Width, [int]$Height) {
+    return [GameToolsRtssNative.Mode]::PrimaryRate($Width, $Height)
+}
+
+function Test-RtssDisplayMode([string]$ChosenMode) {
+    # A watcher also passes a detected token as an explicit task argument.
+    # Never trust a transient Windows 64 Hz placeholder without corroboration.
+    if ($ChosenMode -cnotmatch '^VRR_0*64HZ$') { return $true }
+    try {
+        $active = Get-ActiveMode
+        if ($null -eq $active -or $active[2] -ne 64) { return $false }
+        $rate = Get-RtssPrimaryRate $active[0] $active[1]
+        return ($rate -ge 63.5 -and $rate -lt 64.5)
+    } catch { return $false }
+}
+
+function Open-RtssState([bool]$ReadOnly) {
+    # Both task bitnesses share the same admin-owned key. A preview never creates it.
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        if ($ReadOnly) { return $machine.OpenSubKey($StateSubKey, $false) }
+        return $machine.CreateSubKey($StateSubKey)
+    } finally { $machine.Dispose() }
+}
+
+function Test-RtssManagedLimit($State, [string]$FileName, [int]$Limit, $Known) {
+    # Once UCC has written a profile, an external change is a user override,
+    # even when the new value happens to be another common preset.
+    if ($null -ne $State) {
+        $last = $State.GetValue($FileName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $last) {
+            # DWORD -1 is an explicit pin. Invalid state also fails closed.
+            return ($last -is [int] -and $last -ge 0 -and $last -le 1000 -and
+                $State.GetValueKind($FileName) -eq [Microsoft.Win32.RegistryValueKind]::DWord -and $last -eq $Limit)
+        }
+    }
+    # Migration only: never add the previous custom cap of *another* profile.
+    return ($Known -contains $Limit)
 }
 
 function Get-Section([string]$Text, [string]$Name) {
@@ -213,6 +290,33 @@ function Test-Same([byte[]]$A, [byte[]]$B) {
     return ([System.Convert]::ToBase64String($A) -ceq [System.Convert]::ToBase64String($B))
 }
 
+function Write-ManagedProfile($State, [string]$Path, $Original, [byte[]]$Bytes, [int]$Limit) {
+    if ($WhatIf -or $null -eq $State) { throw 'writable cap state is required' }
+    if ($null -eq $Original) {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Close() }
+    } else {
+        if (-not (Test-Same ([IO.File]::ReadAllBytes($Path)) $Original.Bytes)) {
+            throw 'file changed while this script was running'
+        }
+        [IO.File]::WriteAllBytes($Path, $Bytes)
+    }
+    try {
+        $back = Read-Profile $Path
+        if ($back.Problem -or $back.Limit -ne $Limit -or -not (Test-Same $back.Bytes $Bytes)) {
+            throw 'written profile could not be verified'
+        }
+        $State.SetValue([IO.Path]::GetFileName($Path), $Limit, [Microsoft.Win32.RegistryValueKind]::DWord)
+    } catch {
+        # Restore only our own bytes. Never undo a concurrent RTSS or user edit.
+        if (Test-Same ([IO.File]::ReadAllBytes($Path)) $Bytes) {
+            if ($null -eq $Original) { [IO.File]::Delete($Path) }
+            else { [IO.File]::WriteAllBytes($Path, $Original.Bytes) }
+        }
+        throw
+    }
+}
+
 function Resolve-PerGameTarget($LimitsMap, [string]$ChosenMode, [int]$GlobalVrrCap) {
     if ($ChosenMode -ceq 'UNCAPPED_ALL') {
         return 0
@@ -251,7 +355,7 @@ function Parse-ValidatedRows([string]$CandidateFile, [string]$ChosenMode, [int]$
             if ([int]$v.Value -gt 1000) { throw "limit above 1000 in $file" }
             $limits[$n] = [int]$v.Value
         }
-        $known = @($limits.Values) + $StandardGlobalKnown
+        $known = @($limits.Values)
         $ak = $c.PSObject.Properties['alsoKnown']
         if ($null -ne $ak) {
             foreach ($x in @($ak.Value)) {
@@ -330,13 +434,10 @@ if ($Mode -ceq 'auto') {
         Stop-Run 2 ("RTSS caps: the active display mode ($t) fits none of the profiles. Nothing changed.")
     }
 }
-$globalWant = Resolve-GlobalCapForMode $chosen
-if ($chosen -cmatch '^CUSTOM_([0-9]{1,4})FPS$') {
-    if ($StandardGlobalKnown -notcontains $globalWant) { $StandardGlobalKnown += $globalWant }
-    if (-not $WhatIf) {
-        try { [System.IO.File]::WriteAllText($LastCustomFile, [string]$globalWant, $Utf8NoBom) } catch { }
-    }
+if (-not (Test-RtssDisplayMode $chosen)) {
+    Stop-Run 2 "RTSS caps: cannot confirm $chosen on the active display. Limits unchanged. Use CUSTOM_64FPS for an intentional fixed cap."
 }
+$globalWant = Resolve-GlobalCapForMode $chosen
 $head = "RTSS caps for $chosen (Global VRR target = $globalWant FPS, PassiveWait = 0)"
 if ($Mode -ceq 'auto') { $head += ' (auto)' }
 if ($WhatIf) { $head += '  WHATIF: nothing is written' }
@@ -370,6 +471,13 @@ if ($null -eq $rows) {
 }
 
 # ------------------------------------------------------------------ work: 1) Global fallback VRR cap + PassiveWait=0
+try {
+    $capState = Open-RtssState ([bool]$WhatIf)
+    if (-not $WhatIf -and $null -eq $capState) { throw 'could not open the machine key' }
+} catch {
+    Stop-Run 1 ('RTSS caps: cannot read protected cap state. Limits unchanged. ' + $_.Exception.Message)
+}
+try {
 $changed = 0; $created = 0; $correct = 0; $custom = 0; $failed = 0
 $verb = 'changed'; if ($WhatIf) { $verb = 'would change' }
 $verbNew = 'created'; if ($WhatIf) { $verbNew = 'would create' }
@@ -380,12 +488,13 @@ if (Test-Path -LiteralPath $globalPath -PathType Leaf) {
     try {
         $gp = Read-Profile $globalPath
         if (-not $gp.Problem -and $gp.Hooking) {
-            $needGlobalLimit = ($gp.Limit -ne $globalWant) -and (($StandardGlobalKnown -contains $gp.Limit) -or ($gp.Limit -eq $globalWant))
-            $needGlobalPw = ($null -ne $gp.PassiveWait) -and ($gp.PassiveWait -ne 0) -and ($StandardGlobalKnown -contains $gp.Limit)
+            $managed = Test-RtssManagedLimit $capState 'Global' $gp.Limit $StandardGlobalKnown
+            $needGlobalLimit = $managed -and ($gp.Limit -ne $globalWant)
+            $needGlobalPw = $managed -and ($null -ne $gp.PassiveWait) -and ($gp.PassiveWait -ne 0)
             if ($needGlobalLimit -or $needGlobalPw) {
                 if (-not $WhatIf) {
                     $newG = Get-NewBytes $gp $globalWant 0
-                    [System.IO.File]::WriteAllBytes($globalPath, $newG)
+                    Write-ManagedProfile $capState $globalPath $gp $newG $globalWant
                 }
                 Say ("  {0}  Global: limit {1} -> {2} (PassiveWait {3} -> 0)" -f $verb, $gp.Limit, $globalWant, $(if ($null -ne $gp.PassiveWait) { $gp.PassiveWait } else { 0 }))
                 $changed++
@@ -414,17 +523,10 @@ foreach ($r in $rows) {
             if (-not $p.Hooking) { Say ("  left alone  {0}: RTSS is switched off for this game in its profile, a limit would have no effect" -f $name); $custom++; continue }
             $pwNeedsFix = ($null -ne $p.PassiveWait) -and ($p.PassiveWait -ne 0)
             if ($p.Limit -eq $r.Want -and -not $pwNeedsFix) { $correct++; continue }
-            if ($p.Limit -ne $r.Want -and ($r.Known -notcontains $p.Limit)) { Say ("  customised  {0}: limit is {1} (table value would be {2}), left alone" -f $name, $p.Limit, $r.Want); $custom++; continue }
+            if (-not (Test-RtssManagedLimit $capState $r.File $p.Limit $r.Known)) { Say ("  customised  {0}: limit is {1} (table value would be {2}), left alone" -f $name, $p.Limit, $r.Want); $custom++; continue }
             if (-not $WhatIf) {
                 $new = Get-NewBytes $p $r.Want 0
-                $now = [System.IO.File]::ReadAllBytes($path)
-                if (-not (Test-Same $now $p.Bytes)) { throw 'file changed while this script was running' }
-                [System.IO.File]::WriteAllBytes($path, $new)
-                $back = Read-Profile $path
-                if ($back.Problem -or $back.Limit -ne $r.Want) {
-                    [System.IO.File]::WriteAllBytes($path, $p.Bytes)
-                    throw 'written file could not be verified, old content restored'
-                }
+                Write-ManagedProfile $capState $path $p $new $r.Want
             }
             Say ("  {0}  {1}: limit {2} -> {3} (PassiveWait=0)" -f $verb, $name, $p.Limit, $r.Want)
             $changed++
@@ -434,10 +536,7 @@ foreach ($r in $rows) {
             if (-not $globalProf.Hooking) { throw 'profile is missing and RTSS is switched off in the Global profile' }
             if (-not $WhatIf) {
                 $new = Get-NewBytes $globalProf $r.Want 0
-                $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
-                try { $fs.Write($new, 0, $new.Length) } finally { $fs.Close() }
-                $back = Read-Profile $path
-                if ($back.Problem -or $back.Limit -ne $r.Want) { throw 'new file could not be verified' }
+                Write-ManagedProfile $capState $path $null $new $r.Want
             }
             Say ("  {0}  {1}: new profile with limit {2} (copy of Global, PassiveWait=0)" -f $verbNew, $name, $r.Want)
             $created++
@@ -446,6 +545,10 @@ foreach ($r in $rows) {
         Say ("  FAILED      {0}: {1}" -f $name, $_.Exception.Message)
         $failed++
     }
+}
+
+} finally {
+    if ($null -ne $capState) { $capState.Dispose() }
 }
 
 # ------------------------------------------------------------------ work: 3) Media player exclusions (stop RTSSHooks64.dll from hooking 10-bit HDR video swapchains)

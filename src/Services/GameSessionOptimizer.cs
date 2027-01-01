@@ -5,7 +5,10 @@ using System.Text.Json;
 namespace UltimateControlCenter.Services;
 
 public sealed record AvGamePlan(string Mode,string Strategy,string Reason,int TargetFps,string Pacing,
-    string Priority,string UnityArguments,bool Unity,string Gpu,bool Allowed);
+    string Priority,string UnityArguments,bool Unity,string Gpu,bool Allowed)
+{
+    public GameIntent? Intent {get;init;}
+}
 public sealed record AvSessionReading(string Key,string State,int Pid,string Display,string Power,string Priority,
     string Pace,DateTime AtUtc,AvProfile? Settings=null,AvScreen? Screen=null,int ObservedCap=0,DateTime ImageStartUtc=default,string ActualPriority="");
 
@@ -18,6 +21,8 @@ public static class GameSessionOptimizer
         InspectFlag(item?["avLegacy"]) ?? (item?["api"]?.ToString()?.ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9");
     internal static bool IsCompetitive(System.Text.Json.Nodes.JsonObject? item) =>
         InspectFlag(item?["avCompetitive"]) ?? (InspectFlag(item?["isEsports480"])==true);
+    internal static bool SharedConflict(System.Text.Json.Nodes.JsonObject? item) =>
+        InspectFlag(item?["avConflict"])==true;
     private static readonly Lock PolicyLock=new();
     private static DateTime _modified;
     private static UniversalAutoOptimizerConfig? _global;
@@ -60,25 +65,25 @@ public static class GameSessionOptimizer
         int safe=rounded switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(refresh*.96))};
         return Math.Min((int)Math.Floor(refresh),safe);
     }
-    public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy)
+    public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy,string title="") =>
+        BuildForTarget(p,screen,competitive,unity,enabled,hookDisabled,legacy,title,false);
+    internal static AvGamePlan BuildForTarget(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy,string title,bool sharedConflict)
     {
         if(!p.Valid())throw new InvalidDataException("Invalid game session settings.");
         bool allow=enabled && p.Session!="off";
-        bool speed=allow && (p.Session=="responsive" || p.Session=="auto" && (competitive || p.Quality=="high_fps"));
+        var intent=GameIntent.Resolve(p,title,competitive,legacy,unity,screen);
+        bool arbitration=sharedConflict && !competitive && p.GameStyle=="auto" && p.Quality=="optimal" && p.Session=="auto";
+        bool speed=allow && !arbitration && (p.Session=="responsive" || p.Session=="auto" &&
+            (intent.Goal=="high_fps" || p.Quality=="optimal" && intent.Style=="souls"));
         string strategy=!allow?"off":speed?"responsive":"balanced";
         double actual=screen.Refresh;
         int target=p.TargetFps>0?Math.Min((int)Math.Floor(actual),p.TargetFps):legacy?0:SuggestedCap(actual);
+        if(intent.TimingLimit>0 && target>0) target=Math.Min(target,intent.TimingLimit);
         string pacing=!allow?"off":hookDisabled?"hook-disabled":!p.PaceSession?"keep":legacy && p.TargetFps==0?"legacy-keep":target==0?"unknown-refresh":"existing-rtss";
-        string args="";
-        if(allow && unity && p.UnityDisplay!="keep")
-        {
-            var size=PixelSize(p,screen);
-            args=p.UnityDisplay=="borderless"?"-screen-fullscreen 1 -window-mode borderless":
-                size.Width>0 && size.Height>0?$"-screen-width {size.Width} -screen-height {size.Height}":"";
-        }
-        string reason=!enabled?"excluded-or-disabled":!allow?"manual-off":speed?competitive?"competitive":"high-fps":
-            legacy?"preserve-engine-timing":"steady-frame-times";
-        return new(screen.Mode,strategy,reason,target,pacing,speed?"AboveNormal if Normal":"keep",args,unity,allow?p.Gpu:"keep",allow);
+        string args=allow && unity ? GameDisplayLaunch.Compose(GameDisplayLaunch.Unity,screen,p,legacy).Arguments : "";
+        string reason=!enabled?"excluded-or-disabled":!allow?"manual-off":speed?intent.Style=="souls"?"response-and-pacing":competitive?"competitive":"high-fps":
+            arbitration?"shared-profile-conflict":legacy?"preserve-engine-timing":"steady-frame-times";
+        return new(screen.Mode,strategy,reason,target,pacing,speed?"AboveNormal if Normal":"keep",args,unity,allow?p.Gpu:"keep",allow){Intent=intent};
     }
     public static string AppendUnityOptions(string args,AvGamePlan plan)
     {
@@ -98,15 +103,24 @@ public static class GameSessionOptimizer
 
     internal static AvProfile Settings(string file,AvScreen display)
         =>CheckedProfile(CinemaAndSystemService.ActiveGameRules(file,display),display);
-    internal static string LaunchOptions(string file,string name,string args)
+    internal static GameDisplayRecipe LaunchDisplay(string file, System.Text.Json.Nodes.JsonObject card)
     {
+        var fallback=new GameDisplayRecipe(GameDisplayLaunch.Unknown,"keep","","Unable to verify display settings.");
         try
         {
-            if(!IsUnity(file) || !Allowed(name,file))return args;
+            if (PcProfileManager.LocalOnly) return fallback.Keep("Display changes are disabled in this session.");
             var display=CinemaAndSystemService.ScreenNow();
-            return AppendUnityOptions(args,Build(Settings(file,display),display,false,true,true,false,false));
+            if (display.Simulated || !DisplayEligible(display,true))
+                return fallback.Keep("The active display and driver are not ready.");
+            var policy=Settings(file,display);
+            var plan=GameDisplayLaunch.Preview(card,display,policy);
+            if (!plan.Ready) return plan;
+            if (Wave4SemanticMediaAndHardwareService.DetectAntiCheatProtection(card["name"]?.ToString(),card["dir"]?.ToString()).IsProtected ||
+                UniversalPlatformResolver.HasActiveKernelAntiCheat(ActiveProcessSnapshotService.Shared.GetSnapshot(0).Stems))
+                return plan.Keep("Anti-cheat protection detected. Game launch settings preserved.");
+            return plan;
         }
-        catch{return args;}
+        catch {return fallback;}
     }
     internal static bool PermitGpu(string file,string name,string? current)
     {
@@ -180,6 +194,33 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     private bool _speed,_priority;
     private int _cap,_observed;
     private AvSessionReading? _expected;
+    internal string Reason { get; private set; } = "idle";
+    internal string Strategy => _plan?.Strategy ?? "";
+    internal string ActualPriority { get; private set; } = "";
+    // An external reset to Normal is an explicit choice too. A cap retry or focus switch must
+    // not reapply the boost to that instance. Include image start time to distinguish PID reuse.
+    internal sealed class PriorityOverrides
+    {
+        private readonly Dictionary<int,DateTime> _manual=new();
+        internal (int Pid,DateTime Start)? Find(int pid) => _manual.TryGetValue(pid,out var start)?(pid,start):null;
+        internal void Remember((int Pid,DateTime Start) image) => _manual[image.Pid]=image.Start;
+        internal void Prune(Func<int,DateTime,bool> stillRunning)
+        {
+            foreach(var pair in _manual)
+                if(!stillRunning(pair.Key,pair.Value))_manual.Remove(pair.Key);
+        }
+        internal static bool Running(int pid,DateTime start)
+        {
+            try { using var p=Process.GetProcessById(pid); return !p.HasExited && p.StartTime.ToUniversalTime()==start; }
+            catch(ArgumentException){return false;}
+            catch(InvalidOperationException){return false;}
+            catch(System.ComponentModel.Win32Exception){return true;} // Access denied does not imply exit.
+        }
+    }
+    private readonly PriorityOverrides _priorityOverrides=new();
+    internal static bool MayBoost(string strategy, ProcessPriorityClass current, (int Pid,DateTime Start) image,
+        (int Pid,DateTime Start)? manual) =>
+        strategy=="responsive" && current==ProcessPriorityClass.Normal && image!=manual;
     internal static AvSessionReading Recheck(AvSessionReading expected,bool high,bool priorityOk,bool capOk) =>
         expected with {AtUtc=DateTime.UtcNow,Power=high?expected.Power:"not-verified",
             Priority=priorityOk?expected.Priority:"changed",Pace=capOk?expected.Pace:"unverified-cap",
@@ -199,35 +240,50 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
         v=new Power{Version=1};
         return GetProcessInformation(p.Handle,Throttling,ref v,(uint)Marshal.SizeOf<Power>());
     }
-    internal void Update(int pid,string file,string name,bool competitive,bool legacy,bool allow)
+    internal void Update(int pid,string file,string name,bool competitive,bool legacy,bool allow,bool sharedConflict=false)
     {
+        ActualPriority="";
+        string stage="policy";
         try
         {
-            if(!allow || pid<=0 || !Path.IsPathFullyQualified(file) || !GameSessionOptimizer.Allowed(name,file))
-            {Release();return;}
+            if(!allow || pid<=0 || !Path.IsPathFullyQualified(file))
+            {Reason="invalid-target";Release();return;}
+            if(!GameSessionOptimizer.Allowed(name,file)){Reason="excluded-or-disabled";Release();return;}
             TryRecover();
+            stage="display";
             var display=CinemaAndSystemService.ProcessScreen(pid);
             var drivers=HardwareAndTvService.DisplayDrivers();
             if(drivers.Any(d=>d.Code>0 && d.Code!=22))
             {
                 GameIncident.ObserveFault(file,drivers);
+                Reason="display-driver-fault";
                 Release();
                 return;
             }
-            if(GameIncident.For(file)!=null){Release();return;}
+            if(GameIncident.For(file)!=null){Reason="unresolved-incident";Release();return;}
+            stage="settings";
             var settings=GameSessionOptimizer.ProcessPolicy(GameSessionOptimizer.Settings(file,display),file,pid);
             var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(Path.GetFileName(file));
-            var plan=GameSessionOptimizer.Build(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy);
-            if(!plan.Allowed){Release();return;}
+            var plan=GameSessionOptimizer.BuildForTarget(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy,name,sharedConflict);
+            if(!plan.Allowed){Reason=GameSessionOptimizer.DisplayEligible(display)?plan.Reason:"display-not-ready";Release();return;}
+            stage="verify";
             if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan && _screen==display && _settings==settings &&
                (_retryAfter==0 || Environment.TickCount64<_retryAfter))
             {
                 if(_expected is {State:"foreground"} last && last.Pid==pid && last.Key==_key)
                 {
                     bool high=ReadPower(_process,out var live) && (live.ControlMask&Speed)!=0 && (live.StateMask&Speed)==0;
-                    bool priorityOk=_process.PriorityClass.ToString()==last.ActualPriority;
+                    _process.Refresh();
+                    ActualPriority=_process.PriorityClass.ToString();
+                    bool priorityOk=ActualPriority==last.ActualPriority;
+                    if (!priorityOk)
+                    {
+                        _priorityOverrides.Remember((pid,last.ImageStartUtc));
+                        _priority=false;
+                    }
                     bool capOk=_observed<=0 || GameCapProfiles.Active(file,pid,_observed);
-                    GameSessionOptimizer.Last=Recheck(last,high,priorityOk,capOk);
+                    GameSessionOptimizer.Last=Recheck(last,high,priorityOk,capOk) with { ActualPriority=ActualPriority };
+                    Reason=priorityOk ? last.Priority=="kept-external"?"external-priority-preserved":"foreground" : "external-priority-preserved";
                 }
                 return;
             }
@@ -235,14 +291,17 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             _file=file;
             _key=CinemaAndSystemService.AvKey("game",file);
             _display=display.Mode;
+            stage="process";
             _process=Process.GetProcessById(pid);
             var process=_process;
-            if(!string.Equals(process.MainModule?.FileName,file,StringComparison.OrdinalIgnoreCase)){Release();return;}
+            if(!string.Equals(process.MainModule?.FileName,file,StringComparison.OrdinalIgnoreCase)){Reason="image-mismatch";Release();return;}
+            var image=(pid,process.StartTime.ToUniversalTime());
             _plan=plan;
             _settings=settings;
             _screen=display;
             _retryAfter=0;
             string power="unavailable",priority="unchanged",pace=plan.Pacing;
+            stage="power";
             if(ReadPower(process,out _before))
             {
                 if((_before.ControlMask&Speed)!=0)power=(_before.StateMask&Speed)!=0?"existing-eco":"existing-high";
@@ -253,12 +312,24 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                     power=_speed && ReadPower(process,out var got) && (got.ControlMask&Speed)!=0 && (got.StateMask&Speed)==0?"verified-high":"not-verified";
                 }
             }
-            if(plan.Strategy=="responsive" && process.PriorityClass==ProcessPriorityClass.Normal)
+            stage="priority";
+            _priorityOverrides.Prune(PriorityOverrides.Running);
+            if(MayBoost(plan.Strategy,process.PriorityClass,image,_priorityOverrides.Find(pid)))
             {
                 process.PriorityClass=ProcessPriorityClass.AboveNormal;
                 _priority=true;
+                process.Refresh();
                 priority=process.PriorityClass.ToString();
+                if (priority!="AboveNormal")
+                {
+                    _priority=false;
+                    _priorityOverrides.Remember(image);
+                    priority="kept-external";
+                }
             }
+            else if(plan.Strategy=="responsive") priority="kept-external";
+            ActualPriority=process.PriorityClass.ToString();
+            stage="pacing";
             if(pace=="existing-rtss" && !GameCapProfiles.Unshared(file,pid))pace="shared-or-unknown-profile";
             if(pace=="existing-rtss")
             {
@@ -290,12 +361,14 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             if(_observed>0 && !GameCapProfiles.Active(file,pid,_observed))pace="unverified-cap";
             if(pace is "no-eligible-profile" or "pending-cap-recovery" or "shared-or-unknown-profile")_retryAfter=Environment.TickCount64+15000;
             _expected=new(_key,"foreground",pid,_display,_speed?"verified-high":power,priority,intendedPace,DateTime.UtcNow,settings,display,
-                _observed,process.StartTime.ToUniversalTime(),process.PriorityClass.ToString());
+                _observed,image.Item2,ActualPriority);
+            Reason=priority=="kept-external"?"external-priority-preserved":"foreground";
             GameSessionOptimizer.Last=_expected with {Power=power,Pace=pace,ObservedCap=pace=="unverified-cap"?0:_observed};
             runner.Log("AV",$"{name} • {_display} • {plan.Strategy} • QoS {power} • priority {priority} • pacing {pace}");
         }
         catch(Exception ex)
         {
+            Reason=stage+"-"+(ex is System.ComponentModel.Win32Exception win?"win32-"+win.NativeErrorCode:ex.GetType().Name);
             Release();
             GameSessionOptimizer.Last=new(_key,"unavailable",pid,_display,ex.GetType().Name,"unchanged","unchanged",DateTime.UtcNow);
         }
@@ -317,7 +390,12 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
         catch{ok=false;}
         try
         {
-            if(_priority && !p.HasExited && p.PriorityClass==ProcessPriorityClass.AboveNormal)p.PriorityClass=ProcessPriorityClass.Normal;
+            if(_priority && !p.HasExited)
+            {
+                p.Refresh();
+                if (p.PriorityClass==ProcessPriorityClass.AboveNormal) p.PriorityClass=ProcessPriorityClass.Normal;
+                else _priorityOverrides.Remember((p.Id,p.StartTime.ToUniversalTime()));
+            }
         }
         catch{ok=false;}
         try

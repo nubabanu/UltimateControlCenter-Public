@@ -351,13 +351,15 @@ public sealed partial class CinemaAndSystemService
         if(video && playbackIssues.Length!=0)needsRestart=true;
         int trackPid=r.Kind=="music"?MusicPid(key):0;
         var routed=outputs.FirstOrDefault(o=>o.Id.Equals(profile.Route,StringComparison.OrdinalIgnoreCase))??primary;
-        var session=game==null?null:GameSessionOptimizer.Build(fault?profile with {Session="off"}:PowerPolicy(profile,battery),screen,competitive,
-            GameSessionOptimizer.IsUnity(file),GameSessionOptimizer.Allowed(title.Title,file),game["avHookOverride"]?.GetValue<bool>()==false,legacy);
+        var session=game==null?null:GameSessionOptimizer.BuildForTarget(fault?profile with {Session="off"}:PowerPolicy(profile,battery),screen,competitive,
+            GameSessionOptimizer.IsUnity(file),GameSessionOptimizer.Allowed(title.Title,file),game["avHookOverride"]?.GetValue<bool>()==false,legacy,title.Title,GameSessionOptimizer.SharedConflict(game));
         var match=GameSessionOptimizer.Last;
         return new {ok=true,key,title.Title,leaf=Path.GetFileName(file),hardware,screen,drivers,fault,displayHealth,outputs,battery,env,revision,
             stamp,incident,emptyHeader,alternative=Path.GetFileName(fallback),needsRestart,canUndo,endpoint=RouteKey(profile),storage=new {profiles=_rulesRecovery,history=_historyRecovery},
             profile=scoped.Policy,local=scoped.Local!=null,source=scoped.Source,effective=profile,effectiveSource=actual.Source,
             recommendation,history,competitive,legacy,session,gameLive,player,trackPid,routed,musicSession=_currentMusic?.Snapshot(),
+            lastRun=game==null?null:metrics.LastRun(file),
+            launchDisplay=game==null?null:games.PreviewDisplay(game,screen,fault?profile with {Session="off"}:PowerPolicy(profile,battery)),
             activePlan=Digest(profile),peripherals=input.ReadCurrent(),gameInfo=game==null?null:new {
                 watcher=NativeAutomationWatchersService.SessionPolicyState(),
                 frameLimit=GameCapProfiles.Preview(file,session!,screen,legacy),origins=game["avOrigins"],conflict=game["avConflict"],engine=game["engine"],api=game["api"],hdr=game["hdrStatus"],injections=game["avEvidence"],

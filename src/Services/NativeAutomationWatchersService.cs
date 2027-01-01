@@ -198,6 +198,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private CancellationTokenSource? _cts;
     private Thread? _oledThread;
     private Task? _eqTask;
+    private Task? _sessionTask;
     private Task? _padTask;
 
     // Live runtime telemetry
@@ -575,11 +576,29 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private long _rtssRetryAt;
     private volatile bool _rtssPolicyPending;
     private int _indexedLibraryExesCount;
+    private readonly Lock _sessionLock = new();
+    private GameSessionLease? _sessionLease;
+    private volatile string _indexError = "";
+    private volatile SessionCheck? _sessionCheck;
+    private volatile SessionCheck? _lastGameCheck;
+    private volatile WatcherFault? _lastWatcherFault;
+    private sealed record SessionCheck(DateTime AtUtc, int Pid, string Title, string Reason,
+        string Strategy = "", string ActualPriority = "");
+    private sealed record WatcherFault(DateTime AtUtc, string Stage, string Error);
+    private object SessionDiagnostics() => new
+    {
+        started = _started, isolated = _headlessOrIsolated, eqRunning = _eqLoopAlive,
+        sessionRunning = _sessionTask is { IsCompleted: false },
+        indexed = _indexedLibraryExesCount, indexError = _indexError, lastCheck = _sessionCheck,
+        lastGameCheck = _lastGameCheck, lastFault = _lastWatcherFault
+    };
 
     internal static object SessionPolicyState()
     {
-        var config=_activeWatchersInstance?.GetConfigSnapshot()?.EqCinema;
-        return new { enabled=config?.Enabled, cpu=config?.BoostActiveGameCpuAndTimer, displaySync=config?.AutoRtssDisplaySync, seconds=config?.PollIntervalSeconds };
+        var watcher = _activeWatchersInstance;
+        var config=watcher?.GetConfigSnapshot()?.EqCinema;
+        return new { enabled=config?.Enabled, cpu=config?.BoostActiveGameCpuAndTimer, displaySync=config?.AutoRtssDisplaySync,
+            seconds=config?.PollIntervalSeconds, diagnostics=watcher?.SessionDiagnostics() };
     }
     public sealed record PassiveGameEntry(
         string ExeStem,
@@ -588,7 +607,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         string FullExePath,
         string EqPreset,
         bool NeedsTunedGpu,
-        bool Needs16BitAudio,bool Competitive=false,bool Legacy=false);
+        bool Needs16BitAudio,bool Competitive=false,bool Legacy=false,bool Protected=false,bool SharedConflict=false);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
@@ -646,7 +665,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private Func<bool, string, bool>? _setAudioCompat16Fn;
     private UniversalPeripheralEngineService? _peripheralEngine;
     private Func<bool, string?, Task<object>>? _hidHideGameSwitchHandler;
-    private Dictionary<string, List<PassiveGameEntry>> _libExeIndex = new(StringComparer.OrdinalIgnoreCase);
+    // Published atomically after a complete rebuild. Readers never mutate the published buckets.
+    private volatile Dictionary<string, List<PassiveGameEntry>> _libExeIndex = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastLibIndexBuildUtc = DateTime.MinValue;
 
     // Automatic Native Sony DualSense DS4Windows Auto-Suspend runtime state
@@ -1014,7 +1034,6 @@ public sealed class NativeAutomationWatchersService : IDisposable
     {
         if (_libraryGamesProvider == null) return;
         if (_libExeIndex.Count > 0 && (DateTime.UtcNow - _lastLibIndexBuildUtc).TotalMinutes < 3) return;
-        _lastLibIndexBuildUtc = DateTime.UtcNow;
 
         try
         {
@@ -1083,7 +1102,9 @@ public sealed class NativeAutomationWatchersService : IDisposable
                     if (!bucket.Any(x=>cleanFull.Equals(x.FullExePath,StringComparison.OrdinalIgnoreCase)))
                     {
                         bucket.Add(new PassiveGameEntry(stem, name, effPrefix, cleanFull, eq, needsTuned, needs16Bit,
-                            GameSessionOptimizer.IsCompetitive(g),GameSessionOptimizer.IsLegacy(g)));
+                            GameSessionOptimizer.IsCompetitive(g),GameSessionOptimizer.IsLegacy(g),
+                            g["steamDisplayProtected"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true ||
+                            GamesCoopAndOverlaysService.KeepSteamProfileDefaults(g),GameSessionOptimizer.SharedConflict(g)));
                         totalEntries++;
                     }
                 }
@@ -1093,8 +1114,10 @@ public sealed class NativeAutomationWatchersService : IDisposable
 
             _libExeIndex = map;
             _indexedLibraryExesCount = totalEntries;
+            _lastLibIndexBuildUtc = DateTime.UtcNow;
+            _indexError = "";
         }
-        catch { }
+        catch (Exception ex) { _indexError = ex.GetType().Name; }
     }
 
     private static string GetFastActivePowerPlanGuid()
@@ -1456,23 +1479,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
             }
         }
 
-        string pubSysDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "GameTools-System");
-        string adminScript = Path.Combine(pubSysDir, "Set-RtssCaps.ps1");
-        bool scriptHealthy = false;
-        if (File.Exists(adminScript))
-        {
-            try
-            {
-                string sTxt = File.ReadAllText(adminScript);
-                bool hasBrokenRootSysDir = Regex.IsMatch(sTxt, @"(?m)^\$SysDir\s*=\s*['""][A-Za-z]:\\GameTools-System['""]");
-                bool hasGlobalPrecisionAndUniversalHz = sTxt.Contains("StandardGlobalKnown", StringComparison.Ordinal)
-                                                     && sTxt.Contains("WantPassiveWait", StringComparison.Ordinal)
-                                                     && sTxt.Contains("Get-UniversalVrrCap", StringComparison.Ordinal)
-                                                     && sTxt.Contains("UNCAPPED_SAFE", StringComparison.Ordinal);
-                scriptHealthy = !hasBrokenRootSysDir && hasGlobalPrecisionAndUniversalHz;
-            }
-            catch { }
-        }
+        string adminScript = RtssTaskScript;
+        bool scriptHealthy = InstalledRtssScriptCurrent();
 
         bool taskOk = CheckRtssCapsTaskExists();
         if (!installed)
@@ -1544,6 +1552,19 @@ public sealed class NativeAutomationWatchersService : IDisposable
         catch { return false; }
     }
 
+    // The protected task owns write history. A second writer would turn a later
+    // display switch into a false custom override or overwrite a pinned profile.
+    private static bool HasRtssWriteHistory()
+    {
+        using var machine = Microsoft.Win32.RegistryKey.OpenBaseKey(
+            Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+        using var state = machine.OpenSubKey(@"SOFTWARE\UltimateControlCenter\RtssCaps\LastAppliedV1");
+        return state != null;
+    }
+
+    internal static bool RequiresRtssTask(string token, bool managed) =>
+        managed || Regex.IsMatch(token, @"^VRR_0*64HZ$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static bool TrySyncUserWritableRtssProfilesDirect(string mode,bool includeExclusions=true)
     {
         try
@@ -1555,7 +1576,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
             if (!File.Exists(globalPath)) return false;
 
             string chosen = IsRecognizedRtssModeToken(mode) ? mode : DetectActiveRtssDisplayToken();
-            if (!IsRecognizedRtssModeToken(chosen)) return false;
+            if (!IsRecognizedRtssModeToken(chosen) || RequiresRtssTask(chosen, HasRtssWriteHistory())) return false;
             int globalWant = ExpectedGlobalVrrCapForToken(chosen);
 
             if (!PcProfileManager.PortableIsolatedMode)
@@ -1651,60 +1672,95 @@ public sealed class NativeAutomationWatchersService : IDisposable
             });
     }
 
-    public static bool TryTriggerRtssCapsSyncTask(string mode = "auto", bool scheduleLiveHookReload = true)
-    {
-        if (!PcProfileManager.PortableIsolatedMode)
-            EnsureRtssCapsTableSeeded();
-        string argMode = IsRecognizedRtssModeToken(mode) ? mode : "auto";
-        if (TrySyncUserWritableRtssProfilesDirect(argMode))
-            return true;
+    private static string RtssTaskScript => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "GameTools-System", "Set-RtssCaps.ps1");
 
-        bool started = false;
+    // A first run can stop at the physical display check, before LastAppliedV1 exists.
+    // Assess the installed script independently of profile ownership and reject old copies.
+    internal static bool MatchesRtssScript(string installed, string bundled) =>
+        bundled.Contains("if (-not (Test-RtssDisplayMode $chosen))", StringComparison.Ordinal) &&
+        bundled.Contains("LastAppliedV1", StringComparison.Ordinal) &&
+        installed.ReplaceLineEndings("\n").Equals(bundled.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+
+    private static bool InstalledRtssScriptCurrent()
+    {
         try
         {
-            if (CheckRtssCapsTaskExists())
-            {
-                // Prefer COM Schedule.Service so $(Arg0) receives the explicit mode ("FHD480" / "4K240" / "TV120")
-                try
-                {
-                    var schedType = Type.GetTypeFromProgID("Schedule.Service");
-                    if (schedType != null)
-                    {
-                        dynamic? svc = Activator.CreateInstance(schedType);
-                        if (svc != null)
-                        {
-                            svc.Connect();
-                            dynamic folder = svc.GetFolder("\\");
-                            dynamic task = folder.GetTask("GameTools-RtssCaps");
-                            task.Run(argMode);
-                            started = true;
-                        }
-                    }
-                }
-                catch { }
-
-                if (!started)
-                {
-                    using var r = Process.Start(new ProcessStartInfo("schtasks.exe", "/run /tn \"GameTools-RtssCaps\"")
-                    {
-                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-                    });
-                    r?.WaitForExit(2000);
-                    started = r?.ExitCode == 0;
-                }
-
-                if (started && scheduleLiveHookReload)
-                {
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(1100);
-                        ReloadRtssHooksProfilesLive();
-                    });
-                }
-            }
+            string bundled = Path.Combine(AppContext.BaseDirectory, "scripts", "Set-RtssCaps.ps1");
+            return File.Exists(RtssTaskScript) && File.Exists(bundled) &&
+                MatchesRtssScript(File.ReadAllText(RtssTaskScript), File.ReadAllText(bundled));
         }
-        catch { }
-        return started;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return false; }
+    }
+
+    // Only the installed action accepts a verified mode. Running schtasks /run would
+    // lose Arg0 and would only tell us whether the task was submitted.
+    internal static bool MatchesRtssAction(string executable, string arguments, string script)
+    {
+        string host = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        return executable.Equals(host, StringComparison.OrdinalIgnoreCase) &&
+            arguments.Equals($"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script}\" $(Arg0)",
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool? RtssTaskCompletion(string previousRun, string lastRun, int state, int result)
+    {
+        // TASK_STATE_READY means no queued or running instance. The last result alone
+        // could still be from a successful run on the previous display.
+        if (state != 3 || string.IsNullOrWhiteSpace(lastRun) || lastRun == previousRun) return null;
+        return result == 0;
+    }
+
+    private static readonly Lock RtssTaskLock = new();
+    private static bool RunRtssTaskAndWait(string mode)
+    {
+        if (!RtssTaskLock.TryEnter()) return false;
+        try
+        {
+            if (!InstalledRtssScriptCurrent()) return false;
+            var scheduler = Type.GetTypeFromProgID("Schedule.Service");
+            if (scheduler == null) return false;
+            dynamic? service = Activator.CreateInstance(scheduler);
+            if (service == null) return false;
+            service.Connect();
+            dynamic folder = service.GetFolder("\\");
+            const string taskName = "GameTools-RtssCaps";
+            dynamic task = folder.GetTask(taskName);
+            if ((int)task.State != 3) return false;
+            dynamic actions = task.Definition.Actions;
+            if ((int)actions.Count != 1) return false;
+            dynamic action = actions.Item(1);
+            if ((int)action.Type != 0 || !MatchesRtssAction((string)action.Path, (string)action.Arguments, RtssTaskScript)) return false;
+            string previous = Convert.ToString((object)task.LastRunTime, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+            if (task.Run(mode) == null) return false;
+            long deadline = Environment.TickCount64 + 10000;
+            do
+            {
+                Thread.Sleep(200);
+                dynamic current = folder.GetTask(taskName);
+                string last = Convert.ToString((object)current.LastRunTime, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                if (RtssTaskCompletion(previous, last, (int)current.State, (int)current.LastTaskResult) is bool success)
+                    return success;
+            }
+            while (Environment.TickCount64 < deadline);
+            return false;
+        }
+        catch (Exception) { return false; }
+        finally { RtssTaskLock.Exit(); }
+    }
+
+    public static bool TryTriggerRtssCapsSyncTask(string mode = "auto", bool scheduleLiveHookReload = true)
+    {
+        if (PcProfileManager.PortableIsolatedMode) return false;
+        EnsureRtssCapsTableSeeded();
+        string argMode = IsRecognizedRtssModeToken(mode) ? mode : "auto";
+        // TrySyncUserWritableRtssProfilesDirect already refuses managed limits and
+        // unconfirmed 64 Hz modes. Only the current protected script may handle those.
+        if (TrySyncUserWritableRtssProfilesDirect(argMode)) return true;
+        if (!RunRtssTaskAndWait(argMode)) return false;
+        if (scheduleLiveHookReload) ReloadRtssHooksProfilesLive();
+        return true;
     }
 
     private volatile bool _padLoopAlive;
@@ -1789,7 +1845,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
         _oledThread.SetApartmentState(ApartmentState.STA);
         _oledThread.Start();
 
-        _eqTask = Task.Run(() => RunEqCinemaLoopAsync(ct), ct);
+        _sessionTask = Task.Run(() => RetryWatcherAsync(RunForegroundLoopAsync, ex => RecordWatcherFault("foreground", ex), ct), ct);
+        _eqTask = Task.Run(() => RetryWatcherAsync(RunEqCinemaLoopAsync, ex => RecordWatcherFault("eq-cinema", ex), ct), ct);
         _padTask = Task.Run(() => RunControllerLoopAsync(ct), ct);
 
         _runner.Log("Watchers", "Started unified native C# automation engine (OLED Shield + Auto EQ/Cinema/480Hz + Controller Couch Listener)");
@@ -3126,6 +3183,7 @@ Write-Output 'LEGACY_ENABLED'
                 sinceAudioSeconds = _lastSinceAudioSeconds >= 99999 ? -1 : Math.Round(_lastSinceAudioSeconds, 0),
                 audioPeak = Math.Round(_lastAudioPeak, 4),
                 eqRunning = _eqLoopAlive,
+                sessionWatcher = SessionDiagnostics(),
                 eqCurrentProfile = _eqCurrentProfile,
                 cinemaDarkActive = _cinemaDarkActive,
                 esports480Active = _esports480Active,
@@ -3532,6 +3590,113 @@ Write-Output 'LEGACY_ENABLED'
     // =========================================================================
     // 2. NATIVE AUTO GENRE EQ, CINEMA LIGHTING & 1080P 480HZ ESPORTS SWITCHER
     // =========================================================================
+    internal static async Task RetryWatcherAsync(Func<CancellationToken,Task> run, Action<Exception> report,
+        CancellationToken ct, int delayMs = 5000)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await run(ct); return; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception ex) { report(ex); }
+            try { await Task.Delay(delayMs,ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+        }
+    }
+
+    private void RecordWatcherFault(string stage, Exception ex)
+    {
+        if (stage == "eq-cinema") _eqLoopAlive = false;
+        var old = _lastWatcherFault;
+        var fault = new WatcherFault(DateTime.UtcNow, stage, ex.GetType().Name);
+        _lastWatcherFault = fault;
+        if (old?.Stage == stage && old.Error == fault.Error && (fault.AtUtc - old.AtUtc).TotalMinutes < 1) return;
+        try { _runner.Log("Watchers", $"{stage} stopped ({fault.Error}). Retrying in 5 seconds."); } catch { }
+    }
+
+    private static int ForegroundPid()
+    {
+        var window = Win32Watchers.GetForegroundWindow();
+        return window != IntPtr.Zero && Win32Watchers.GetWindowThreadProcessId(window, out var pid) != 0 ? (int)pid : 0;
+    }
+
+    internal static string SessionBlockReason(EqCinemaWatcherConfig cfg, int pid, string path,
+        PassiveGameEntry? game, ProcessTableSnapshot? snap)
+    {
+        if (!cfg.Enabled) return "watcher-disabled";
+        if (!cfg.BoostActiveGameCpuAndTimer) return "cpu-and-timer-disabled";
+        if (pid <= 4) return "no-foreground-process";
+        if (path.Length == 0) return "process-path-unavailable";
+        if (game == null) return "outside-library";
+        if (!Path.IsPathFullyQualified(path) || !path.Equals(game.FullExePath,StringComparison.OrdinalIgnoreCase))
+            return "path-mismatch";
+        if (game.Protected || Wave4SemanticMediaAndHardwareService.DetectAntiCheatProtection(game.GameName,null).IsProtected)
+            return "protected-or-excluded";
+        if (snap == null || snap.Stems.Count == 0 || !snap.PidsByStem.TryGetValue(game.ExeStem,out var pids) || !pids.Contains(pid))
+            return "unverified-process";
+        return UniversalPlatformResolver.HasActiveKernelAntiCheat(snap.Stems) ? "active-anti-cheat" : "";
+    }
+
+    // Audio, GPU and controller operations may wait on another app. Their latency or a fault must
+    // never leave a background process boosted, or prevent the next foreground game being checked.
+    private async Task RunForegroundLoopAsync(CancellationToken ct)
+    {
+        GameSessionLease? lease = null;
+        try
+        {
+            lock (_sessionLock)
+            {
+                ct.ThrowIfCancellationRequested();
+                _sessionLease?.Dispose();
+                _sessionLease = lease = new GameSessionLease(_runner);
+            }
+            while (!ct.IsCancellationRequested)
+            {
+                EqCinemaWatcherConfig cfg;
+                lock (_cfgLock) cfg = _config.EqCinema;
+                if (cfg.Enabled) RefreshLibraryExeIndexIfNeeded();
+                int pid = cfg.Enabled && cfg.BoostActiveGameCpuAndTimer ? ForegroundPid() : 0;
+                var path = TryGetProcessExePathFast(pid);
+                _libExeIndex.TryGetValue(Path.GetFileNameWithoutExtension(path), out var candidates);
+                var game = candidates?.FirstOrDefault(entry=>path.Equals(entry.FullExePath,StringComparison.OrdinalIgnoreCase));
+                var snap = game == null ? null : ActiveProcessSnapshotService.Shared.GetSnapshot(0);
+                var reason = SessionBlockReason(cfg, pid, path, game, snap);
+                if (pid > 4 && _indexError != "") reason = "index-unavailable";
+                else if (pid > 4 && _libExeIndex.Count == 0) reason = "empty-index";
+                lock (_sessionLock)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (reason == "" && pid != ForegroundPid()) reason = "focus-changed";
+                    if (reason == "")
+                    {
+                        lease.Update(pid,path,game!.GameName,game.Competitive,game.Legacy,true,game.SharedConflict);
+                        _sessionCheck = new(DateTime.UtcNow,pid,game.GameName,lease.Reason,lease.Strategy,lease.ActualPriority);
+                    }
+                    else
+                    {
+                        lease.Release();
+                        _sessionCheck = new(DateTime.UtcNow,pid,game?.GameName ?? "",reason);
+                    }
+                    // Keep the result available when the user switches back to UCC to inspect it.
+                    if (game != null) _lastGameCheck = _sessionCheck;
+                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(lease.Active);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(cfg.PollIntervalSeconds,1,15)),ct);
+            }
+        }
+        finally
+        {
+            lock (_sessionLock)
+            {
+                if (_sessionLease == lease)
+                {
+                    _sessionLease = null;
+                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
+                    lease?.Dispose();
+                }
+            }
+        }
+    }
+
     private async Task RunEqCinemaLoopAsync(CancellationToken ct)
     {
         _eqLoopAlive = true;
@@ -3579,7 +3744,6 @@ Write-Output 'LEGACY_ENABLED'
         bool esportsSeen = false;
         bool bootPowerSubSettingsApplied = false;
         int consecutiveLive3dTicks = 0;
-        using var sessionLease=new GameSessionLease(_runner);
         string lastNativeDualSenseHandledGame = "";
         bool? lastHidHideAutoIsSim = null;
         DateTime lastPowerLockCheckUtc = DateTime.MinValue;
@@ -3614,8 +3778,6 @@ Write-Output 'LEGACY_ENABLED'
 
                 if (cfg.Enabled)
                 {
-                    RefreshLibraryExeIndexIfNeeded();
-
                     var snap = ActiveProcessSnapshotService.Shared.GetSnapshot(1200);
                     var running = new HashSet<string>(snap.Stems, StringComparer.OrdinalIgnoreCase);
                     if(snap.PidsByStem.TryGetValue("mpv",out var players) && players.All(CinemaAndSystemService.IsMusicPlayer))
@@ -3959,7 +4121,6 @@ Write-Output 'LEGACY_ENABLED'
                         if (!string.IsNullOrEmpty(effTok) && !string.Equals(effTok, _lastSyncedRtssDisplayMode, StringComparison.OrdinalIgnoreCase))
                         {
                             string prevTok = _lastSyncedRtssDisplayMode;
-                            _lastSyncedRtssDisplayMode = effTok;
                             if (IsRecognizedRtssModeToken(effTok))
                             {
                                 bool shouldSync = _rtssPolicyPending || !string.IsNullOrEmpty(prevTok);
@@ -3971,33 +4132,33 @@ Write-Output 'LEGACY_ENABLED'
                                 }
                                 if (shouldSync)
                                 {
-                                    sessionLease.Release();
-                                    bool synced=!File.Exists(SessionCapRecovery.Journal) &&
-                                        TrySyncUserWritableRtssProfilesDirect(effTok,includeExclusions:false);
+                                    bool managed, synced;
+                                    lock (_sessionLock)
+                                    {
+                                        ct.ThrowIfCancellationRequested();
+                                        _sessionLease?.Release();
+                                        UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
+                                        managed = RequiresRtssTask(effTok, HasRtssWriteHistory()) ||
+                                            (InstalledRtssScriptCurrent() && CheckRtssCapsTaskExists());
+                                        synced=!File.Exists(SessionCapRecovery.Journal) &&
+                                            (managed
+                                                ? RunRtssTaskAndWait(effTok)
+                                                : TrySyncUserWritableRtssProfilesDirect(effTok,includeExclusions:false));
+                                    }
                                     _rtssPolicyPending = !synced;
+                                    _lastSyncedRtssDisplayMode = synced ? effTok : "";
                                     if (!synced)
                                     {
-                                        _lastSyncedRtssDisplayMode = "";
                                         _rtssRetryAt = Environment.TickCount64 + 60000;
                                     }
                                     _runner.Log("RTSS VRR Sync",synced
-                                        ? $"Requested {effTok} on writable global and unique game profiles. Existing hook choices preserved."
-                                        : $"Skipped {effTok}. Check cap recovery or use Setup → Repair & Sync for protected RTSS profiles. Retrying in one minute.");
+                                        ? $"Completed {effTok} via {(managed ? "protected RTSS task" : "local profiles")}. Verify actual limits in the RTSS status."
+                                        : $"Could not confirm {effTok}. Check cap recovery or use Setup → Repair & Sync for protected RTSS profiles. Retrying in one minute.");
                                 }
+                                else _lastSyncedRtssDisplayMode = effTok;
                             }
                         }
                     }
-
-                    bool eligibleSession=cfg.BoostActiveGameCpuAndTimer && anyGameActive
-                        && !UniversalPlatformResolver.HasActiveKernelAntiCheat(running);
-                    bool exact=matchedLibGame!=null && matchedIsForeground &&
-                        string.Equals(matchedLibGame.FullExePath,matchedProcExePath,StringComparison.OrdinalIgnoreCase);
-                    if(exact && eligibleSession)
-                        sessionLease.Update((int)fgPid,matchedProcExePath,matchedLibGame!.GameName,matchedLibGame.Competitive,matchedLibGame.Legacy,true);
-                    else sessionLease.Release();
-
-                    // Match only the foreground library executable. A filename can belong to multiple processes.
-                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(sessionLease.Active);
 
                     // B) Dark-Room Cinema Lighting & LG TV Filmmaker Mode
                     bool movieOpen = cfg.MoviePlayers.Any(running.Contains);
@@ -4083,18 +4244,15 @@ Write-Output 'LEGACY_ENABLED'
                 if(!cfg.Enabled)
                 {
                     SetCompatibility(null);
-                    sessionLease.Release();
-                    UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
                 }
                 await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(cfg.PollIntervalSeconds, 1, 15)), ct);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         finally
         {
-            SetCompatibility(null);
-            UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
             _eqLoopAlive = false;
+            SetCompatibility(null);
         }
     }
 

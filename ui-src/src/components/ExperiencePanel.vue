@@ -34,7 +34,10 @@ async function goSetup(){
   visible.value=false;
   switchTab('tab-system');
 }
-const labels={presentation:'Presentation',session:'Session policy',gpu:'GPU preference',quality:'Graphics quality',upscale:'Render scale',unityDisplay:'Unity display',conserveBattery:'Conserve battery',paceSession:'Pace with RTSS',zeroBlur:'Disable motion blur',graphics:'VRAM tuning',syncHdr:'Sync HDR peak',performance:'Engine tuning',skipIntros:'Skip intros',inputRange:'Signal range',inputMatrix:'Matrix',inputCurve:'Transfer',inputPrimaries:'Primaries',peak:'Peak nits · 0 = auto',delayMs:'Subtitle delay (ms)',speed:'Subtitle speed',picture:'Picture',banding:'Deband',captions:'Subtitles',timing:'German timing',scaling:'Scaling',gamma:'Gamma',saturation:'Saturation',contrast:'Contrast'};
+const styleLabels={auto:'Auto',shooter:'Shooter',souls:'Soulslike',story:'Story',precision:'Precision / puzzle',balanced:'Balanced'};
+const gameGoals={auto:'Auto',detail:'Maximum Fidelity',latency:'Maximum FPS',balanced:'Balanced',quiet:'Session off'};
+const qualityLabels={optimal:'Auto',quality:'Maximum Fidelity',high_fps:'Maximum FPS',balanced:'Balanced'};
+const labels={gameStyle:'Gameplay style',presentation:'Presentation',session:'Session policy',gpu:'GPU preference',quality:'Graphics quality',upscale:'Render scale',unityDisplay:'Game display',conserveBattery:'Conserve battery',paceSession:'Pace with RTSS',zeroBlur:'Disable motion blur',graphics:'VRAM tuning',syncHdr:'Sync HDR peak',performance:'Engine tuning',skipIntros:'Skip intros',inputRange:'Signal range',inputMatrix:'Matrix',inputCurve:'Transfer',inputPrimaries:'Primaries',peak:'Peak nits · 0 = auto',delayMs:'Subtitle delay (ms)',speed:'Subtitle speed',picture:'Picture',banding:'Deband',captions:'Subtitles',timing:'German timing',scaling:'Scaling',gamma:'Gamma',saturation:'Saturation',contrast:'Contrast'};
 const field=k=>tr(labels[k]||k);
 const limits=ref({seconds:15,wait:60,minFps:60,maxDrops:0,maxSyncMs:80,label:'A'});
 const game=computed(()=>kind.value==='game'), video=computed(()=>['film','tv'].includes(kind.value));
@@ -119,7 +122,10 @@ function suggest(value){
     const x=await query('inspect',{goal:value});
     if(x.revision!==report.value.revision)throw Error('Settings changed. Refresh first.');
     goal.value=value;
-    draft.value={...x.recommendation};
+    draft.value=game.value ? {...x.recommendation,
+      gameStyle:draft.value?.gameStyle ?? x.recommendation.gameStyle,
+      unityDisplay:draft.value?.unityDisplay ?? x.recommendation.unityDisplay,
+    } : {...x.recommendation};
   });
 }
 function pace(){
@@ -373,7 +379,7 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                       <button class="btn" :disabled="busy||report.fault||!(report.incident.id||report.incident.repairRevision)" @click="reviewIncident">{{tr(report.incident.repairRevision?'Review & quarantine':'Review & allow future launches')}}</button>
                     </div>
                     <h3>{{tr('Effective settings')}} · {{tr(report.effectiveSource)}}</h3>
-                    <p v-if="game">{{tr(report.competitive?'Competitive':'Balanced')}} · {{report.gameInfo.engine||report.gameInfo.api}} · {{report.session.strategy}} · {{report.session.reason}} · {{report.session.targetFps?report.session.targetFps+' FPS '+tr('target'):tr('Engine timing')}} · {{tr('Frame cap')}} {{report.session.pacing}}</p>
+                    <p v-if="game">{{tr(styleLabels[report.session?.intent?.style] || (report.competitive?'Competitive':'Balanced'))}} · {{report.gameInfo.engine||report.gameInfo.api}} · {{report.session.strategy}} · {{report.session.reason}} · {{report.session.targetFps?report.session.targetFps+' FPS '+tr('target'):tr('Engine timing')}} · {{tr('Frame cap')}} {{report.session.pacing}}</p>
                     <p v-if="game && report.gameInfo.frameLimit">
                       RTSS · {{tr(report.gameInfo.frameLimit.why)}} · {{tr('Profile limit')}} {{report.gameInfo.frameLimit.current ?? '—'}} FPS
                       <span v-if="report.gameInfo.frameLimit.eligible"> → {{report.gameInfo.frameLimit.activeTarget}} FPS · {{tr('preview only')}}</span>
@@ -383,8 +389,30 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                     <p v-if="kind==='music'&&report.track?.sample_rate && Number(report.track.sample_rate)!==report.routed?.hz" class="warn">{{tr('Sample rates differ. Windows may resample this track.')}}</p>
                     <p v-if="report.effective.route && report.effective.route!==report.routed?.id" class="warn">{{tr('Selected output is offline.')}}</p>
                     <p v-if="kind==='music'">{{tr('Jukebox applies dynamics. Play here also applies the route, layout and delay.')}}</p>
+                    <p v-if="game && report.gameInfo.watcher?.diagnostics?.lastGameCheck">
+                      {{tr('Last foreground check')}} · {{report.gameInfo.watcher.diagnostics.lastGameCheck.title}} · {{tr(report.gameInfo.watcher.diagnostics.lastGameCheck.reason)}} · {{report.gameInfo.watcher.diagnostics.lastGameCheck.actualPriority||'—'}}
+                    </p>
                     <p v-if="game">{{tr('Automatic CPU scheduling')}} · {{tr(report.gameInfo.watcher?.cpu && report.gameInfo.watcher?.enabled ? 'Enabled for eligible foreground games' : 'Off or unavailable')}}</p>
-                    <p v-if="game">{{tr('Unity launch options apply only on compatible direct launches. Review permanent engine, graphics and resolution changes separately. FPS checks do not prove those edits.')}}</p>
+                    <p v-if="game && report.launchDisplay">
+                      {{tr('Saved display request')}} · {{report.launchDisplay.engine}} · {{tr(report.launchDisplay.reason)}}
+                      <code v-if="report.launchDisplay.ready">{{report.launchDisplay.arguments}}</code>
+                    </p>
+                    <p v-if="game">{{tr('UCC rechecks protection and launch options before starting. Confirm internal resolution and scaling in the game.')}}</p>
+                    <div class="ex-intent" v-if="game && report.lastRun?.run">
+                      <strong>{{tr('Last captured session')}} · {{report.lastRun.run.date}} · {{tr(report.lastRun.assessment)}}</strong>
+                      <span>{{report.lastRun.run.avgFps}} FPS · 1% {{report.lastRun.run.low1Fps}} · 0.1% {{report.lastRun.run.low01Fps}} · {{report.lastRun.run.avgFrameMs}} ms · P99 {{report.lastRun.run.p99Ms}} ms</span>
+                      <span>{{report.lastRun.run.stutters}} {{tr('stutters')}} &gt; {{report.lastRun.run.stutterThresholdMs}} ms · {{report.lastRun.run.captureBackend}} · {{report.lastRun.run.sampleSeconds}} / {{report.lastRun.run.durationSec}} s</span>
+                      <span>{{tr('Display')}} {{report.lastRun.run.outputMode||'—'}} · {{tr('Window')}} {{report.lastRun.run.windowSize||'—'}} · {{tr('Priority')}} {{report.lastRun.run.scheduling||'—'}}</span>
+                      <span :style="report.lastRun.run.peakGpuHotSpot>=report.lastRun.hotspotWarningC ? { color:'var(--text-amber)' } : {}">
+                        {{tr('Peak GPU')}} {{report.lastRun.run.peakGpuTemp>0 ? report.lastRun.run.peakGpuTemp+' °C' : '—'}}
+                        · {{tr('Hotspot')}} {{report.lastRun.run.peakGpuHotSpot>0 ? report.lastRun.run.peakGpuHotSpot+' °C' : '—'}}
+                        · {{tr('Warning at')}} {{report.lastRun.hotspotWarningC}} °C
+                      </span>
+                      <span v-if="report.lastRun.pacingScore!=null">{{tr('Pacing')}} {{report.lastRun.pacingScore}}/100 · {{tr('1% low divided by average FPS')}}</span>
+                      <span v-if="report.lastRun.fpsChange!=null">{{tr('Change since previous capture on this output')}} · Δ {{report.lastRun.fpsChange}} FPS · Δ 1% {{report.lastRun.lowChange}} FPS</span>
+                      <small>{{tr(report.lastRun.nextCheck)}}</small>
+                    </div>
+                    <p v-else-if="game">{{tr('No session tied to this exact installation yet. Record a foreground run in Performance & Benchmarks.')}}</p>
                     <div class="row">
                       <button v-if="game||video" class="btn btn-cyan" :disabled="busy||!!changes.length||!!report.incident" @click="launchOnly">{{tr(game?'Launch game':'Play here')}}</button>
                       <button v-if="game||kind==='film'" class="btn" :disabled="busy||!!changes.length" @click="openDesk">{{tr(game?'Preview permanent edits':'Picture & sound')}}</button>
@@ -411,12 +439,20 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                   </article>
                   <h3>{{tr('Preview a goal')}} · {{tr('Choose to recalculate')}}</h3>
                   <div class="row">
-                    <button v-for="g in goals" :key="g" :disabled="busy" class="btn" :aria-pressed="goal===g" @click="suggest(g)">{{tr(g)}}</button>
+                    <button v-for="g in goals" :key="g" :disabled="busy" class="btn" :aria-pressed="goal===g" @click="suggest(g)">{{tr(game ? gameGoals[g] : g)}}</button>
                   </div>
-                  <p v-if="game">{{tr('Auto favors consistent frames in competitive games and balanced detail elsewhere. Legacy titles keep their engine timing.')}} {{tr('Texture budget')}} · {{report.hardware.textureBudget}}</p>
+                  <p v-if="game">{{tr('Auto favors response for shooters, consistent timing for Soulslikes and detail for story games. An explicit quality goal replaces the automatic choice.')}} {{tr('Texture budget')}} · {{report.hardware.textureBudget}}</p>
                   <p v-else>{{tr('Auto preserves source dynamics. Voice lifts the speech band. Night reduces peaks.')}} {{video?tr('Clean adds debanding.'):''}}</p>
+                  <div v-if="game && report.session?.intent" class="ex-intent">
+                    <strong>{{tr('Active plan')}} · {{tr(styleLabels[report.session.intent.style])}}</strong>
+                    <span>{{tr(report.session.intent.source)}} · {{tr(report.session.intent.priority)}}</span>
+                    <span>{{tr(report.session.intent.output)}} · {{tr(report.session.intent.motion)}}<b v-if="report.session.intent.timingLimit"> · {{report.session.intent.timingLimit}} FPS</b></span>
+                    <small>{{tr('A target is a plan. Compare measured FPS and frame times in Performance tests.')}}</small>
+                  </div>
+                  <p v-if="game && goal==='detail' && draft.quality==='balanced'">{{tr('Fidelity preview uses Balanced on integrated graphics or below 6 GB of VRAM. You can override Quality below and compare frame times.')}}</p>
                   <div v-if="game" class="ex-fields">
-                    <label v-for="(options,key) in {session:['auto','balanced','responsive','off'],gpu:['auto','keep','prefer'],quality:['optimal','quality','balanced','high_fps'],upscale:['inherit','native','quality','balanced','performance'],unityDisplay:['keep','desktop','1080p','borderless']}" :key="key">{{field(key)}}<select v-model="draft[key]"><option v-for="v in options" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                    <label>{{field('gameStyle')}}<select v-model="draft.gameStyle"><option v-for="(label,v) in styleLabels" :key="v" :value="v">{{tr(label)}}</option></select></label>
+                    <label v-for="(options,key) in {session:['auto','balanced','responsive','off'],gpu:['auto','keep','prefer'],quality:['optimal','quality','balanced','high_fps'],upscale:['inherit','native','quality','balanced','performance'],unityDisplay:['auto','keep','desktop','1080p','borderless']}" :key="key">{{field(key)}}<select v-model="draft[key]"><option v-for="v in options" :key="v" :value="v">{{tr(key==='quality'?qualityLabels[v]:v)}}</option></select></label>
                     <label>{{tr('FPS target')}} · 0 = {{tr('auto')}} ({{report.gameInfo?.frameLimit?.suggested || tr('Engine timing')}})<input v-model.number="draft.targetFps" type="number" min="0" max="1000"></label>
                     <label v-for="k in ['conserveBattery','paceSession','zeroBlur','graphics','syncHdr','performance','skipIntros']" :key="k"><input v-model="draft[k]" type="checkbox">{{field(k)}}</label>
                   </div>
@@ -631,8 +667,8 @@ header strong{font-size:16px;margin-right:8px}
 .ex-columns{display:grid;grid-template-columns:26% minmax(0,1fr);flex:1;min-height:0}
 aside,.ex-right{display:flex;flex-direction:column;min-height:0;min-width:0}
 aside{background:var(--bg-deep);padding:14px;gap:10px;border-right:1px solid var(--border)}
-.ex-list,.ex-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}\n.ex-scroll{scroll-padding-bottom:16px;padding-bottom:16px}
-.ex-scroll{padding:14px 20px}
+.ex-list,.ex-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}
+.ex-scroll{padding:14px 20px 16px;scroll-padding-bottom:16px}
 .ex-list button{display:block;width:100%;padding:10px 9px;border-radius:6px;border:1px solid transparent;text-align:left;background:transparent;color:inherit;cursor:pointer}
 small,.ex-list button span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .ex-window button[aria-pressed=true],.ex-list button:hover{border-color:var(--text-cyan);color:var(--text-cyan);background:color-mix(in srgb,var(--text-cyan) 10%,transparent)}
@@ -653,4 +689,6 @@ label select,input:not([type=checkbox]),textarea{width:100%}
 footer{border-top:1px solid var(--border);border-bottom:0}
 .ex-diff{display:flex;flex-wrap:wrap;gap:6px 16px;max-height:85px;overflow:auto;color:var(--text-cyan);margin-bottom:8px;overflow-wrap:anywhere}
 @media(max-width:780px){.ex-columns{grid-template-columns:minmax(0,1fr);grid-template-rows:160px minmax(0,1fr)}aside{display:grid;grid-template-columns:1fr 1fr;padding:6px}.ex-list{grid-column:span 2}.ex-list button{display:inline-block;width:185px}.ex-list{white-space:nowrap}.ex-summary,nav,footer{padding:6px}.ex-scroll{padding:8px}.ex-window .btn{font-size:11px;padding:4px}.ex-right{overflow:auto}.ex-scroll{min-height:135px}}
+.ex-intent{display:grid;gap:4px;padding:10px 12px;margin:9px 0;border-left:3px solid #3caec6;background:#3095b010;line-height:1.45;overflow-wrap:anywhere}
+.ex-intent small{opacity:.82}
 </style>

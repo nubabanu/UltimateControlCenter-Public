@@ -18,10 +18,15 @@ public sealed class GameOverlayConfig
     public string Corner { get; set; } = "top-left"; // top-left | top-right | bottom-left | bottom-right
     public int OpacityPct { get; set; } = 88;
     public int ScalePct { get; set; } = 100;
+    public bool ShowBothOverlays { get; set; }
     public bool RtssMirror { get; set; } = true;
     public bool ShowSparkline { get; set; } = true;
     public bool ShowSensors { get; set; } = true;
     public bool AutoRecordGames { get; set; } = true;
+    public bool PresentMonFallback { get; set; } = true;
+    public int HotspotWarningC { get; set; } = 98;
+    public int StutterFloorMs { get; set; } = 22;
+    public double StutterMultiplier { get; set; } = 2.2;
     public bool EnableAlerts { get; set; } = true;
     public bool AlertSound { get; set; } = false;
     public bool AutoLaunchHwInfo { get; set; } = UserCustomizationAndRulesService.DetectIsOwnerRigFast();
@@ -30,6 +35,14 @@ public sealed class GameOverlayConfig
 
 public sealed class GamePerfSession
 {
+    public double SampleSeconds {get;set;}
+    public string GameKey {get;set;} = "";
+    public string WindowSize {get;set;} = "";
+    public string Scheduling {get;set;} = "";
+    public double StutterThresholdMs {get;set;}
+    public string CaptureBackend {get;set;} = "";
+    public string OutputMode {get;set;} = "";
+    public string FrameScope {get;set;} = "";
     public string SessionId { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string Label { get; set; } = ""; // e.g. Baseline | After Optimization | 60s Benchmark
     public string Date { get; set; } = "";
@@ -137,6 +150,7 @@ public sealed class OverlayLiveSnapshot
     public string HwInfoSource { get; set; } = "";
     public bool HwInfoSm2Expired { get; set; }
     public bool IsGameActive { get; set; }
+    public string BackgroundGame { get; set; } = "";
     public string ActiveApp { get; set; } = "Desktop";
     public string ActiveExe { get; set; } = "";
     public string ActiveApi { get; set; } = "";
@@ -147,6 +161,8 @@ public sealed class OverlayLiveSnapshot
     public long MeasurementTick {get;set;}
     public double MeasuredFps {get;set;}
     public int SessionFrames { get; set; }
+    public string CaptureState { get; set; } = "";
+    public double MeasuredSeconds {get;set;}
     public double SessionSec { get; set; }
     public double LiveFps { get; set; }
     public double AvgFps { get; set; }
@@ -175,6 +191,19 @@ public sealed class OverlayLiveSnapshot
     public double? GpuHotSpot { get; set; }
     public double? GpuMemTemp { get; set; }
     public double? GpuPower { get; set; }
+    public string GpuPowerSource { get; set; } = "";
+    internal string PowerLabel => GpuPowerSource switch { "AMD ASIC" => "Chip", "HWiNFO TGP" => "TGP", _ => "Power" };
+    internal string GpuSensorText()
+    {
+        var fields=new List<string>();
+        if (GpuUtil.HasValue) fields.Add($"Load {GpuUtil:0}%");
+        if (GpuTemp.HasValue) fields.Add($"{(AdlConnected?"Edge":"Temp")} {GpuTemp:0}C");
+        if (GpuHotSpot.HasValue) fields.Add($"Hotspot {GpuHotSpot:0}C");
+        if (GpuMemTemp.HasValue) fields.Add($"Mem {GpuMemTemp:0}C");
+        if (GpuPower.HasValue) fields.Add($"{PowerLabel} {GpuPower:0}W");
+        return fields.Count>0?"GPU "+string.Join("  ",fields):"GPU unavailable";
+    }
+    internal bool ShowNative(GameOverlayConfig cfg) => Visible && (!RtssMirrored || !cfg.RtssMirror || cfg.ShowBothOverlays);
     public double? GpuClock { get; set; }
     public double? GpuUtil { get; set; }
     public double? CpuUtil { get; set; }
@@ -271,7 +300,44 @@ public sealed class GameMetricsOverlayService : IDisposable
     private DateTime _sessStartUtc = DateTime.MinValue;
     private uint _lastRtssBufPos;
     internal readonly FrameTrial Trial=new();
-    private readonly List<double> _frameTimesMs = new(18000);
+    private readonly SessionFrames _sessionFrames=new();
+    private readonly Queue<double> _frameTimesMs=new(18000);
+    private string _captureBackend="", _outputMode="", _gameKey="", _windowSize="", _scheduling="";
+    private long _nextEvidenceTick;
+    internal static string MergeReading(string previous,string current)=>previous=="" || previous==current?current:"Mixed";
+    private void ReadOutputEvidence(int pid)
+    {
+        if(Environment.TickCount64<_nextEvidenceTick)return;
+        _nextEvidenceTick=Environment.TickCount64+4000;
+        try
+        {
+            if(AvCapture.Current([pid]) is not { } target)return;
+            using var proc=Process.GetProcessById(pid);
+            if(proc.StartTime.ToUniversalTime()!=target.ProcessStart)return;
+            _windowSize=MergeReading(_windowSize,$"{target.Width} × {target.Height}");
+            var display=target.Screen;
+            if(display.Width>0 && display.Height>0)_outputMode=MergeReading(_outputMode,$"{display.Width} × {display.Height} @ {display.Hz} Hz");
+            _scheduling=proc.PriorityClass.ToString();
+            if(_gameKey=="" && proc.MainModule?.FileName is string file)_gameKey=CinemaAndSystemService.AvKey("game",file);
+        }
+        catch(Exception ex) when(ex is InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) {}
+    }
+    internal GameRunReport? LastRun(string file)
+    {
+        var key=CinemaAndSystemService.AvKey("game",file);
+        lock(_lock)
+        {
+            if(!_stats.TryGetValue(Path.GetFileName(file),out var record))return null;
+            var runs=record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).ToArray();
+            if(runs.Length==0)return null;
+            return GameRunReport.Describe(runs[^1],runs.Length>1?runs[^2]:null,_cfg.HotspotWarningC);
+        }
+    }
+    private double _floorMs=22, _multiple=2.2;
+    private double _busySum;
+    private long _busyCount;
+    private int _rtssPid;
+    private long _rtssLastSample;
     private readonly Queue<double> _sparklineMs = new(128);
     private double _peakCpuT, _peakGpuT, _peakGpuHs, _peakGpuMem;
     private double _sumCpuPpt, _sumGpuPwr, _sumGpuUtil, _sumCpuUtil;
@@ -413,7 +479,7 @@ public sealed class GameMetricsOverlayService : IDisposable
 
     private static readonly string[] NonGameInstallerOrHelperTokens =
     {
-        "unins000", "uninst", "crashreport", "crashhandler", "unitycrashhandler",
+        "installer", "displaywidgetcenter", "unins000", "uninst", "crashreport", "crashhandler", "unitycrashhandler",
         "ue4prereq", "ueprereq", "dxsetup", "vc_redist", "vcredist", "dotnet",
         "presentmon", "steamerrorreporter", "easyanticheat_eos_setup", "beservice"
     };
@@ -477,6 +543,9 @@ public sealed class GameMetricsOverlayService : IDisposable
         c.OpacityPct = Math.Clamp(c.OpacityPct, 40, 98);
         c.ScalePct = Math.Clamp(c.ScalePct, 80, 150);
         c.PollMs = Math.Clamp(c.PollMs, 250, 2000);
+        c.HotspotWarningC=Math.Clamp(c.HotspotWarningC,70,98);
+        c.StutterFloorMs=Math.Clamp(c.StutterFloorMs,8,250);
+        c.StutterMultiplier=Math.Clamp(c.StutterMultiplier,1.1,10);
         return c;
     }
 
@@ -612,8 +681,11 @@ public sealed class GameMetricsOverlayService : IDisposable
     private static GameOverlayConfig CloneCfg(GameOverlayConfig c) => new()
     {
         Enabled = c.Enabled, Mode = c.Mode, Corner = c.Corner, OpacityPct = c.OpacityPct,
-        ScalePct = c.ScalePct, RtssMirror = c.RtssMirror, ShowSparkline = c.ShowSparkline,
+        ScalePct = c.ScalePct, RtssMirror = c.RtssMirror, ShowBothOverlays = c.ShowBothOverlays, ShowSparkline = c.ShowSparkline,
         ShowSensors = c.ShowSensors, AutoRecordGames = c.AutoRecordGames,
+        HotspotWarningC=Math.Clamp(c.HotspotWarningC,70,98),
+        PresentMonFallback=c.PresentMonFallback, StutterFloorMs=Math.Clamp(c.StutterFloorMs,8,250),
+        StutterMultiplier=Math.Clamp(c.StutterMultiplier,1.1,10),
         EnableAlerts = c.EnableAlerts, AlertSound = c.AlertSound, AutoLaunchHwInfo = c.AutoLaunchHwInfo, PollMs = c.PollMs
     };
 
@@ -678,7 +750,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 ok = true,
                 config = CloneCfg(_cfg),
                 live = _latest,
-                trackedGames = _stats.Count
+                trackedGames = _stats.Values.Count(g=>IsGameExe(g.ExeName))
             };
         }
     }
@@ -694,7 +766,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         List<(int score, string lastPlayed, object dto)> rows;
         lock (_lock)
         {
-            rows = _stats.Values.Select(g =>
+            rows = _stats.Values.Where(g=>IsGameExe(g.ExeName)).Select(g =>
             {
                 var fixState = InspectLiveGameFixState(g.ExeName, g.LastPlayed);
                 bool awaitingRun = g.TotalSessions == 0 && g.ArchivedBaselineScore.HasValue;
@@ -705,7 +777,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     })
                     : DiagnoseGame(g, fixState);
 
-                if (awaitingRun) { awaitingPostFix++; smooth++; }
+                if (awaitingRun) { awaitingPostFix++; }
                 else if (diag.Tier == "Problematic") problematic++;
                 else if (diag.Tier == "Minor Dips") minor++;
                 else smooth++;
@@ -726,6 +798,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                     g.AvgGpuUtil, g.AvgCpuUtil, g.MaxPptLimitPct, g.MaxTdcLimitPct, g.MaxEdcLimitPct, g.MaxThermalLimitPct,
                     g.EarlySpikePct, g.Bottleneck, g.TopBgProcesses, g.WheaTotal,
                     consistencyScore = diag.Score,
+                    sampleSeconds=g.Sessions.LastOrDefault()?.SampleSeconds,
+                    scoreBasis="1% low divided by average FPS, with stutter, WHEA and temperature penalties",
                     tier = diag.Tier,
                     issues = diag.Issues,
                     recommendations = diag.Recommendations,
@@ -1262,14 +1336,49 @@ public sealed class GameMetricsOverlayService : IDisposable
         );
     }
 
-    private static string PrettyGameName(string exe)
+    private string _lastGameExe="";
+    private string _backgroundGame="";
+    private long _backgroundCheck;
+    private int _lastMeasuredPid;
+    private bool _fromPm;
+    internal static string PrettyGameName(string exe)
     {
+        if(exe.Equals("LOP-Win64-Shipping.exe",StringComparison.OrdinalIgnoreCase))return "Lies of P";
+        if(exe.Equals("bms.exe",StringComparison.OrdinalIgnoreCase))return "Black Mesa";
         string n = Path.GetFileNameWithoutExtension(exe);
         n = n.Replace("-Win64-Shipping", "", StringComparison.OrdinalIgnoreCase)
              .Replace("_x64", "", StringComparison.OrdinalIgnoreCase)
              .Replace("_Win64", "", StringComparison.OrdinalIgnoreCase)
              .Replace('_', ' ');
         return n.Length > 0 ? n : exe;
+    }
+
+    // Running processes are context only. Never transfer their frames into a foreground session.
+    private string BackgroundGame(List<string> vram,List<string> ram,long tick)
+    {
+        if(tick<_backgroundCheck)return _backgroundGame;
+        _backgroundCheck=tick+1800;
+        _backgroundGame="";
+        try
+        {
+            var snap=ActiveProcessSnapshotService.Shared.GetSnapshot(800);
+            var hints=vram.Concat(ram).Select(x=>x.LastIndexOf(' ')>0?x[..x.LastIndexOf(' ')]:x)
+                .Prepend(Path.GetFileNameWithoutExtension(_lastGameExe)).Where(x=>x.Length>0).Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach(var hint in hints)
+            foreach(var pair in snap.PidsByStem)
+            {
+                if(!pair.Key.Equals(hint,StringComparison.OrdinalIgnoreCase) && !(hint.Length==18 && pair.Key.StartsWith(hint,StringComparison.OrdinalIgnoreCase)))continue;
+                if(!IsGameExe(pair.Key+".exe"))continue;
+                foreach(var pid in pair.Value)
+                {
+                    var path=TryQueryProcessImagePathFast(pid);
+                    if(string.IsNullOrEmpty(path) || !IsExecutableInsideInstalledGameVault(path,Path.GetFileName(path)))continue;
+                    return _backgroundGame=PrettyGameName(Path.GetFileName(path));
+                }
+            }
+        }
+        catch(Exception ex) when(ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) {}
+        return "";
     }
 
     private static string DecodeApi(uint flags) => (flags & 0xFFFF) switch
@@ -1279,7 +1388,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         _ => ""
     };
 
-    private static bool IsGameExe(string exeName)
+    internal static bool IsGameExe(string exeName)
     {
         if (string.IsNullOrWhiteSpace(exeName)) return false;
         string stem = Path.GetFileNameWithoutExtension(exeName);
@@ -1540,7 +1649,11 @@ public sealed class GameMetricsOverlayService : IDisposable
             }
 
             string pmExe = ResolvePresentMonExe();
-            if (string.IsNullOrWhiteSpace(pmExe) || !File.Exists(pmExe)) return;
+            if (string.IsNullOrWhiteSpace(pmExe) || !File.Exists(pmExe))
+            {
+                _presentMonBackoffUntilUtc=DateTime.UtcNow.AddSeconds(30);
+                return;
+            }
 
             bool isV2Plus = pmExe.Contains("-2.", StringComparison.OrdinalIgnoreCase);
             if (!isV2Plus)
@@ -1719,26 +1832,39 @@ public sealed class GameMetricsOverlayService : IDisposable
         }
     }
 
+    internal static bool NeedsFallback(bool enabled, bool trial, bool selected, int pid) =>
+        pid>0 && !selected && (enabled || trial);
+
     private async Task PollLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             bool enabled;
             bool rtssMirror;
-            bool autoRec;
+            bool autoRec, permitFallback;
             int delayMs;
             lock (_lock)
             {
                 enabled = _cfg.Enabled;
                 rtssMirror = _cfg.RtssMirror;
                 autoRec = _cfg.AutoRecordGames;
+                permitFallback=_cfg.PresentMonFallback && (enabled || autoRec);
                 delayMs = Trial.Armed?200:enabled ? _cfg.PollMs : 1500;
+                if (_sessPid>0 && autoRec) delayMs=Math.Min(delayMs,750);
             }
 
             try
             {
                 var rtss = ReadRtssForeground();
+                _lastRtssBufPos=rtss.bufPos;
                 bool isRtssGame = rtss.ok && rtss.pid > 0 && IsGameExe(rtss.exeName);
+                // A shared memory map can exist while the foreground game supplies no new frames.
+                long tick=Environment.TickCount64;
+                if(_rtssPid!=rtss.pid || rtss.newFrameTimesMs.Count>0)
+                { _rtssPid=rtss.pid; _rtssLastSample=tick; }
+                bool hasInterval=isRtssGame && rtss.liveFps>0;
+                if(isRtssGame && (rtss.bufPos>=1024 || tick-_rtssLastSample>3200) && (permitFallback || Trial.Armed))
+                    isRtssGame=false;
                 int activePid = isRtssGame ? rtss.pid : 0;
                 string activeExe = isRtssGame ? rtss.exeName : "";
                 string activeApi = isRtssGame ? rtss.api : "";
@@ -1758,7 +1884,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                         activePid = fg.pid;
                         activeExe = fg.exeName;
                         activeApi = "Win32/3D";
-                        if (!rtss.ok || Trial.Armed)
+                        if (NeedsFallback(permitFallback,Trial.Armed,isRtssGame,activePid))
                         {
                             EnsurePresentMonSampler(activePid);
                             var pm = DrainPresentMonSample(activePid,gpuBusyBatch);
@@ -1788,7 +1914,24 @@ public sealed class GameMetricsOverlayService : IDisposable
                     StopPresentMonSampler();
                 }
 
+                bool intervalOnly=!isRtssGame && !usingPresentMon && hasInterval && activePid==rtss.pid;
+                if(intervalOnly)
+                {
+                    activeApi=rtss.api;
+                    activeLiveFps=rtss.liveFps;
+                    activeFrameMs=rtss.frameTimeMs;
+                }
+                // Drop the boundary poll on either side of an ETW/RTSS handoff.
+                // Its time span may intersect frames already ingested from the other provider.
+                if(activePid!=_lastMeasuredPid || usingPresentMon!=_fromPm)
+                {
+                    activeNewFrames.Clear();
+                    gpuBusyBatch.Clear();
+                }
+                _lastMeasuredPid=activePid;
+                _fromPm=usingPresentMon;
                 bool isGame = activePid > 0 && IsGameExe(activeExe);
+                if(isGame){_lastGameExe=activeExe;_backgroundCheck=0;}
                 var measurement=Trial.Observe(isGame?activePid:0,isRtssGame?"RTSS":"PresentMon",
                     Environment.TickCount64,rtss.begin,rtss.end,rtss.dwFrames,activeNewFrames);
                 bool shouldSampleHw = enabled || isGame;
@@ -1832,11 +1975,17 @@ public sealed class GameMetricsOverlayService : IDisposable
                     {
                         FlushSession();
                         _sessionGpuBusyMs.Clear();
+                        activeNewFrames.Clear();
+                        gpuBusyBatch.Clear();
                         _sessPid = activePid;
                         _sessExe = activeExe;
                         _sessApi = activeApi;
                         _sessStartUtc = DateTime.UtcNow;
-                        _lastRtssBufPos = rtss.bufPos;
+                        _sessionFrames.Clear(); _busySum=0; _busyCount=0; _captureBackend="";
+                        _floorMs=Math.Clamp(_cfg.StutterFloorMs,8,250);
+                        _multiple=Math.Clamp(_cfg.StutterMultiplier,1.1,10);
+                        _outputMode=_gameKey=_windowSize=_scheduling="";
+                        _nextEvidenceTick=0;
                         _frameTimesMs.Clear();
                         _sparklineMs.Clear();
                         _peakCpuT = _peakGpuT = _peakGpuHs = _peakGpuMem = _sumCpuPpt = _sumGpuPwr = _sumGpuUtil = _sumCpuUtil = 0;
@@ -1851,22 +2000,31 @@ public sealed class GameMetricsOverlayService : IDisposable
                         _sessApi = activeApi;
                     }
 
+                    ReadOutputEvidence(activePid);
+                    _busySum+=gpuBusyBatch.Sum();
+                    _busyCount+=gpuBusyBatch.Count;
                     _sessionGpuBusyMs.AddRange(gpuBusyBatch);
+                    if(_sessionGpuBusyMs.Count>20000)_sessionGpuBusyMs.RemoveRange(0,_sessionGpuBusyMs.Count-18000);
                     double elapsedSessSec = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
                     double curAvgMs = _frameTimesMs.Count > 10 ? _frameTimesMs.TakeLast(120).Average() : 16.6;
-                    double curSpikeThresh = Math.Max(22.0, curAvgMs * 2.2);
+                    double curSpikeThresh = Math.Max(_floorMs, curAvgMs * _multiple);
 
                     // Pull new frame times from RTSS ring buffer or PresentMon fallback stream
-                    if (isRtssGame) _lastRtssBufPos = rtss.bufPos;
+                    if(activeNewFrames.Count>0)
+                    {
+                        var backend=usingPresentMon?"PresentMon":"RTSS";
+                        _captureBackend=_captureBackend.Length==0 || _captureBackend==backend?backend:"RTSS + PresentMon";
+                    }
                     if (activeNewFrames.Count > 0)
                     {
                         foreach (var ft in activeNewFrames)
                         {
                             if (ft > 0.3 && ft < 2000)
                             {
-                                _frameTimesMs.Add(ft);
+                                _sessionFrames.Add(ft);
+                                _frameTimesMs.Enqueue(ft);
                                 if (ft > curSpikeThresh) { _totalLiveStutters++; if (elapsedSessSec <= 60.0) _earlyStutters++; }
-                                if (_frameTimesMs.Count > 18000) _frameTimesMs.RemoveAt(0);
+                                if (_frameTimesMs.Count > 18000) _frameTimesMs.Dequeue();
                                 _sparklineMs.Enqueue(ft);
                                 while (_sparklineMs.Count > 120) _sparklineMs.Dequeue();
                             }
@@ -1902,7 +2060,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 }
 
                 double dur = _sessStartUtc > DateTime.MinValue ? (DateTime.UtcNow - _sessStartUtc).TotalSeconds : 0;
-                var m = ComputeMetrics(_frameTimesMs, dur);
+                var m = _sessionFrames.Read(_floorMs,_multiple);
                 double liveFps = isGame && activeLiveFps > 0 ? Math.Round(activeLiveFps, 0) : 0;
                 double liveFrameMs = isGame && activeFrameMs > 0 && activeFrameMs < 2000 ? Math.Round(activeFrameMs, 1) : 0;
 
@@ -1925,8 +2083,8 @@ public sealed class GameMetricsOverlayService : IDisposable
 
                     if ((_hwCache.whea ?? 0) > 0)
                         FireAlert("whea", "critical", $"WHEA ERROR ({_hwCache.whea}) — check CPU/RAM/GPU OC");
-                    else if ((gpuHsEff ?? 0) >= 98)
-                        FireAlert("gpu_hs", "warn", $"GPU Hot Spot {gpuHsEff:0}°C — consider Quiet profile");
+                    else if ((gpuHsEff ?? 0) >= _cfg.HotspotWarningC)
+                        FireAlert("gpu_hs", "warn", $"GPU Hot Spot {gpuHsEff:0}C - pause and check cooling");
                     else if ((_hwCache.cpuT ?? 0) >= 90)
                         FireAlert("cpu_t", "warn", $"CPU {_hwCache.cpuT:0}°C — check AIO pump / PBO limits");
                     else if (isGame && _sparklineMs.Count >= 60)
@@ -1940,18 +2098,20 @@ public sealed class GameMetricsOverlayService : IDisposable
                 }
                 if (DateTime.UtcNow > _alertUntilUtc) { _activeAlert = ""; _activeAlertLevel = ""; }
 
+                string background=!isGame && enabled?BackgroundGame(ng.TopVramStealers,ng.TopRamStealers,tick):"";
                 var snap = new OverlayLiveSnapshot
                 {
                     Visible = enabled,
                     Mode = _cfg.Mode,
                     Corner = _cfg.Corner,
                     RtssConnected = rtss.ok,
-                    RtssMirrored = enabled && rtssMirror && rtss.ok && !_headless,
+                    RtssMirrored = false,
                     HwInfoConnected = _hwCache.ok,
                     HwInfoSource = _hwSourceCache,
                     HwInfoSm2Expired = _hwSm2ExpiredCache,
                     IsGameActive = isGame,
                     ActiveApp = isGame ? PrettyGameName(activeExe) : "Desktop",
+                    BackgroundGame = background,
                     ActiveProcessId = isGame ? activePid : 0,
                     ActiveExe = isGame ? activeExe : "",
                     ActiveApi = isGame ? activeApi : "",
@@ -1961,7 +2121,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                     FrameSource = measurement.Source??"",
                     MeasurementTick = measurement.At,
                     MeasuredFps = measurement.Fps,
-                    SessionFrames = _frameTimesMs.Count,
+                    SessionFrames = _sessionFrames.Count,
+                    MeasuredSeconds=Math.Round(_sessionFrames.Seconds,1),
+                    CaptureState=!isGame?(background.Length>0?"Background game · FPS paused":"Idle"):!autoRec?"Recording off":activeNewFrames.Count>0?
+                        (usingPresentMon?"PresentMon":"RTSS"):intervalOnly?"RTSS live FPS only":!isRtssGame && !permitFallback?"Fallback off":
+                        DateTime.UtcNow<_presentMonBackoffUntilUtc?"PresentMon unavailable":"Waiting for frame data",
                     SessionSec = Math.Round(dur, 0),
                     LiveFps = liveFps,
                     AvgFps = m.avgFps,
@@ -1989,6 +2153,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                     GpuHotSpot = gpuHsEff,
                     GpuMemTemp = gpuMemEff,
                     GpuPower = gpuPwrEff,
+                    GpuPowerSource = !gpuPwrEff.HasValue ? "" : _hwCache.ok && _hwCache.gpuPwr.HasValue
+                        ? "HWiNFO TGP" : ng.AdlConnected ? "AMD ASIC" : ng.NvmlConnected ? "NVIDIA NVML" : "",
                     GpuClock = gpuClkEff,
                     GpuUtil = gpuUtilEff,
                     CpuUtil = _hwCache.cpuUtil,
@@ -2026,13 +2192,14 @@ public sealed class GameMetricsOverlayService : IDisposable
                     SampledAt = DateTime.Now.ToString("HH:mm:ss")
                 };
 
-                lock (_lock) _latest = snap;
-
                 if (!_headless)
                 {
-                    if (enabled && rtssMirror && rtss.ok) WriteRtssOsdSlot(snap);
-                    else if (_rtssOwnsSlot) ClearRtssOsdSlot();
+                    // A shared mapping alone does not establish that the game is rendering via RTSS.
+                    snap.RtssMirrored=enabled && rtssMirror && isGame && isRtssGame
+                        && rtss.bufPos<1024 && tick-_rtssLastSample<=3200 && WriteRtssOsdSlot(snap);
+                    if (!snap.RtssMirrored && _rtssOwnsSlot) ClearRtssOsdSlot();
                 }
+                lock (_lock) _latest = snap;
             }
             catch { }
 
@@ -2048,16 +2215,11 @@ public sealed class GameMetricsOverlayService : IDisposable
     {
         if (_sessPid == 0 || string.IsNullOrWhiteSpace(_sessExe)) return;
         double dur = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
-        if (dur >= 15.0 && _frameTimesMs.Count >= 90)
+        if (dur >= 15.0 && _sessionFrames.Count >= 90 && _sessionFrames.Seconds >= 2)
         {
-            var warmTrimmed = TrimWarmupFrames(_frameTimesMs, 15.0, out bool warmupTrimmed);
-            var evalFrames = FilterTeardownAndLoadFreezeFrames(warmTrimmed, out _);
-            double evalDur = Math.Max(5.0, evalFrames.Sum() / 1000.0);
-            var m = ComputeMetrics(evalFrames, evalDur);
-            var pcts = ComputePercentilesMs(evalFrames);
-            double avgGpuBusy = 0;
+            var m = _sessionFrames.Read(_floorMs,_multiple);
             var busySnap = _sessionGpuBusyMs.ToList();
-            if (busySnap.Count > 0) avgGpuBusy = Math.Round(busySnap.Average(), 2);
+            double avgGpuBusy = _busyCount>0?Math.Round(_busySum/_busyCount,2):0;
             double avgGpuPwr = _gpuPwrSamples > 0 ? Math.Round(_sumGpuPwr / _gpuPwrSamples, 1) : 0;
             var sess = new GamePerfSession
             {
@@ -2065,10 +2227,14 @@ public sealed class GameMetricsOverlayService : IDisposable
                 Source = "live",
                 Api = _sessApi,
                 DurationSec = Math.Round(dur, 1),
-                Frames = evalFrames.Count,
+                Frames = _sessionFrames.Count,
+                GameKey=_gameKey,WindowSize=_windowSize,Scheduling=_scheduling,
+                SampleSeconds=Math.Round(_sessionFrames.Seconds,2), CaptureBackend=_captureBackend, OutputMode=_outputMode,
+                FrameScope="All valid captured frames including loads. Timeline shows up to the last 18000 frames.",
+                StutterThresholdMs=m.threshold,
                 AvgFps = m.avgFps, Low1Fps = m.low1Fps, Low01Fps = m.low01Fps,
                 MinFps = m.minFps, MaxFps = m.maxFps, AvgFrameMs = m.avgMs,
-                P50Ms = pcts.p50, P95Ms = pcts.p95, P99Ms = m.p99Ms, P999Ms = pcts.p999,
+                P50Ms = m.p50, P95Ms = m.p95, P99Ms = m.p99Ms, P999Ms = m.p999,
                 AvgGpuBusyMs = avgGpuBusy,
                 AvgCpuWaitMs = avgGpuBusy > 0 ? Math.Round(Math.Max(0, m.avgMs - avgGpuBusy), 2) : 0,
                 FpsPerWatt = avgGpuPwr > 10 ? Math.Round(m.avgFps / avgGpuPwr, 3) : 0,
@@ -2086,8 +2252,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                 MaxEdcLimitPct = Math.Round(_maxEdcPct, 0),
                 MaxThermalLimitPct = Math.Round(_maxThermPct, 0),
                 EarlySpikePct = _totalLiveStutters > 0 ? Math.Round(100.0 * _earlyStutters / _totalLiveStutters, 0) : 0,
-                WarmupTrimmed = warmupTrimmed,
-                FrameTimelineMs = DownsampleTimeline(evalFrames, 120),
+                WarmupTrimmed = false,
+                FrameTimelineMs = DownsampleTimeline(_frameTimesMs.ToList(), 120),
                 GpuBusyTimelineMs = DownsampleTimeline(busySnap, 120),
                 TopBgProcesses = _sessBgCulprits.ToList(),
                 WheaDelta = Math.Max(0, (_hwCache.whea ?? 0) - _sessWheaStart)
@@ -2110,6 +2276,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         _sessPid = 0;
         _sessExe = "";
         _sessApi = "";
+        _sessionFrames.Clear();
         _frameTimesMs.Clear();
     }
 
@@ -2293,7 +2460,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 low01 = (uint)Marshal.ReadInt32(p, chosenOff + 9180);
             }
 
-            if (pid == _sessPid && bufPos != _lastRtssBufPos && bufPos < 1024 && _lastRtssBufPos < 1024)
+            if (pid == _rtssPid && bufPos != _lastRtssBufPos && bufPos < 1024 && _lastRtssBufPos < 1024)
             {
                 int delta = (int)((bufPos - _lastRtssBufPos + 1024) % 1024);
                 for (int k = delta; k >= 1; k--)
@@ -2315,21 +2482,21 @@ public sealed class GameMetricsOverlayService : IDisposable
         }
     }
 
-    private void WriteRtssOsdSlot(OverlayLiveSnapshot s)
+    private bool WriteRtssOsdSlot(OverlayLiveSnapshot s)
     {
         IntPtr hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, false, "RTSSSharedMemoryV2");
-        if (hMap == IntPtr.Zero) return;
+        if (hMap == IntPtr.Zero) return false;
         IntPtr p = IntPtr.Zero;
         try
         {
             p = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, UIntPtr.Zero);
-            if (p == IntPtr.Zero) return;
-            if ((uint)Marshal.ReadInt32(p, 0) != RTSS_SIG) return;
+            if (p == IntPtr.Zero) return false;
+            if ((uint)Marshal.ReadInt32(p, 0) != RTSS_SIG) return false;
 
             int osdSz = Marshal.ReadInt32(p, 20);
             int osdOff = Marshal.ReadInt32(p, 24);
             int osdLen = Marshal.ReadInt32(p, 28);
-            if (osdSz < 512 || osdLen <= 0) return;
+            if (osdSz < 512 || osdLen <= 0) return false;
 
             // Find our own slot or an empty slot (never hijack Afterburner/HWiNFO slots!)
             int slotOff = -1;
@@ -2340,7 +2507,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 if (owner == OSD_OWNER) { slotOff = o; break; }
                 if (slotOff < 0 && string.IsNullOrEmpty(owner)) slotOff = o;
             }
-            if (slotOff < 0) return;
+            if (slotOff < 0) return false;
 
             bool showSensors;
             lock (_lock) showSensors = _cfg.ShowSensors;
@@ -2360,17 +2527,16 @@ public sealed class GameMetricsOverlayService : IDisposable
             }
             else
             {
-                string hwLine = !showSensors
-                    ? ""
-                    : (s.HwInfoConnected
-                        ? $"\nCPU {s.CpuTemp:0}°C {s.CpuPpt:0}W  GPU {s.GpuTemp:0}°C (HS {s.GpuHotSpot:0}°C Mem {s.GpuMemTemp:0}°C) {s.GpuPower:0}W  +12V {s.Rail12V:0.00}V"
-                        : ((s.AdlConnected || s.NvmlConnected)
-                            ? $"\nGPU {s.GpuTemp:0}°C{(s.GpuHotSpot.HasValue ? $" (HS {s.GpuHotSpot:0}°C{(s.GpuMemTemp.HasValue ? $" Mem {s.GpuMemTemp:0}°C" : "")})" : "")} {s.GpuPower:0}W  VRAM {s.VramUsedGb:0.0}/{s.VramTotalGb:0}G  CPU {s.SysCpuPct:0}%"
-                            : ""));
+                string hwLine = !showSensors ? "" : "\n" + s.GpuSensorText()
+                    + $"  VRAM {s.VramUsedGb:0.0}/{s.VramTotalGb:0}G  CPU {cpuPct:0}%"
+                    + (s.CpuTemp.HasValue ? $" {s.CpuTemp:0}C" : "")
+                    + (s.CpuPpt.HasValue ? $" {s.CpuPpt:0}W" : "")
+                    + (s.Rail12V.HasValue ? $"  +12V {s.Rail12V:0.00}V" : "");
                 txt = $"<C=3DAEE9>{s.ActiveApp}<C> {s.ActiveApi}  <C=27AE60>{s.LiveFps:0} FPS<C> (AVG {s.AvgFps:0} | 1% {s.Low1Fps:0} | 0.1% {s.Low01Fps:0}) {s.FrameMs:0.0}ms"
                       + hwLine;
             }
 
+            if(s.LiveFps<=0)txt=$"UCC  {s.ActiveApp}  {s.CaptureState}" + (showSensors?"\n"+s.GpuSensorText():"");
             if (!string.IsNullOrWhiteSpace(s.ActiveAlert))
             {
                 string alertColor = s.ActiveAlertLevel == "critical" ? "DA4453" : "F39C12";
@@ -2387,10 +2553,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                 int frame = Marshal.ReadInt32(p, 32);
                 Marshal.WriteInt32(p, 32, frame + 1);
                 _rtssOwnsSlot = true;
+                return true;
             }
             finally { Marshal.WriteInt32(p, 36, 0); }
         }
-        catch { }
+        catch { return false; }
         finally
         {
             if (p != IntPtr.Zero) UnmapViewOfFile(p);
@@ -3073,7 +3240,7 @@ internal sealed class GameOverlayForm : Form
     {
         _snap = snap;
         _cfg = cfg;
-        if (!snap.Visible)
+        if (!snap.ShowNative(cfg))
         {
             if (Visible) Hide();
             return;
@@ -3147,7 +3314,7 @@ internal sealed class GameOverlayForm : Form
 
         if (_cfg.Mode == "Minimal")
         {
-            string minLine = s.IsGameActive
+            string minLine = s.IsGameActive && s.LiveFps<=0 ? $"UCC  {s.ActiveApp}  {s.CaptureState}" : s.IsGameActive
                 ? $"UCC  {Inv0(s.LiveFps)} FPS  1% {Inv0(s.Low1Fps)}  {Inv1(s.FrameMs)}ms  GPU {Inv0(displayGpuUtil)}%  {Inv0(primaryGpuTemp ?? 0)}°"
                 : $"UCC  CPU {Inv0(displayCpuUtil)}%  GPU {Inv0(displayGpuUtil)}%  VRAM {Inv1(s.VramUsedGb)}G  {Inv0(primaryGpuTemp ?? 0)}°";
             g.DrawString(minLine, fBold, bCyan, 10 * sc, 10 * sc);
@@ -3156,13 +3323,12 @@ internal sealed class GameOverlayForm : Form
         }
         if (_cfg.Mode == "Compact")
         {
-            string line = s.IsGameActive
+            string line = s.IsGameActive && s.LiveFps<=0 ? $"{s.ActiveApp}  {s.CaptureState}" : s.IsGameActive
                 ? $"{s.ActiveApp} {s.ActiveApi} | {Inv0(s.LiveFps)} FPS AVG {Inv0(s.AvgFps)} 1% {Inv0(s.Low1Fps)} {Inv1(s.FrameMs)}ms"
                 : $"Desktop | CPU {Inv0(displayCpuUtil)}% RAM {Inv1(s.SysRamUsedGb)}/{Inv0(s.SysRamTotalGb)}G";
             if (hasGpu)
             {
-                string hsPart = s.GpuHotSpot.HasValue ? $" HS {Inv0(s.GpuHotSpot.Value)}°" : "";
-                line += $" | GPU {Inv0(displayGpuUtil)}% {Inv0(s.GpuTemp ?? 0)}°{hsPart} {Inv0(s.GpuPower ?? 0)}W VRAM {Inv1(s.VramUsedGb)}/{Inv0(s.VramTotalGb)}G";
+                line += $" | {s.GpuSensorText()} VRAM {Inv1(s.VramUsedGb)}/{Inv0(s.VramTotalGb)}G";
             }
             if (_cfg.ShowSensors && s.HwInfoConnected)
                 line += $" | CPU {Inv0(s.CpuTemp ?? 0)}° {Inv0(s.CpuPpt ?? 0)}W +12V {Inv2(s.Rail12V ?? 0)}V";
@@ -3172,20 +3338,20 @@ internal sealed class GameOverlayForm : Form
         }
 
         // Full Cross-Vendor OLED Telemetry Overlay (Adrenalin+ / GeForce+ / DXGI+)
-        string liveBrand = s.NvmlConnected ? "GeForce+ Live" : (s.AdlConnected ? "Adrenalin+ Live" : "Telemetry Live");
+        string liveBrand = s.BackgroundGame.Length>0 ? $"Background · {s.BackgroundGame} · FPS paused" : "System sensors";
         g.DrawString($"{s.ActiveApp}{(string.IsNullOrEmpty(s.ActiveApi) ? (s.IsGameActive ? "" : $"  •  {liveBrand}") : $"  •  {s.ActiveApi}")}", fTitle, bCyan, 10 * sc, 8 * sc);
         string pcieTxt = s.PcieGen.HasValue && s.PcieLanes.HasValue ? $" • PCIe {s.PcieGen}×{s.PcieLanes}" : "";
         var profBrush = s.GpuProfile.Equals("Quiet", StringComparison.OrdinalIgnoreCase) ? bAmber : (s.GpuProfile.Equals("Tuned", StringComparison.OrdinalIgnoreCase) ? bGreen : bMuted);
-        g.DrawString($"{s.GpuProfile}  •  {s.DisplayLabel}{pcieTxt}  •  RTSS {(s.RtssConnected ? "Ready" : "Off")}  •  Ctrl+Alt+O", fSmall, profBrush, 10 * sc, 24 * sc);
+        g.DrawString($"{s.GpuProfile}  •  {s.DisplayLabel}{pcieTxt}  •  {(s.IsGameActive?s.CaptureState:"Ctrl+Alt+O")}", fSmall, profBrush, 10 * sc, 24 * sc);
 
         // Hero row: FPS in game, live CPU/GPU/VRAM/RAM/PWR/HS on Desktop!
         float y = 44 * sc;
         if (s.IsGameActive)
         {
-            g.DrawString($"{Inv0(s.LiveFps)}", fBig, s.LiveFps >= 60 ? bGreen : (s.LiveFps >= 30 ? bAmber : bRose), 10 * sc, y);
+            g.DrawString(s.LiveFps>0?Inv0(s.LiveFps):"—", fBig, s.LiveFps >= 60 ? bGreen : (s.LiveFps >= 30 ? bAmber : bRose), 10 * sc, y);
             g.DrawString("FPS", fSmall, bMuted, 64 * sc, y + 10 * sc);
         }
-        else
+        else if(!_cfg.ShowSparkline)
         {
             g.DrawString($"{Inv0(displayCpuUtil)}%", fBig, displayCpuUtil >= 85 ? bRose : (displayCpuUtil >= 55 ? bAmber : bGreen), 10 * sc, y);
             g.DrawString("CPU", fSmall, bMuted, 72 * sc, y + 10 * sc);
@@ -3204,12 +3370,20 @@ internal sealed class GameOverlayForm : Form
             StatCell(290 * sc, "FRAME", $"{Inv1(s.FrameMs)}ms", bCyan);
             StatCell(362 * sc, "SPIKE", $"{s.Stutters}", s.Stutters > 2 ? bRose : bGreen);
         }
+        else if(_cfg.ShowSparkline)
+        {
+            StatCell(10*sc, s.AdlConnected?"GPU EDGE":"GPU TEMP", s.GpuTemp.HasValue?$"{Inv0(s.GpuTemp.Value)}°C":"—", bCyan);
+            StatCell(104*sc, "HOTSPOT", s.GpuHotSpot.HasValue?$"{Inv0(s.GpuHotSpot.Value)}°C":"—", s.GpuHotSpot>=_cfg.HotspotWarningC?bRose:bWhite);
+            StatCell(197*sc, s.PowerLabel.ToUpperInvariant()+" W", s.GpuPower.HasValue?Inv0(s.GpuPower.Value):"—", bWhite);
+            StatCell(282*sc, "FAN RPM", s.GpuFanRpm.HasValue?Inv0(s.GpuFanRpm.Value):"—", bWhite);
+            StatCell(362*sc, "FAN %", s.GpuFanPct.HasValue?Inv0(s.GpuFanPct.Value):"—", bWhite);
+        }
         else
         {
             StatCell(112 * sc, "GPU", $"{Inv0(displayGpuUtil)}%", displayGpuUtil >= 90 ? bAmber : bCyan);
             StatCell(166 * sc, "VRAM", $"{Inv1(s.VramUsedGb)}/{Inv0(s.VramTotalGb)}G", vramPct >= 88 ? bRose : bCyan);
             StatCell(244 * sc, "RAM", $"{Inv1(s.SysRamUsedGb)}/{Inv0(s.SysRamTotalGb)}G", s.SysRamPct >= 88 ? bRose : bGreen);
-            StatCell(324 * sc, "PWR", hasGpu ? $"{Inv0(s.GpuPower ?? 0)}W" : "—", bWhite);
+            StatCell(324 * sc, s.PowerLabel, s.GpuPower.HasValue ? $"{Inv0(s.GpuPower ?? 0)}W" : "—", bWhite);
             StatCell(376 * sc, primaryTempLbl, hasGpu && primaryGpuTemp.HasValue ? $"{Inv0(primaryGpuTemp.Value)}°" : "—", (primaryGpuTemp ?? 0) >= 92 ? bRose : bGreen);
         }
 
@@ -3264,26 +3438,31 @@ internal sealed class GameOverlayForm : Form
         {
             if (hasGpuThermals)
             {
-                string hsStr = s.GpuHotSpot.HasValue ? $"  HS {Inv0(s.GpuHotSpot.Value)}°C" : "";
+                string hsStr = s.IsGameActive && s.GpuHotSpot.HasValue ? $"  Hotspot {Inv0(s.GpuHotSpot.Value)}°C" : "";
                 string memTStr = s.GpuMemTemp.HasValue ? $"  Mem {Inv0(s.GpuMemTemp.Value)}°" : "";
                 string fanStr = s.GpuFanRpm.HasValue
                     ? $"  Fan {Inv0(s.GpuFanRpm.Value)} ({Inv0(s.GpuFanPct ?? 0)}%)"
                     : (s.GpuFanPct.HasValue ? $"  Fan {Inv0(s.GpuFanPct.Value)}%" : "");
                 string voltStr = s.GpuVoltageMv.HasValue ? $"  {Inv0(s.GpuVoltageMv.Value)}mV" : "";
-                g.DrawString($"GPU  {Inv0(s.GpuTemp ?? 0)}°C{hsStr}{memTStr}  {Inv0(s.GpuPower ?? 0)}W{voltStr}{fanStr}", fBold, bCyan, 10 * sc, y);
+                string power = s.IsGameActive && s.GpuPower.HasValue ? $"  {s.PowerLabel} {Inv0(s.GpuPower.Value)}W" : "";
+                string temp = s.GpuTemp.HasValue ? $"{(s.AdlConnected?"Edge":"Temp")} {Inv0(s.GpuTemp.Value)}°C" : "";
+                if(s.IsGameActive || !_cfg.ShowSparkline)
+                    g.DrawString($"{temp}{hsStr}{memTStr}{power}{voltStr}{fanStr}", fSmall, bCyan, 10 * sc, y);
+                else
+                    g.DrawString($"{s.GpuPowerSource} {voltStr}{memTStr}", fSmall, bCyan, 10 * sc, y);
                 y += 17 * sc;
                 string mclkStr = s.GpuMemClockMhz.HasValue ? $"{Inv0(s.GpuMemClockMhz.Value)} MHz" : "—";
                 string shStr = s.VramSharedMb >= 50 ? $"  Sh {Inv0(s.VramSharedMb)}M" : "";
-                g.DrawString($"CLK  Core {Inv0(s.GpuClock ?? 0)} MHz  •  VRAM {mclkStr}  •  {Inv1(s.VramUsedGb)}/{Inv1(s.VramTotalGb)} GB{shStr}", fSmall, bMuted, 10 * sc, y);
+                g.DrawString(s.IsGameActive || !_cfg.ShowSparkline ? $"CLK  Core {Inv0(s.GpuClock ?? 0)} MHz  •  VRAM {mclkStr}  •  {Inv1(s.VramUsedGb)}/{Inv1(s.VramTotalGb)} GB{shStr}" : $"Memory clock {mclkStr}{shStr}", fSmall, bMuted, 10 * sc, y);
                 y += 18 * sc;
             }
 
             // Background Resource Stealers Strip (proves nothing steals from games!)
             string vramSt = s.TopVramStealers?.Count > 0 ? string.Join(" • ", s.TopVramStealers) : "Clean (none ≥25M)";
             string ramSt = s.TopRamStealers?.Count > 0 ? string.Join(" • ", s.TopRamStealers) : "Clean (none ≥200M)";
-            g.DrawString($"VRAM Stealers: {vramSt}", fSmall, s.TopVramStealers?.Count > 0 ? bAmber : bGreen, 10 * sc, y);
+            g.DrawString($"VRAM users: {vramSt}", fSmall, s.TopVramStealers?.Count > 0 ? bAmber : bGreen, 10 * sc, y);
             y += 16 * sc;
-            g.DrawString($"RAM Stealers:  {ramSt}", fSmall, bMuted, 10 * sc, y);
+            g.DrawString($"RAM users:  {ramSt}", fSmall, bMuted, 10 * sc, y);
             y += 18 * sc;
 
             // Optional HWiNFO64 SM2 add-on (CPU Temp / VRM / PPT / +12V / WHEA)

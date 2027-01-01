@@ -427,6 +427,9 @@ public sealed partial class GameOptimizationEngineService
         }
     }
 
+    internal bool HasGameRecipe(string name) =>
+        _guideImport.GetCustomOverride(name)!=null || FindOptimizedProfile(name)!=null;
+
     public static JsonObject? FindOptimizedProfile(string? gameName)
     {
         if (string.IsNullOrWhiteSpace(gameName)) return null;

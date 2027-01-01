@@ -2594,7 +2594,11 @@ onUnmounted(() => {
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.3px;color:var(--text-main);">
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" :checked="ovCfg.rtssMirror" @change="updateOverlayCfg({ rtssMirror: $event.target.checked })" />
-              RTSS Fullscreen Mirror
+              Use RTSS in supported games
+            </label>
+            <label v-if="ovCfg.rtssMirror" title="With this off, UCC hides the desktop HUD while writing the active game’s RTSS overlay. Disable RTSS above if its own OSD is hidden.">
+              <input type="checkbox" :checked="!!ovCfg.showBothOverlays" @change="updateOverlayCfg({showBothOverlays:$event.target.checked})" />
+              Show both overlays
             </label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" :checked="ovCfg.showSparkline" @change="updateOverlayCfg({ showSparkline: $event.target.checked })" />
@@ -2608,6 +2612,10 @@ onUnmounted(() => {
               <input type="checkbox" :checked="ovCfg.autoRecordGames" @change="updateOverlayCfg({ autoRecordGames: $event.target.checked })" />
               Auto-Record Games
             </label>
+            <label><input type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
+            <label title="Controls the overlay warning and the latest game assessment. Leaves the driver and fan settings unchanged.">GPU hotspot warning (70–98 °C) <input class="select" type="number" min="70" max="98" :value="ovCfg.hotspotWarningC ?? 98" @change="updateOverlayCfg({hotspotWarningC:Math.round(Number($event.target.value)||98)})"></label>
+            <label>Stutter floor (ms) <input class="select" type="number" min="8" max="250" :value="ovCfg.stutterFloorMs ?? 22" @change="updateOverlayCfg({stutterFloorMs:Number($event.target.value)})"></label>
+            <label>Frame time multiplier <input class="select" type="number" min="1.1" max="10" step=".1" :value="ovCfg.stutterMultiplier ?? 2.2" @change="updateOverlayCfg({stutterMultiplier:Number($event.target.value)})"></label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" :checked="ovCfg.enableAlerts !== false" @change="updateOverlayCfg({ enableAlerts: $event.target.checked })" />
               Alerts (HUD)
@@ -2633,7 +2641,7 @@ onUnmounted(() => {
         <div class="ov-live-grid" style="margin-bottom:10px;">
           <div class="hw-strip-tile">
             <div class="hw-strip-head"><span>Active App</span><span class="badge" :class="ovLive.isGameActive ? 'badge-emerald' : 'badge-cyan'">{{ ovLive.activeApi || (ovLive.isGameActive ? '3D' : 'Desktop') }}</span></div>
-            <div class="hw-strip-val" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ ovLive.activeApp || 'Desktop' }}</div>
+            <div class="hw-strip-val" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ ovLive.activeApp || 'Desktop' }}{{ ovLive.backgroundGame ? ' · Background · '+ovLive.backgroundGame+' · FPS paused' : '' }}</div>
             <div class="hw-strip-sub">{{ ovLive.gpuProfile || data.gpu?.profile || 'GPU' }} • {{ ovLive.displayLabel || 'Display' }}</div>
           </div>
           <div class="hw-strip-tile">
@@ -2641,7 +2649,7 @@ onUnmounted(() => {
               <span>{{ ovLive.isGameActive ? 'Live FPS' : 'CPU &amp; GPU Load' }}</span>
               <span>{{ ovLive.isGameActive ? `${ovLive.sessionFrames || 0}f` : `WHEA ${ovLive.wheaErrors ?? 0}` }}</span>
             </div>
-            <div v-if="ovLive.isGameActive" class="hw-strip-val" style="color:var(--text-emerald);">{{ ovLive.liveFps || 0 }}</div>
+            <div v-if="ovLive.isGameActive" class="hw-strip-val" style="color:var(--text-emerald);">{{ ovLive.liveFps || '—' }}</div>
             <div v-else class="hw-strip-val" style="font-size:14px;color:var(--text-emerald);">
               CPU {{ (ovLive.sysCpuPct ?? 0).toFixed(0) }}% • GPU {{ ovLive.gpuUtil != null ? `${ovLive.gpuUtil.toFixed(0)}%` : '0%' }}
             </div>
@@ -2669,12 +2677,12 @@ onUnmounted(() => {
           <div class="hw-strip-tile">
             <div class="hw-strip-head"><span>Stutters</span><span class="badge" :class="(ovLive.stutters || 0) > 2 ? 'badge-rose' : 'badge-emerald'">{{ ovLive.stuttersPerMin || 0 }}/m</span></div>
             <div class="hw-strip-val">{{ ovLive.stutters || 0 }}</div>
-            <div class="hw-strip-sub">Spikes &gt; 2.2× avg frame ms</div>
+            <div class="hw-strip-sub">Stutter events this session</div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
-              <span>GPU / Hot Spot</span>
-              <span>{{ ovLive.gpuPower != null ? `${ovLive.gpuPower.toFixed(0)} W` : '—' }}</span>
+              <span>{{ ovLive.adlConnected ? 'GPU edge' : 'GPU temperature' }} / Hotspot</span>
+              <span title="AMD ASIC reports GPU chip power. Total board and wall power use different measurements.">{{ ovLive.gpuPowerSource || '' }} {{ ovLive.gpuPower != null ? `${ovLive.gpuPower.toFixed(0)} W` : '—' }}</span>
             </div>
             <div class="hw-strip-val" style="font-size:13.5px;">
               {{ ovLive.gpuTemp != null ? `${ovLive.gpuTemp.toFixed(0)}°C` : '—' }} /
@@ -2782,6 +2790,12 @@ onUnmounted(() => {
         </div>
 
         <!-- Per-Game Leaderboard & Stutter Diagnostics -->
+        <p v-if="ovLive?.captureState">Recorder · {{ovLive.captureState}} · {{ovLive.sessionFrames || 0}} frames · {{ovLive.measuredSeconds || 0}} s captured</p>
+        <details style="margin-bottom:10px">
+          <summary>How to read these measurements</summary>
+          <p>New sessions include all valid frame intervals, including loads. A stutter exceeds both the time floor and the average frame time multiplied by your setting. Changes start with the next session. Save requires at least 15 seconds, 90 frames and two seconds of frame data.</p>
+          <p>The table averages retained sessions. Expand a title below for individual results. Earlier captures may cover only the end of a session. A configured cap can differ from the measured rate.</p>
+        </details>
         <div id="perf-per-game-fps-analyzer" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;scroll-margin-top:16px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="perf-subsection-title" style="margin:0;">Per-Game Statistics &amp; Stutter Diagnostics</span>
@@ -2818,8 +2832,19 @@ onUnmounted(() => {
                 <td>
                   <div style="font-weight:700;color:var(--text-main);font-size:12px;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
                     <span>{{ g.gameName }}</span>
-                    <span v-if="g.hasRtssVrrCap" class="badge badge-emerald" style="font-size:9.8px;padding:1px 5px;" :title="`Display-aware RTSS VRR Cap active: ${g.rtssCapSummary}`">
-                      ✓ VRR {{ g.rtssCapSummary }}
+                    <details v-if="g.recentSessions?.length" @click.stop style="white-space:normal;min-width:145px">
+                      <summary>Recent captures</summary>
+                      <div v-for="run in g.recentSessions" :key="run.sessionId || run.date" style="padding:6px 0">
+                        <b>{{run.date}} · {{run.captureBackend || run.source}}</b><br>
+                        {{run.avgFps}} FPS · 1% {{run.low1Fps}} · 0.1% {{run.low01Fps}}<br>
+                        {{run.avgFrameMs}} ms · P99 {{run.p99Ms}} ms · {{run.stutters}} stutters<br>
+                        {{run.frames}} frames · {{run.sampleSeconds || '—'}} / {{run.durationSec}} s<br>
+                        {{run.outputMode || 'Display unknown'}} · {{run.scheduling || '—'}}<br>
+                        {{run.frameScope || 'Imported or earlier capture'}}
+                      </div>
+                    </details>
+                    <span v-if="g.hasRtssVrrCap" class="badge badge-emerald" style="font-size:9.8px;padding:1px 5px;" :title="`Configured RTSS cap ${g.rtssCapSummary}`">
+                      RTSS · {{ g.rtssCapSummary }}
                     </span>
                   </div>
                   <div style="font-size:10.5px;color:var(--text-muted);">
