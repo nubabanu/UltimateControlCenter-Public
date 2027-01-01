@@ -19,6 +19,7 @@ internal static class GameLearning
 
     internal static string Hardware(HardwareTierProfile hw,HardwareAndTvService.AdapterState[] adapters)
     {
+        adapters=adapters.Where(a=>a.Code!=22).ToArray();
         if (string.IsNullOrWhiteSpace(hw.CpuName) || adapters.Length==0 ||
             adapters.Any(a=>a.Code!=0 || string.IsNullOrWhiteSpace(a.Driver) || string.IsNullOrWhiteSpace(a.Name))) return "";
         return Key(hw.CpuName,hw.CpuThreads,hw.GpuName,hw.VramGb,
@@ -91,7 +92,7 @@ internal static class GameLearning
                 _=>"Scene unknown. Label only comparable gameplay. Ignore menus, loading screens and idle time."
             },
             goal=s.RecordedGoal,s.OutputMode,s.WindowSize,s.CaptureBackend,s.HardwareKey,s.InstallKey,s.OutputKey,
-            s.SettingsKey,s.SessionKey,s.EvidenceVersion,s.Scheduling,s.Api,uccGpuPreset=s.GpuProfile,s.DriverTuning,s.DriverFanCurve,s.DriverTuningKey,s.GameplayPolicyKey,metrics=Metrics(s)
+            s.SettingsKey,s.SessionKey,s.EvidenceVersion,s.Scheduling,s.Api,uccGpuPreset=s.GpuProfile,s.DriverTuning,s.DriverFanCurve,s.DriverTuningKey,s.GameplayPolicyKey,s.ObservedCap,metrics=Metrics(s)
         };
     }
 
@@ -165,6 +166,9 @@ internal static class GameLearning
             return Result("comparison",verdict+". Repeatability not established.","Repeat the same route twice for each setting.");
         if (a.DriverTuningKey!=b.DriverTuningKey)
         {
+            if(a.ObservedCap is not (>0 and <=1000) || winners.Concat(others).Any(s=>s.ObservedCap!=a.ObservedCap))
+                return Result("incompatible","Different or unverified frame limits.",
+                    "Verify the same active RTSS limit throughout each tuning run.");
             if(!Known(a.DriverTuningKey) || !Known(b.DriverTuningKey) ||
                 a.DriverTuningKey=="unavailable" || b.DriverTuningKey=="unavailable" ||
                 !Known(a.DriverTuning) || !Known(b.DriverTuning) || !Known(a.GameplayPolicyKey) ||
@@ -195,6 +199,7 @@ public sealed partial class GameMetricsOverlayService
     {
         internal string Output="",Install="",Policy="",Goal="",GpuProfile="",TuningKey="",Tuning="",FanCurve="";
         internal int Readings;
+        internal int? Cap;
         internal DateTime Start;
     }
     private LearningCapture _learningCapture=new();
@@ -212,8 +217,12 @@ public sealed partial class GameMetricsOverlayService
             _liveLearningDisplay=new(_gameKey,output,Environment.TickCount64);
             string installation=GameLearning.Installation(file);
             var active=GameSessionOptimizer.Last;
-            var policy=active!=null && active.Pid==target.Pid && active.ImageStartUtc==target.ProcessStart &&
-                active.Key==_gameKey && active.Settings!=null ? active.Settings : CinemaAndSystemService.ActiveGameRules(file,screen);
+            if(active?.Pid!=target.Pid || active.ImageStartUtc!=target.ProcessStart || active.Key!=_gameKey)
+                active=null;
+            var policy=active?.Settings ?? CinemaAndSystemService.ActiveGameRules(file,screen);
+            int? cap=active is {State:"foreground",ObservedCap:>0 and <=1000} &&
+                (DateTime.UtcNow-active.AtUtc).TotalSeconds is >=0 and <=5 ? active.ObservedCap : null;
+            state.Cap=state.Readings==0 || state.Cap==cap ? cap : null;
             if(output=="" || installation=="" || !policy.Valid()){state.Policy="Mixed";return;}
             state.Output=MergeReading(state.Output,output);
             state.Install=MergeReading(state.Install,installation);
@@ -262,7 +271,7 @@ public sealed partial class GameMetricsOverlayService
         session.GpuProfile=gpuProfile;
         if(!GameLearning.Known(policy) || !GameLearning.Known(gpuProfile))return false;
         if(session.DriverTuningKey=="Mixed")return false;
-        session.GameplayPolicyKey=GameLearning.Key(policy,session.UpscalerAndMods);
+        session.GameplayPolicyKey=GameLearning.Key(policy,session.UpscalerAndMods,session.ObservedCap);
         session.SettingsKey=GameLearning.Key(session.GameplayPolicyKey,gpuProfile,session.DriverTuningKey);
         return true;
     }
@@ -274,6 +283,7 @@ public sealed partial class GameMetricsOverlayService
         session.OutputKey=state.Output;
         session.RecordedGoal=state.Goal;
         session.EvidenceReadings=state.Readings;
+        session.ObservedCap=state.Cap;
         session.DriverTuningKey=state.TuningKey;
         session.DriverTuning=state.Tuning;
         session.DriverFanCurve=state.FanCurve;

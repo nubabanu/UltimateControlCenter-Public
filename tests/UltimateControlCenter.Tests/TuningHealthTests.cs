@@ -19,6 +19,47 @@ public sealed class TuningHealthTests : IDisposable
         TuningHealth.Inspect(Kit(),"Desk","Board",_root.FullName,isolated,true,key,rate);
 
     [Fact]
+    public async Task ForcedOverviewSupersedesBackgroundWorkAndTargetChangesRetireBoth()
+    {
+        var work=new PerformanceDriversService.OverviewWork();
+        var finish=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<object> Scan(bool force,long generation)
+        {
+            await finish.Task;
+            return (force,generation);
+        }
+        var warm=work.Start(false,Scan);
+        var forced=work.Start(true,Scan);
+        Assert.NotSame(warm,forced);
+        Assert.Same(forced,work.Start(true,Scan));
+        work.Invalidate();
+        var current=work.Start(true,Scan);
+        Assert.NotSame(forced,current);
+        finish.SetResult();
+        var (_,oldId)=((bool,long))await warm;
+        var (_,forcedId)=((bool,long))await forced;
+        Assert.False(work.IsCurrent(oldId));
+        Assert.False(work.IsCurrent(forcedId));
+        var (requested,id)=((bool,long))await current;
+        Assert.True(requested);
+        Assert.True(work.IsCurrent(id));
+    }
+
+    [Fact]
+    public void ReadOnlyInventoryRecoversTheSavedTargetWithoutWritingHistory()
+    {
+        var key=Read(Kit()).KitId;
+        Assert.True(Edit(key,6000).Ok);
+        var read=Read(Kit(5600,5600),isolated:true);
+        Assert.Equal(6000,read.ReferenceMt);
+        Assert.True(read.BelowReference);
+        Assert.Equal(4800,Read(Kit(),isolated:true).PriorBestMt);
+        var other=Kit();
+        other[0]=other[0] with {Serial="another"};
+        Assert.Null(Read(other,isolated:true).ReferenceMt);
+    }
+
+    [Fact]
     public void KitIdentityMatchesTheScriptAndNeverExposesSerialNumbers()
     {
         var modules=Kit();

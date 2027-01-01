@@ -57,6 +57,11 @@ public sealed class HardwareCompanionTests
         Assert.False(AcceptedSignature("occt",(true,"ocbase.com")));
         Assert.False(AcceptedSignature("cpuz",(true,"Intel Corporation")));
         Assert.False(AcceptedSignature("adrenalin",(false,"Advanced Micro Devices")));
+        Assert.True(AcceptedSignature("adrenalin",(true,"Advanced Micro Devices")));
+        Assert.True(AcceptedSignature("adrenalin",(true,"Advanced Micro Devices, Inc.")));
+        Assert.False(AcceptedSignature("adrenalin",(false,"Advanced Micro Devices, Inc.")));
+        Assert.False(AcceptedSignature("occt",(true,"Advanced Micro Devices, Inc.")));
+        Assert.False(AcceptedSignature("adrenalin",(true,"Advanced Micro Devices Test")));
         Assert.True(AcceptedSignature("trixx",(true,"Sapphire Technology Limited")));
         Assert.True(AcceptedSignature("occt",(true,"OCBASE")));
     }

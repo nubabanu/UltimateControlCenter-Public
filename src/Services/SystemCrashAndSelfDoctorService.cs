@@ -31,7 +31,7 @@ internal sealed record GraphicsRepairReceipt(bool Ok, string Message)
     internal static bool Completed(object? result) => result is GraphicsRepairReceipt receipt
         ? receipt.Ok : From(result).Ok;
 
-    internal static GraphicsRepairReceipt From(object? result, bool shaderCleanup = false)
+    internal static GraphicsRepairReceipt From(object? result, bool shaderCleanup = false, bool titleConfirmed = false)
     {
         var json = JsonSerializer.SerializeToElement(result, UccJson.Web);
         if (json.ValueKind != JsonValueKind.Object)
@@ -52,7 +52,7 @@ internal sealed record GraphicsRepairReceipt(bool Ok, string Message)
                 || !skipped.TryGetInt32(out int inUse) || inUse < 0)
                 return new(false, "Shader cleanup did not report valid file counts.");
             if (inUse > 0) return new(false, $"Shader cleanup incomplete. {count} files deleted, {inUse} skipped.");
-            if (count == 0) return new(false, "No shader cache files were removed.");
+            if (count == 0) return new(titleConfirmed, "No shader cache files were removed.");
             return new(true, message.Length == 0 ? $"Removed {count} shader cache files." : message);
         }
         return new(true, message.Length == 0 ? "Operation completed." : message);
@@ -1890,12 +1890,12 @@ public sealed class SystemCrashAndSelfDoctorService
         catch { }
     }
 
-    private GraphicsRepairReceipt ClearShaders(out object detail)
+    private GraphicsRepairReceipt ClearShaders(out object detail, bool titleConfirmed=false)
     {
         try
         {
             detail = _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }, UccJson.Web));
-            return GraphicsRepairReceipt.From(detail, shaderCleanup: true);
+            return GraphicsRepairReceipt.From(detail, shaderCleanup: true, titleConfirmed: titleConfirmed);
         }
         catch (Exception ex)
         {
@@ -3285,20 +3285,23 @@ public sealed class SystemCrashAndSelfDoctorService
         return new { ok = result.Ok, exeName = label, changes, message = result.Message };
     }
 
-    private GraphicsRepairReceipt FinishGraphicsStabilizer(string title, List<string> changes, string feature, string action)
+    private GraphicsRepairReceipt FinishGraphicsStabilizer(string title, List<string> changes, string feature, string action,
+        bool priorVerified=false)
     {
-        bool titleChanged = changes.Count > 0;
-        var shaders = PcProfileManager.PortableIsolatedMode ? null : ClearShaders(out _);
-        if (shaders?.Ok == true) changes.Add(shaders.Message);
+        bool titleConfirmed = changes.Count > 0 || priorVerified;
+        var shaders = PcProfileManager.PortableIsolatedMode ? null : ClearShaders(out _,titleConfirmed);
+        if (shaders?.Ok == true && changes.Count>0) changes.Add(shaders.Message);
         if (changes.Count > 0)
         {
             UnifiedChangeLedger.RecordChange(feature, title, "Previous settings not captured", string.Join("; ", changes));
             FlightRecorder.RecordEvent("DoctorRepair", action, $"{title}: {string.Join("; ", changes)}");
         }
-        string message = changes.Count == 0 ? $"No changes confirmed for {title}." : $"{title}: {string.Join(" • ", changes)}";
+        string message = changes.Count>0 ? $"{title}: {string.Join(" • ", changes)}" :
+            priorVerified ? $"Verified the earlier configuration repair for {title}." : $"No game-specific changes confirmed for {title}.";
         if (shaders == null) return new(false, $"{message} Driver shader cleanup skipped in isolated mode.");
         if (!shaders.Ok) return new(false, $"{message} {shaders.Message}");
-        if (!titleChanged) return new(false, $"{message} No game-specific change could be confirmed.");
+        if (changes.Count==0) message+=$" {shaders.Message}";
+        if (!titleConfirmed) return new(false, message);
         return new(true, message);
     }
 
@@ -3457,9 +3460,9 @@ public sealed class SystemCrashAndSelfDoctorService
             title,
             gameRoot,
             configDir,
-            includeLocalAppData: !PcProfileManager.PortableIsolatedMode);
+            includeLocalAppData: !PcProfileManager.PortableIsolatedMode, out bool priorVerified);
 
-        var result = FinishGraphicsStabilizer(title, changes, "UE4/DX12 Crash Stabilizer", "StabilizeUeDx12Game");
+        var result = FinishGraphicsStabilizer(title, changes, "UE4/DX12 Crash Stabilizer", "StabilizeUeDx12Game", priorVerified);
         return new { ok = result.Ok, gameTitle = title, changes, message = result.Message };
     }
 
@@ -3467,8 +3470,13 @@ public sealed class SystemCrashAndSelfDoctorService
         string title,
         string? gameRoot,
         string? configDir,
-        bool includeLocalAppData)
+        bool includeLocalAppData) =>
+        StabilizeUnrealDx12GameFilesCore(title,gameRoot,configDir,includeLocalAppData,out _);
+
+    internal static List<string> StabilizeUnrealDx12GameFilesCore(
+        string title,string? gameRoot,string? configDir,bool includeLocalAppData,out bool priorVerified)
     {
+        priorVerified=false;
         var changes = new List<string>();
 
         var candidateCfgDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3518,6 +3526,20 @@ public sealed class SystemCrashAndSelfDoctorService
         }
         catch { }
 
+        string RepairSettings(string input)
+        {
+            string next = Regex.Replace(input, @"(?m)^FullscreenMode=0\s*$", "FullscreenMode=1");
+            next = Regex.Replace(next, @"(?m)^LastConfirmedFullscreenMode=0\s*$", "LastConfirmedFullscreenMode=1");
+            next = Regex.Replace(next, @"(?m)^PreferredFullscreenMode=0\s*$", "PreferredFullscreenMode=1");
+            return Regex.Replace(next, @"(?m)^FrameRateLimit=0(?:\.0+)?\s*$", $"FrameRateLimit={safeCap}.000000");
+        }
+        static string RepairPool(string input) =>
+            Regex.Replace(input, @"(?m)^r\.Streaming\.PoolSize=([5-9]\d{3}|\d{5,})\s*$", "r.Streaming.PoolSize=4096");
+        static bool MatchesRepair(string backup,string current,Func<string,string> repair)
+        {
+            string original=File.ReadAllText(backup);
+            return original!=current && repair(original)==current;
+        }
         foreach (var cdir in candidateCfgDirs)
         {
             try
@@ -3528,16 +3550,13 @@ public sealed class SystemCrashAndSelfDoctorService
                     string bak = gus + ".ucc_crash_fix_bak";
                     if (!File.Exists(bak)) File.Copy(gus, bak, overwrite: false);
                     string raw = File.ReadAllText(gus);
-                    string next = raw;
-                    next = Regex.Replace(next, @"(?m)^FullscreenMode=0\s*$", "FullscreenMode=1");
-                    next = Regex.Replace(next, @"(?m)^LastConfirmedFullscreenMode=0\s*$", "LastConfirmedFullscreenMode=1");
-                    next = Regex.Replace(next, @"(?m)^PreferredFullscreenMode=0\s*$", "PreferredFullscreenMode=1");
-                    next = Regex.Replace(next, @"(?m)^FrameRateLimit=0(?:\.0+)?\s*$", $"FrameRateLimit={safeCap}.000000");
+                    string next = RepairSettings(raw);
                     if (next != raw)
                     {
                         File.WriteAllText(gus, next, new UTF8Encoding(false));
                         changes.Add($"Borderless Fullscreen + {safeCap} FPS startup cap in {Path.GetFileName(cdir)}/GameUserSettings.ini");
                     }
+                    else priorVerified |= MatchesRepair(bak,raw,RepairSettings);
                 }
 
                 string eng = Path.Combine(cdir, "Engine.ini");
@@ -3546,12 +3565,13 @@ public sealed class SystemCrashAndSelfDoctorService
                     string bak = eng + ".ucc_crash_fix_bak";
                     if (!File.Exists(bak)) File.Copy(eng, bak, overwrite: false);
                     string raw = File.ReadAllText(eng);
-                    string next = Regex.Replace(raw, @"(?m)^r\.Streaming\.PoolSize=([5-9]\d{3}|\d{5,})\s*$", "r.Streaming.PoolSize=4096");
+                    string next = RepairPool(raw);
                     if (next != raw)
                     {
                         File.WriteAllText(eng, next, new UTF8Encoding(false));
                         changes.Add("Right-sized r.Streaming.PoolSize=4096 MB (prevents startup D3D12 CreateCommittedResource exhaustion)");
                     }
+                    else priorVerified |= MatchesRepair(bak,raw,RepairPool);
                 }
 
                 string? savedParent = Directory.GetParent(cdir)?.Parent?.FullName;

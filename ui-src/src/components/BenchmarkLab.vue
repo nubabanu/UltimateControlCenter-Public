@@ -141,7 +141,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);});
           <p>{{run.driverTuning||tr('Driver tuning unverified')}} · {{run.driverFanCurve}} · {{tr('UCC preference')}} {{run.uccGpuPreset||'—'}}</p>
           <p>GPU {{shown(run.metrics.peakGpuTemp)}} °C · {{tr('Hotspot')}} {{shown(run.metrics.peakGpuHotSpot)}} °C · VRAM {{shown(run.metrics.peakGpuMemTemp)}} °C · {{tr('GPU power')}} {{shown(run.metrics.avgGpuPower)}} W</p>
           <p>{{tr('Fan at peak GPU temperature')}} · {{run.metrics.fanRpmAtPeakEdge??'—'}} RPM · {{run.metrics.fanPctAtPeakEdge??'—'}}% · {{tr('Peak fan')}} {{run.metrics.peakFanRpm??'—'}} RPM</p>
-          <p>{{run.outputMode}} · {{run.windowSize}} · {{run.captureBackend}} · {{run.metrics.sampleSeconds}} s</p>
+          <p>{{run.outputMode}} · {{run.windowSize}} · {{run.captureBackend}} · {{run.metrics.sampleSeconds}} s · RTSS {{run.observedCap ? run.observedCap+' FPS' : tr('Unknown')}}</p>
           <div class="line"><span v-for="q in ['50','90','95','99','999']" :key="q">P{{q==='999'?'99.9':q}} {{shown(run.metrics['p'+q+'Ms'])}} ms</span></div>
           <p v-if="run.metrics.stutterEvents?.length">{{tr(run.metrics.eventScope)}}</p>
           <div class="line"><span v-for="(e,i) in run.metrics.stutterEvents" :key="i">{{e.atSeconds}} s · {{e.ms}} ms</span></div>

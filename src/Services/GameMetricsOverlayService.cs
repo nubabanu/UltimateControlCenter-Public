@@ -70,6 +70,7 @@ public sealed class GamePerfSession
     public string DriverTuning {get;set;} = "";
     public string DriverFanCurve {get;set;} = "";
     public string GameplayPolicyKey {get;set;} = "";
+    public int? ObservedCap {get;set;}
     public string ReviewLabel {get;set;} = "";
     public string InstallKey {get;set;} = "";
     public string OutputKey {get;set;} = "";
@@ -384,8 +385,9 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         catch(Exception ex) when(ex is InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) {}
     }
     internal static bool BenchmarkRecorderAvailable(string file,bool rtss,bool fallback,
-        Func<string,bool?> readHook,Func<bool> presentMonReady) =>
-        rtss && readHook(Path.GetFileName(file))!=false || fallback && presentMonReady();
+        Func<string,bool?> readHook,Func<bool> presentMonReady,Func<string,string,bool> recognizes) =>
+        rtss && readHook(Path.GetFileName(file))!=false ||
+        fallback && recognizes(file,Path.GetFileName(file)) && presentMonReady();
 
     internal bool CanRecordBenchmark(string file)
     {
@@ -398,7 +400,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         }
         return BenchmarkRecorderAvailable(file,rtss,fallback,ReadRtssProfileHookEnabled,
             () => !_headless && DateTime.UtcNow>=_presentMonBackoffUntilUtc &&
-                File.Exists(ResolvePresentMonExe(recheckMissing:true)));
+                File.Exists(ResolvePresentMonExe(recheckMissing:true)),IsExecutableInsideInstalledGameVault);
     }
 
     internal bool BenchmarkRecording { get { lock(_lock)return _cfg.AutoRecordGames; } }

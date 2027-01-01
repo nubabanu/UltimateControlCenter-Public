@@ -77,7 +77,8 @@ public sealed record VoiceCommandResult(
     string Route,      // deterministic | ai_copilot | fallback
     string ActionTaken,
     string ReplyText,
-    bool SpokeAloud
+    bool SpokeAloud,
+    string? ServiceDetail = null
 );
 
 #endregion
@@ -644,6 +645,12 @@ public sealed class MobileRemoteAndVoiceAlertsService
     // =========================================================================
     // 2. HANDS-FREE COUCH VOICE COPILOT (TR/DE/EN DETERMINISTIC + AI + MULTILINGUAL TTS)
     // =========================================================================
+    internal static (bool Ok,string Reply,string Detail) VoiceReceipt(object? response,string accepted,string denied)
+    {
+        var result=OccasionsAndEncyclopediaService.StepReceipt(response,accepted,denied);
+        return (result.Ok,result.Ok?accepted:denied,result.Message);
+    }
+
     public async Task<VoiceCommandResult> ExecuteVoiceCommandAsync(string transcript, bool? speakReply = null, CancellationToken ct = default)
     {
         MobileRemoteAndVoiceConfig cfg;
@@ -655,6 +662,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
         bool shouldSpeak = (speakReply ?? cfg.SpeakReplies) && cfg.TtsMode is not ("toast_only" or "silent") && cfg.TtsVolumePct > 0;
         string low = raw.ToLowerInvariant();
         string detectedLang = DetectTextLanguage(raw, cfg.VoiceLanguage);
+        string? detail = null;
         string actionTaken = "";
         string reply = "";
         string route = "deterministic";
@@ -665,7 +673,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
         async Task ChangeGpuAsync(string mode)
         {
             var result = _hwTv == null ? null : await _hwTv.SetGpuProfileAsync(mode);
-            (ok, reply) = OccasionsAndEncyclopediaService.StepReceipt(result,
+            (ok, reply, detail) = VoiceReceipt(result,
                 L("GPU preference saved.", "GPU tercihi kaydedildi.", "GPU-Einstellung gespeichert."),
                 L("GPU change unconfirmed.", "GPU değişikliği doğrulanamadı.", "GPU-Änderung nicht bestätigt."));
             actionTaken = ok ? "gpu:" + mode : "none";
@@ -674,7 +682,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
         async Task RunSceneAsync(string id, string confirmation)
         {
             var result = _occasions == null ? null : await _occasions.ExecuteOccasionAsync(id);
-            (ok, reply) = OccasionsAndEncyclopediaService.StepReceipt(result, confirmation,
+            (ok, reply, detail) = VoiceReceipt(result, confirmation,
                 L("Scene unconfirmed.", "Sahne doğrulanamadı.", "Szene nicht bestätigt."));
             actionTaken = ok ? "scene:" + id : "none";
         }
@@ -812,7 +820,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
             spoke = await SpeakTextMultilingualAsync(reply, detectedLang);
         }
 
-        var result = new VoiceCommandResult(ok, raw, route, actionTaken, reply, spoke);
+        var result = new VoiceCommandResult(ok, raw, route, actionTaken, reply, spoke, detail);
         _voiceHistory.Enqueue(result);
         while (_voiceHistory.Count > 25) _voiceHistory.TryDequeue(out _);
         _runner.Log("Voice Copilot", $"[{route}] \"{raw}\" -> {actionTaken}");

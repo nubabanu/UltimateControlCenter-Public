@@ -75,7 +75,8 @@ internal static class HardwareCompanions
 
     internal static bool AcceptedSignature(string id,(bool IsValidSignature,string SignerSubject) signature)=>
         ExpectedSigner(id) is string publisher && signature.IsValidSignature &&
-        string.Equals(signature.SignerSubject,publisher,StringComparison.OrdinalIgnoreCase);
+        (string.Equals(signature.SignerSubject,publisher,StringComparison.OrdinalIgnoreCase) ||
+         id=="adrenalin" && string.Equals(signature.SignerSubject,"Advanced Micro Devices, Inc.",StringComparison.OrdinalIgnoreCase));
 
     // OPEN requests carry an opaque choice. Both the resolved file and its contents have
     // to match the version the user inspected. No caller-supplied path or arguments.

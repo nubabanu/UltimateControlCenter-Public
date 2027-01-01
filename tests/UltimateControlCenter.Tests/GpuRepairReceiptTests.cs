@@ -5,6 +5,32 @@ namespace UltimateControlCenter.Tests;
 
 public sealed class GpuRepairReceiptTests
 {
+    [Fact]
+    public void ShaderRetryRequiresTheExactEarlierRepairAndValidCounts()
+    {
+        var root=Directory.CreateTempSubdirectory("ucc-retry-");
+        try
+        {
+            var dir=root.CreateSubdirectory("Saved/Config/Windows").FullName;
+            string file=Path.Combine(dir,"GameUserSettings.ini");
+            File.WriteAllText(file,"FullscreenMode=0\nFrameRateLimit=0\n");
+            List<string> Repair(out bool prior) =>
+                SystemCrashAndSelfDoctorService.StabilizeUnrealDx12GameFilesCore("Test",null,dir,false,out prior);
+            Assert.NotEmpty(Repair(out bool original));
+            Assert.False(original);
+            Assert.False(GraphicsRepairReceipt.From(new {ok=true,deleted=1,skipped=1},true,true).Ok);
+            Assert.Empty(Repair(out bool verified));
+            Assert.True(verified);
+            Assert.True(GraphicsRepairReceipt.From(new {ok=true,deleted=0,skipped=0},true,verified).Ok);
+            Assert.False(GraphicsRepairReceipt.From(new {ok=true,deleted=-1,skipped=0},true,verified).Ok);
+            File.AppendAllText(file,"UserSetting=1\n");
+            Assert.Empty(Repair(out bool changed));
+            Assert.False(changed);
+            Assert.False(GraphicsRepairReceipt.From(new {ok=true,deleted=0,skipped=0},true,changed).Ok);
+        }
+        finally {root.Delete(true);}
+    }
+
     private static ChangeLedgerEntry Change(string before = "Stock", string after = "Tuned") =>
         new() { Id = "profile-change", Feature = "GPU Profile", BeforeValue = before, AfterValue = after };
 

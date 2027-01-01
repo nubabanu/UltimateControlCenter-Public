@@ -1364,13 +1364,17 @@ public sealed class GamesCoopAndOverlaysService
         return SteamOptionsClear(Path.Combine(HydraAndSteamService.SteamRoot,"userdata",user,"config","localconfig.vdf"),appId);
     }
 
+    internal static bool HasBenchmarkHooks(GameOverrideRecord? saved,string? global) =>
+        !string.IsNullOrWhiteSpace(saved?.PreLaunchScript) || !string.IsNullOrWhiteSpace(global);
+
     internal bool BenchmarkOverridden(JsonObject game)
     {
         if(game["source"]?.ToString()!="PC" || GameDisplayLaunch.CatalogRestriction(game)!=null ||
             game["online"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true ||
             GameSessionOptimizer.SharedConflict(game))return true;
         var saved=_playniteParity?.FindOverride(game["id"]?.ToString()??"",game["playniteId"]?.ToString()??"",game["steamAppId"]?.ToString()??"");
-        return ExplicitLaunchSettings(saved,game["launchArgs"]?.ToString()??"",game["workingDir"]?.ToString()??"");
+        return HasBenchmarkHooks(saved,_playniteParity?.GetSettings().GlobalPreLaunchScript) ||
+            ExplicitLaunchSettings(saved,game["launchArgs"]?.ToString()??"",game["workingDir"]?.ToString()??"");
     }
 
     internal GameDisplayRecipe PreviewDisplay(JsonObject game,AvScreen screen,AvProfile profile)

@@ -35,7 +35,7 @@ public sealed class GameLearningTests
         string file=Path.Combine("System","UT2004.exe");
         bool ready=GameMetricsOverlayService.BenchmarkRecorderAvailable(file,connected,fallback,
             name=>{Assert.Equal("UT2004.exe",name);return hook;},
-            ()=>{Assert.True(fallback);return presentMon;});
+            ()=>{Assert.True(fallback);return presentMon;},(path,name)=>path==file && name=="UT2004.exe");
         Assert.Equal(expected,ready);
     }
 
@@ -105,6 +105,17 @@ public sealed class GameLearningTests
     private static string Status(params GamePerfSession[] rows) => View(rows).GetProperty("status").GetString()!;
 
     [Fact]
+    public void AutomaticBenchmarksNeedAForegroundMatchForPresentMonAndMustRespectHooks()
+    {
+        const string file=@"D:\UT2004\System\UT2004.exe";
+        Assert.False(GameMetricsOverlayService.BenchmarkRecorderAvailable(file,false,true,_=>null,()=>true,(_,_)=>false));
+        Assert.True(GameMetricsOverlayService.BenchmarkRecorderAvailable(file,true,true,_=>true,()=>false,(_,_)=>false));
+        Assert.True(GamesCoopAndOverlaysService.HasBenchmarkHooks(new(){PreLaunchScript="prepare"},""));
+        Assert.True(GamesCoopAndOverlaysService.HasBenchmarkHooks(null,"prepare"));
+        Assert.False(GamesCoopAndOverlaysService.HasBenchmarkHooks(new()," "));
+    }
+
+    [Fact]
     public void TuningRequiresTwoRepeatsAndMatchingGameplayWithoutThermalWarnings()
     {
         var runs = new[] { Run("B",true),Run("A"),Run("B",true),Run("A") };
@@ -112,6 +123,7 @@ public sealed class GameLearningTests
         {
             run.RecordedGoal="balanced";
             run.GameplayPolicyKey="unchanged";
+            run.ObservedCap=120;
             run.DriverTuningKey=run.ReviewLabel;
             run.DriverTuning="Tuning "+run.ReviewLabel;
             run.PeakGpuTemp=69;
@@ -120,6 +132,11 @@ public sealed class GameLearningTests
         Assert.Equal("comparison",Status(runs[..2]));
         Assert.Equal("suggestion",Status(runs));
         Assert.Equal("B",View(runs).GetProperty("preferredTuning").GetProperty("label").GetString());
+        runs[3].ObservedCap=null;
+        Assert.Equal("incompatible",Status(runs));
+        runs[3].ObservedCap=60;
+        Assert.Equal("incompatible",Status(runs));
+        runs[3].ObservedCap=120;
         runs[0].GameplayPolicyKey="different";
         Assert.Equal("incompatible",Status(runs));
         runs[0].GameplayPolicyKey="unchanged";
@@ -129,6 +146,16 @@ public sealed class GameLearningTests
         Assert.Equal("blocked",Status([..runs,hot]));
         runs[0].DriverTuningKey="unavailable";
         Assert.Equal("incompatible",Status(runs));
+    }
+
+    [Fact]
+    public void RecordedFrameLimitIsPartOfTheGamePolicy()
+    {
+        var a=new GamePerfSession{ObservedCap=60};
+        var b=new GamePerfSession{ObservedCap=120};
+        Assert.True(GameMetricsOverlayService.StampCaptureEvidence(a,"policy","Stock",22,2.2));
+        Assert.True(GameMetricsOverlayService.StampCaptureEvidence(b,"policy","Stock",22,2.2));
+        Assert.NotEqual(a.GameplayPolicyKey,b.GameplayPolicyKey);
     }
 
     [Fact]
@@ -422,5 +449,9 @@ public sealed class GameLearningTests
         HardwareTierProfile hw=new("GPU","AMD",16,true,"High","auto","High","CPU",12,1920,1080,144,144,138,460,false);
         Assert.NotEqual(GameLearning.Hardware(hw,[new("GPU","1",0)]),GameLearning.Hardware(hw,[new("GPU","2",0)]));
         Assert.Empty(GameLearning.Hardware(hw,[new("GPU","1",43)]));
+        Assert.Empty(GameLearning.Hardware(hw,[new("Disabled","",22)]));
+        Assert.Equal(GameLearning.Hardware(hw,[new("GPU","1",0)]),
+            GameLearning.Hardware(hw,[new("Disabled","",22),new("GPU","1",0)]));
+        Assert.Empty(GameLearning.Hardware(hw,[new("GPU","1",0),new("Broken","1",43)]));
     }
 }

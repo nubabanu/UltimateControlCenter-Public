@@ -39,6 +39,7 @@ function fromDisk(kind) {
     outcome.value=data?.result||'uncertain';
   }
 }
+fromDisk('occt');
 watch(board,()=>fromDisk('trixx'));
 function make(kind) {
   return resultRecord({at:Date.now(),kind,model:model(kind),fans:fans.value,
@@ -67,7 +68,6 @@ async function scan(){
     snapshot.value=data;
     fallback.value=overlay?.config?.presentMonFallback??null;
     if(!boards.value.some(b=>b.model===board.value))board.value=boards.value.length===1?boards.value[0].model:'';
-    fromDisk('occt');
     for(const i of data.tools)if(selected.value[i.id]&&!binary(i))delete selected.value[i.id];
   }catch{if(!controller.signal.aborted){failed.value=true;snapshot.value=null;}}
   finally{busy.value=false;abort=null;}

@@ -491,7 +491,7 @@ function fixSafetyBadge(safety) {
 function fixHistoryBadge(st) {
   if (st === 'improved') return 'badge-emerald';
   if (st === 'regressed') return 'badge-rose';
-  if (st === 'pending_verify') return 'badge-amber';
+  if (st === 'pending_verify' || st === 'partial') return 'badge-amber';
   if (st === 'reverted') return 'badge-cyan';
   return 'badge-cyan';
 }
@@ -500,6 +500,7 @@ function fixHistoryLabel(st) {
   if (st === 'improved') return 'IMPROVED';
   if (st === 'regressed') return 'REGRESSED';
   if (st === 'pending_verify') return 'PENDING VERIFY';
+  if (st === 'partial') return 'PARTIAL';
   if (st === 'reverted') return 'REVERTED';
   if (st === 'neutral') return 'NEUTRAL';
   return 'APPLIED';
@@ -1001,11 +1002,14 @@ async function toggleStartupItem(item, enable) {
   }
 }
 
+let overviewGeneration=0;
 async function loadOverview(force = false) {
+  const generation=++overviewGeneration;
   if (force) refreshing.value = true;
   else loading.value = true;
   try {
     const r = await api(`/api/perf/overview${force ? '?refresh=1' : ''}`);
+    if(generation!==overviewGeneration)return;
     if (r?.ok) {
       data.value = r;
       store.perfBadgeCount = (r.drivers?.problemCount || 0) + (r.drivers?.outdatedCount || 0);
@@ -1013,10 +1017,12 @@ async function loadOverview(force = false) {
       notify(r?.message || 'Failed to scan drivers and performance state.', true);
     }
   } catch (err) {
-    notify(`Perf & Drivers scan error: ${err?.message || err}`, true);
+    if(generation===overviewGeneration)notify(`Perf & Drivers scan error: ${err?.message || err}`, true);
   } finally {
-    loading.value = false;
-    refreshing.value = false;
+    if(generation===overviewGeneration){
+      loading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
@@ -1040,7 +1046,21 @@ async function runOpt(action, payload = {}, label = '') {
 }
 
 async function setGpuProfile(mode) {
-  if(mode!=='Stock'&&tuningHealth.value?.blocked){notify(tuningHealth.value.blocked,true);return;}
+  if(busyAction.value)return;
+  if(mode!=='Stock'){
+    busyAction.value = 'gpu-'+mode;
+    try {
+      const current=await api('/api/experience',{kind:'game',action:'tuning-health'});
+      if(!current?.ok || current.blocked){
+        notify(current?.blocked || current?.message || 'PC readings unavailable.',true);
+        return;
+      }
+      tuningHealth.value=current;
+    } catch (err) {
+      notify(err?.message || 'PC readings unavailable.',true);
+      return;
+    } finally {busyAction.value='';}
+  }
   if(!await askConfirm({title:'GPU preference · '+mode,message:'Current driver limits · '+(tuningHealth.value?.tuning?.profile||'unverified')+'\nReview the saved preset and save any custom settings in your GPU utility before applying. This can change clocks, cooling and power. Continue?'}))return;
   busyAction.value = `gpu-${mode}`;
   try {

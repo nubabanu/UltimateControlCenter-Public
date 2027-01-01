@@ -46,8 +46,8 @@ public sealed class PerfJobStatus
 
 public sealed class PerformanceDriversService
 {
-    // Schema 3 supersedes the cached Anti-Lag and Reflex guidance from v11.0.0.
-    private const int OverviewSchema = 4;
+    // Schema 5 rechecks local kit comparisons before serving a detailed overview.
+    private const int OverviewSchema = 5;
     private readonly ProcessRunner _runner;
     private readonly HardwareAndTvService _hwTv;
     private readonly string _backupPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "perf-optimizer-backup.json");
@@ -67,6 +67,7 @@ public sealed class PerformanceDriversService
     {
         lock (_lock)
         {
+            _overviewWork.Invalidate();
             _cachedOverview = null;
             _cacheUtc = DateTime.MinValue;
             _wuCacheUtc = DateTime.MinValue;
@@ -177,7 +178,23 @@ if ($dgpu) {
 
     private DateTime _cacheUtc = DateTime.MinValue;
     private object? _cachedOverview;
-    private Task<object>? _inflightOverview;
+    // Called under _lock. A newer request owns the cache even when an older scan finishes last.
+    internal sealed class OverviewWork
+    {
+        private Task<object>? _running;
+        private bool _forced;
+        private long _generation;
+        internal void Invalidate() { _generation++; _running=null; }
+        internal bool IsCurrent(long generation) => generation==_generation;
+        internal Task<object> Start(bool force,Func<bool,long,Task<object>> scan)
+        {
+            if (_running is {IsCompleted:false} && (!force || _forced)) return _running;
+            _forced=force;
+            long generation=++_generation;
+            return _running=Task.Run(()=>scan(force,generation));
+        }
+    }
+    private readonly OverviewWork _overviewWork=new();
     private DateTime _wuCacheUtc = DateTime.MinValue;
     private object? _cachedWuUpdates;
     private readonly Lock _lock = new();
@@ -216,7 +233,8 @@ if ($dgpu) {
                     && svEl.TryGetInt32(out int schema) && schema == OverviewSchema)
                 {
                     _cachedOverview = pre;
-                    _cacheUtc = File.GetLastWriteTimeUtc(_overviewCachePath);
+                    // The disk snapshot omits per-kit comparisons. Recheck the installed kit on startup.
+                    _cacheUtc = DateTime.MinValue;
                 }
             }
         }
@@ -1779,19 +1797,16 @@ if ($dgpu) {
     {
         lock (_lock)
         {
-            if (!forceRefresh && _cachedOverview != null)
+            if (!forceRefresh && _cachedOverview != null && _cacheUtc!=DateTime.MinValue)
             {
                 // Stale-while-revalidate: return cached overview in <1ms, refresh silently after 15 min
-                if ((DateTime.UtcNow - _cacheUtc).TotalMinutes >= 15 && (_inflightOverview == null || _inflightOverview.IsCompleted))
+                if ((DateTime.UtcNow - _cacheUtc).TotalMinutes >= 15)
                 {
-                    _inflightOverview = Task.Run(RunOverviewCoreAsync);
+                    _ = _overviewWork.Start(false,RunOverviewCoreAsync);
                 }
                 return Task.FromResult(_cachedOverview);
             }
-            if (_inflightOverview != null && !_inflightOverview.IsCompleted)
-                return _inflightOverview;
-            _inflightOverview = Task.Run(() => RunOverviewCoreAsync(compareRam: forceRefresh));
-            return _inflightOverview;
+            return _overviewWork.Start(forceRefresh,RunOverviewCoreAsync);
         }
     }
 
@@ -1807,8 +1822,8 @@ if ($dgpu) {
         {
             if (_cachedOverview != null)
                 return _cachedOverview;
-            if (!PcProfileManager.PortableIsolatedMode && (_inflightOverview == null || _inflightOverview.IsCompleted))
-                _inflightOverview = Task.Run(RunOverviewCoreAsync);
+            if (!PcProfileManager.PortableIsolatedMode)
+                _ = _overviewWork.Start(false,RunOverviewCoreAsync);
         }
 
         string cpuName = "Processor";
@@ -1911,9 +1926,7 @@ if ($dgpu) {
         return count;
     }
 
-    private Task<object> RunOverviewCoreAsync() => RunOverviewCoreAsync(compareRam: false);
-
-    private async Task<object> RunOverviewCoreAsync(bool compareRam)
+    private async Task<object> RunOverviewCoreAsync(bool compareRam,long generation)
     {
 
         var (ppGuid, ppName) = GetActivePowerPlan();
@@ -1935,7 +1948,7 @@ $drvs = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -an
   Select-Object DeviceClass, DeviceName, Manufacturer, DriverVersion, DeviceID, HardWareID, @{n='DriverDate';e={ if($_.DriverDate){ $_.DriverDate.ToString('yyyy-MM-dd') } else { '' } }}, @{n='DriverYear';e={ if($_.DriverDate){ [int]$_.DriverDate.Year } else { 0 } }}
 $prob = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } |
   Select-Object Name, PNPClass, Manufacturer, DeviceID, ConfigManagerErrorCode
-$ram = Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber
+$ram = Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber, DeviceLocator, SerialNumber, SMBIOSMemoryType
 $whea = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=(Get-Date).AddDays(-14) } -MaxEvents 15 |
   Select-Object @{n='time';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm')}}, Id, @{n='msg';e={ ($_.Message -replace '\s+',' ').Trim().Substring(0, [Math]::Min(180, ($_.Message -replace '\s+',' ').Trim().Length)) }}
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
@@ -1982,7 +1995,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         var problemDevices = new List<object>();
         var disabledDevices = new List<object>();
         var ramModules = new List<object>();
-        var configuredRates = new List<int?>();
+        var kit = new List<TuningHealth.Module>();
         var wheaEvents = new List<object>();
         var categorySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string cpuName = "";
@@ -2159,9 +2172,11 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                             int spd = el.TryGetProperty("Speed", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : 0;
                             int? cfgSpd = el.TryGetProperty("ConfiguredClockSpeed", out var csEl) && csEl.ValueKind == JsonValueKind.Number
                                 && csEl.TryGetInt32(out int rate) && rate is > 0 and < 65535 ? rate : null;
-                            configuredRates.Add(cfgSpd);
                             string mfg = el.TryGetProperty("Manufacturer", out var mEl) ? (mEl.GetString() ?? "").Trim() : "";
                             string part = el.TryGetProperty("PartNumber", out var pEl) ? (pEl.GetString() ?? "").Trim() : "";
+                            string Field(string name) => el.TryGetProperty(name,out var field) ? field.ToString().Trim() : "";
+                            kit.Add(new(Field("DeviceLocator"),mfg,part,Field("SerialNumber"),Field("Capacity"),
+                                Field("SMBIOSMemoryType"),cfgSpd??0));
                             ramModules.Add(new
                             {
                                 gb = Math.Round(cap / (1024.0 * 1024 * 1024), 1),
@@ -2187,6 +2202,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         }
         catch (Exception ex)
         {
+            kit.Clear();
             _runner.Log("Perf & Drivers", $"Hardware probe warning: {ex.Message}");
         }
 
@@ -2203,11 +2219,9 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                 ? BuildRebarBiosGuidance(boardMfg, gpuBarMb)
                 : "Requires Above 4G Decoding = Enabled + CSM = Disabled + ReBAR = Auto/Enabled in BIOS.";
 
-        // A prewarm already has the module readings. Keep the extra health probe off startup.
-        var memory = (compareRam ? TuningHealth.Read() : TuningHealth.Peek()) ?? new TuningHealth.Snapshot
-        {
-            CurrentMt = configuredRates.Count > 0 && configuredRates.All(x => x.HasValue) ? configuredRates.Min() : null
-        };
+        // Use the existing inventory for a read-only comparison. Keep module serials out of the payload.
+        var memory = compareRam ? TuningHealth.Read() :
+            TuningHealth.Inspect(kit.ToArray(),Environment.MachineName,boardProduct,ProcessRunner.GameToolsDir,isolated:true);
         string memoryStatus = memory.CurrentMt == null || memory.ReferenceMt == null ? "info" : memory.BelowReference ? "warn" : "ok";
         var biosChecklist = new[]
         {
@@ -2321,19 +2335,24 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
 
         lock (_lock)
         {
+            if (!_overviewWork.IsCurrent(generation)) return payload;
             _cachedOverview = payload;
             _cacheUtc = DateTime.UtcNow;
         }
         // A comparison applies only to this PC and the currently observed kit.
         if (memory.ReferenceMt.HasValue) return payload;
+        string tmp = _overviewCachePath + $".{Guid.NewGuid():N}.tmp";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_overviewCachePath)!);
-            string tmp = _overviewCachePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(payload), new UTF8Encoding(false));
-            File.Move(tmp, _overviewCachePath, overwrite: true);
+            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(payload), new UTF8Encoding(false));
+            lock (_lock)
+            {
+                if (_overviewWork.IsCurrent(generation)) File.Move(tmp, _overviewCachePath, overwrite: true);
+            }
         }
-        catch { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        finally { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
         return payload;
     }
 

@@ -7,12 +7,10 @@ import { useViewPref } from '../utils/viewPrefs';
 
 const HardwareCompanions = defineAsyncComponent(() => import('../components/HardwareCompanions.vue'));
 const firmwarePanel=ref(null), healthPanel=ref(null);
+const pendingPanel=ref('');
 function jumpFromHardware(name) {
-  if(name==='overlays'){section.value='hardware';return;}
-  const target=(name==='firmware'?firmwarePanel:healthPanel).value?.$el;
-  if(!target)return;
-  if(name==='firmware')target.open=true;
-  target.scrollIntoView({block:'start'});
+  pendingPanel.value=name==='overlays'?'':name;
+  section.value=name==='overlays'?'hardware':'live';
 }
 const LiveResources = defineAsyncComponent(() => import('../components/LiveResources.vue'));
 const TuningHealthPanel = defineAsyncComponent(() => import('../components/TuningHealthPanel.vue'));
@@ -25,18 +23,21 @@ const SteamParityModal = defineAsyncComponent(() => import('../components/SteamP
 // Preserve each user's last performance tab.
 const section = useViewPref('perfHub', 'section', 'live');
 
-// The firmware panel is an asynchronous component. Wait until it can be opened.
-const requestedFirmware = ref(false);
-watch([requestedFirmware, firmwarePanel], ([pending, panel]) => {
-  if (!pending || !panel?.$el) return;
-  requestedFirmware.value = false;
-  jumpFromHardware('firmware');
+// Keep the most recent request until its async component is mounted.
+watch([pendingPanel, firmwarePanel, healthPanel, section], ([name, firmware, health, tab]) => {
+  if (tab!=='live') { pendingPanel.value=''; return; }
+  if (!name) return;
+  const target=(name==='firmware'?firmware:health)?.$el;
+  if (!target) return;
+  pendingPanel.value='';
+  if(name==='firmware')target.open=true;
+  target.scrollIntoView({block:'start'});
 }, { flush: 'post' });
 
 watch(() => store.pendingNav, (nav) => {
   if (!nav || nav.tab !== 'tab-perf') return;
-  requestedFirmware.value = nav.subTab === 'firmware';
-  if (requestedFirmware.value) section.value = 'live';
+  pendingPanel.value = '';
+  if (['firmware','tuning'].includes(nav.subTab)) jumpFromHardware(nav.subTab);
   else if (nav.subTab && ['live', 'benchmarks', 'hardware', 'autoopt', 'batch', 'overlays'].includes(nav.subTab)) {
     section.value = nav.subTab;
   }

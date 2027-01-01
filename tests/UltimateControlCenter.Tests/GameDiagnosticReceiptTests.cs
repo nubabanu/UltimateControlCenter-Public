@@ -109,6 +109,39 @@ public sealed class GameDiagnosticReceiptTests
     }
 
     [Fact]
+    public void VoiceRepliesKeepLocalizedTextAndSeparateTheServiceDetails()
+    {
+        var saved=MobileRemoteAndVoiceAlertsService.VoiceReceipt(new {ok=true,message="Saved preference."},"Gespeichert","Fehler");
+        Assert.Equal((true,"Gespeichert","Saved preference."),saved);
+        var refused=MobileRemoteAndVoiceAlertsService.VoiceReceipt(new {ok=false,message="Busy"},"Gespeichert","Fehler");
+        Assert.Equal((false,"Fehler","Busy"),refused);
+    }
+
+    [Fact]
+    public void PartialPresetKeepsItsBackupForUndoWithoutClaimingSuccess()
+    {
+        var entry=new GameFixHistoryEntry{ActionType="applyOptimalOsPreset",Status="partial"};
+        var refused=GameAutoDiagnosticsService.ConfirmAction(new {ok=false,message="No backup"});
+        Assert.False(GameAutoDiagnosticsService.RecordPresetBackup(refused,entry.PreviousState));
+        Assert.Empty(entry.PreviousState);
+        var partial=GameAutoDiagnosticsService.ConfirmAction(new {ok=false,partial=true,message="Check mouse."});
+        Assert.True(GameAutoDiagnosticsService.RecordPresetBackup(partial,entry.PreviousState));
+        Assert.Equal("backup_saved",entry.PreviousState["osOptimizer"]);
+        Assert.False(partial.Ok);
+        Assert.True(entry.Undoable);
+    }
+
+    [Fact]
+    public void PartialCleanupReportsIrreversibleProgress()
+    {
+        var partial=GameAutoDiagnosticsService.ConfirmAction(new {ok=true,deleted=5,skipped=1},true);
+        Assert.False(partial.Ok);
+        Assert.True(partial.Partial);
+        Assert.False(GameAutoDiagnosticsService.ConfirmAction(new {ok=true,deleted=0,skipped=1},true).Partial);
+        Assert.False(GameAutoDiagnosticsService.ConfirmAction(new {ok=true,deleted=5,skipped=0},true).Partial);
+    }
+
+    [Fact]
     public void AFailedHistoryWriteKeepsTheOriginalReceiptAndReportsPartialSuccess()
     {
         var entry=Receipt();

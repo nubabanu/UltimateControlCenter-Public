@@ -27,7 +27,7 @@ public sealed class GameFixHistoryEntry
     public string FixTitle { get; set; } = "";
     public string ActionType { get; set; } = "";
     public string AppliedAt { get; set; } = "";
-    public string Status { get; set; } = "pending_verify"; // pending_verify | improved | neutral | regressed | reverted
+    public string Status { get; set; } = "pending_verify"; // pending_verify | applied | partial | improved | neutral | regressed | reverted
     public string VerdictNote { get; set; } = "Play another run to verify before/after impact.";
     public Dictionary<string, string> PreviousState { get; set; } = new();
     public bool Undoable => Status != "reverted" && (ActionType switch
@@ -532,7 +532,18 @@ public sealed class GameAutoDiagnosticsService
         var reply=JsonSerializer.SerializeToElement(response,UccJson.Web);
         var receipt=GraphicsRepairReceipt.From(reply,shaderCleanup);
         bool partial=reply.ValueKind==JsonValueKind.Object && reply.TryGetProperty("partial",out var p) && p.ValueKind==JsonValueKind.True;
+        if(shaderCleanup && !receipt.Ok && reply.ValueKind==JsonValueKind.Object &&
+            reply.TryGetProperty("deleted",out var deleted) && deleted.ValueKind==JsonValueKind.Number &&
+            deleted.TryGetInt32(out int count) && count>0) partial=true;
         return new(receipt.Ok,receipt.Message,partial);
+    }
+
+    internal static bool RecordPresetBackup(FixResult result,Dictionary<string,string> previous)
+    {
+        // The preset returns partial only after SaveBackupIfMissing and the initial writes.
+        if (!result.Ok && !result.Partial) return false;
+        previous["osOptimizer"]="backup_saved";
+        return true;
     }
 
     internal static FixResult CompleteRevert(GameFixHistoryEntry entry,FixResult result,Func<bool> save)
@@ -562,6 +573,7 @@ public sealed class GameAutoDiagnosticsService
         var prev = new Dictionary<string, string>();
         string message = "";
         bool trackVerify = !string.IsNullOrEmpty(exe);
+        bool partial = false;
 
         try
         {
@@ -609,8 +621,9 @@ public sealed class GameAutoDiagnosticsService
                 {
                     var empty = JsonSerializer.SerializeToElement(new { });
                     var result=ConfirmAction(_perf.ApplyOptimization("applyOptimalPreset",empty));
-                    if (!result.Ok) return new {ok=false,message=result.Message,partial=result.Partial};
-                    prev["osOptimizer"] = "backup_saved";
+                    if (!RecordPresetBackup(result,prev)) return new {ok=false,message=result.Message,partial=false};
+                    partial=result.Partial;
+                    if (partial) trackVerify=false;
                     message=result.Message;
                     break;
                 }
@@ -672,7 +685,7 @@ public sealed class GameAutoDiagnosticsService
         }
 
         // Capture current baseline metrics for automatic before/after verification!
-        var rec = !string.IsNullOrEmpty(exe) ? _overlay.GetRecordSnapshot(exe) : null;
+        var rec = !partial && !string.IsNullOrEmpty(exe) ? _overlay.GetRecordSnapshot(exe) : null;
         var entry = new GameFixHistoryEntry
         {
             Id = Guid.NewGuid().ToString("N")[..10],
@@ -682,8 +695,8 @@ public sealed class GameAutoDiagnosticsService
             FixTitle = string.IsNullOrWhiteSpace(fixTitle) ? actionType : fixTitle,
             ActionType = actionType,
             AppliedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
-            Status = trackVerify && rec != null ? "pending_verify" : "applied",
-            VerdictNote = trackVerify && rec != null
+            Status = partial ? "partial" : trackVerify && rec != null ? "pending_verify" : "applied",
+            VerdictNote = partial ? message : trackVerify && rec != null
                 ? "Play another session (or import a new CapFrameX run) to automatically verify before/after gains."
                 : "Applied successfully.",
             PreviousState = prev,
@@ -700,8 +713,8 @@ public sealed class GameAutoDiagnosticsService
             if (!SaveHistory())
                 return new {ok=false,partial=true,message=$"{message} The change was applied but its history could not be saved.",entry};
         }
-        _runner.Log("Fix Finder", $"Applied '{entry.FixTitle}' for {gameName}", message);
-        return new { ok = true, message, entry, undoable=entry.Undoable, history = GetFixHistoryList(exe) };
+        _runner.Log("Fix Finder", $"{(partial ? "Partially applied" : "Applied")} '{entry.FixTitle}' for {gameName}", message);
+        return new { ok = !partial, partial, message, entry, undoable=entry.Undoable, history = GetFixHistoryList(exe) };
     }
 
     private readonly SemaphoreSlim _revertGate=new(1,1);

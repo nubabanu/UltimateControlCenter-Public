@@ -1421,8 +1421,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                 if (!string.IsNullOrEmpty(val))
                 {
                     using var request = Process.Start(new ProcessStartInfo { FileName = val, UseShellExecute = true });
-                    return request == null ? (false, "Windows did not confirm a new process. Check the target.") :
-                        (true, $"Requested launch of '{val}'");
+                    // Shell handlers can reuse a running browser and return no process.
+                    return (true, $"Requested launch of '{val}'");
                 }
                 break;
             case "close_process":

@@ -27,7 +27,7 @@ public sealed partial class CinemaAndSystemService
     internal static string BenchmarkAvailability(bool recording, bool provider, ProcessTableSnapshot processes)
     {
         if (!recording) return "Enable automatic recording before starting this test.";
-        if (!provider) return "No frame provider available for this game. Check its RTSS hook or enable and install PresentMon.";
+        if (!provider) return "No frame provider available for this game. Check its RTSS hook or add the game folder and enable PresentMon.";
         if (processes.TotalProcesses <= 0 || processes.Stems.Count == 0)
             return "Could not verify running processes. Retry before launching a test.";
         return "";

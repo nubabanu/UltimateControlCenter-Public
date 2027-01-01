@@ -335,9 +335,10 @@ public sealed class NativeGpuTelemetryReader : IDisposable
             var init = BindProc<NvmlInitDel>(_nvmlMod, "nvmlInit_v2") ?? BindProc<NvmlInitDel>(_nvmlMod, "nvmlInit");
             var getCnt = BindProc<NvmlGetCountDel>(_nvmlMod, "nvmlDeviceGetCount_v2") ?? BindProc<NvmlGetCountDel>(_nvmlMod, "nvmlDeviceGetCount");
             var getHnd = BindProc<NvmlGetHandleDel>(_nvmlMod, "nvmlDeviceGetHandleByIndex_v2") ?? BindProc<NvmlGetHandleDel>(_nvmlMod, "nvmlDeviceGetHandleByIndex");
-            if (init == null || getCnt == null || getHnd == null) return;
+            var shutdown = BindProc<NvmlShutdownDel>(_nvmlMod, "nvmlShutdown");
+            if (init == null || getCnt == null || getHnd == null || shutdown == null) return;
             if (init() != 0) return;
-            _nvmlShutdown = BindProc<NvmlShutdownDel>(_nvmlMod, "nvmlShutdown");
+            _nvmlShutdown = shutdown; // Every successful init owns a reference, even without a usable device.
             if (getCnt(out uint cnt) != 0 || cnt != 1) return;
             if (getHnd(0, out _nvmlDev) != 0 || _nvmlDev == IntPtr.Zero) return;
             _nvmlGetTemp = BindProc<NvmlGetUIntArgDel>(_nvmlMod, "nvmlDeviceGetTemperature");
@@ -854,10 +855,16 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                 _adlCtx = IntPtr.Zero;
                 _adlAdapter = -1;
             }
-            if (_nvmlDev != IntPtr.Zero && _nvmlShutdown != null)
+            if (_nvmlShutdown != null)
             {
                 try { _nvmlShutdown(); } catch { }
+                _nvmlShutdown = null;
                 _nvmlDev = IntPtr.Zero;
+            }
+            if (_nvmlMod != IntPtr.Zero)
+            {
+                NativeLibrary.Free(_nvmlMod);
+                _nvmlMod = IntPtr.Zero;
             }
         }
     }
