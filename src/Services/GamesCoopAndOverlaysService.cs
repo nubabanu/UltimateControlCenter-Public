@@ -359,7 +359,7 @@ public sealed class GamesCoopAndOverlaysService
                     {
                         string candidateExe = Path.IsPathRooted(exe) ? exe : Path.Combine(dir, exe);
                         if (File.Exists(candidateExe) && !HydraParityService.IsSecondaryOrHelperExecutable(candidateExe))
-                            resolvedExe = candidateExe;
+                            resolvedExe = HydraParityService.PreferPairedClient(dir, candidateExe);
                     }
                     if (string.IsNullOrWhiteSpace(resolvedExe))
                     {
@@ -562,6 +562,7 @@ public sealed class GamesCoopAndOverlaysService
                         ["lastPlayed"] = lastPlayed,
                         ["lastPlayedTs"] = bestLastPlayedTs,
                         ["steamLaunchOptions"] = stStats?.LaunchOptions ?? "",
+                        ["steamDisplayProtected"] = KeepSteamProfileDefaults(p),
                         ["isFavorite"] = isFav,
                         ["achievementsText"] = achievementsText,
                         ["shelfBeatWeekend"] = shelfBeatWeekend,
@@ -928,6 +929,10 @@ public sealed class GamesCoopAndOverlaysService
             }
         }
 
+        // Profile, native store and folder scans can all surface the same companion program.
+        // Filter after merging so another scanner cannot reintroduce a tool as a game.
+        games.RemoveAll(IsDiscoveredUtility);
+
         // Enrich all games with Single-Instance Co-Op Mods, Multi-Source Achievements, Cloud Co-Op Hints & Couple Journal
         var singleMods = GetSingleInstanceCoopMods();
         var allJournals = _achJournal.GetAllJournals();
@@ -1192,6 +1197,19 @@ public sealed class GamesCoopAndOverlaysService
         return !string.IsNullOrWhiteSpace(rName) && rName.Equals(gameName, StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsDiscoveredUtility(JsonObject card)
+    {
+        if (card["isInstalled"]?.GetValue<bool>() != true ||
+            card["isCustomGame"]?.GetValue<bool>() == true ||
+            card["isEmulatorRom"]?.GetValue<bool>() == true) return false;
+
+        // Match executable leaves only. Games can contain tool names in their paths
+        // and Source mods can legitimately use the SDK's hl2.exe as their client.
+        string? leaf = Path.GetFileName(card["exe"]?.ToString());
+        return leaf?.ToLowerInvariant() is "nucleuscoop.exe" or "losslessscaling.exe" or
+            "splitcalculator.exe" or "srcds.exe";
+    }
+
     private static bool IsCompanionUtilityFolder(string? name, string? dir)
     {
         string n = (name ?? "").Trim();
@@ -1236,6 +1254,96 @@ public sealed class GamesCoopAndOverlaysService
         id!="" && target!="" && card["id"]?.ToString()==id && card["steamAppId"]?.ToString()==appId &&
         card["verifiedSteamInstall"]?.GetValue<bool>()==true &&
         string.Equals(GameStart.Target(card["exe"]?.ToString()),target,StringComparison.OrdinalIgnoreCase);
+
+    internal static bool KeepSteamProfileDefaults(JsonObject profile)
+    {
+        static bool Marked(JsonNode? value) => value switch
+        {
+            null => false,
+            JsonArray a => a.Count != 0,
+            JsonValue v when v.TryGetValue<bool>(out var b) => b,
+            _ => !string.IsNullOrWhiteSpace(value.ToString())
+        };
+        var flags=profile["flags"] as JsonObject;
+        return Marked(profile["antiCheat"]) || Marked(profile["onlineRanked"]) || Marked(profile["exeArgs"]) ||
+            Marked(flags?["excluded"]) || Marked(flags?["antiCheat"]) || Marked(flags?["onlineRanked"]) ||
+            Marked(flags?["pcgw.anticheat"]) || Marked(flags?["pcgw.onlineOnly"]);
+    }
+
+    internal static bool SteamDisplayEligible(JsonObject card, string id, string appId, string target,
+        GameOverrideRecord? overrides, string? requestedArgs, SteamAppStats? install)
+    {
+        if (!VerifiedSteamTarget(card,id,appId,target) || card["isInstalled"]?.GetValue<bool>() != true ||
+            !string.Equals(card["source"]?.ToString(),"Steam",StringComparison.OrdinalIgnoreCase) ||
+            card["isCustomGame"]?.GetValue<bool>()==true || card["isEmulatorRom"]?.GetValue<bool>()==true ||
+            card["steamDisplayProtected"]?.GetValue<bool>()==true ||
+            !string.IsNullOrWhiteSpace(card["steamLaunchOptions"]?.ToString()) ||
+            !string.IsNullOrWhiteSpace(requestedArgs) || !string.IsNullOrWhiteSpace(overrides?.LaunchArgs) ||
+            !string.IsNullOrWhiteSpace(overrides?.CustomExe) || !string.IsNullOrWhiteSpace(overrides?.CustomDir) ||
+            !string.IsNullOrWhiteSpace(overrides?.WorkingDir) || !string.IsNullOrWhiteSpace(overrides?.CustomSource) ||
+            install==null || !string.IsNullOrWhiteSpace(install.LaunchOptions) || (install.StateFlags & 4)==0 ||
+            !UniversalGameUpdaterService.SteamMatches(install,appId,card["dir"]?.ToString()??"")) return false;
+
+        string root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(install.InstallDir))+Path.DirectorySeparatorChar;
+        return target.StartsWith(root,StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Only allow an internally generated, engine-specific display request.
+    internal static ProcessStartInfo? SteamDisplayRequest(string client, (bool Valid,string Publisher) signature,
+        string appId, string recipe)
+    {
+        if (!signature.Valid || signature.Publisher is not ("Valve Corp." or "Valve Corporation") ||
+            !Path.IsPathFullyQualified(client) || client.StartsWith(@"\\",StringComparison.Ordinal) ||
+            !string.Equals(Path.GetFileName(client),"steam.exe",StringComparison.OrdinalIgnoreCase) ||
+            !uint.TryParse(appId,NumberStyles.None,CultureInfo.InvariantCulture,out uint app) || app==0 ||
+            app.ToString(CultureInfo.InvariantCulture)!=appId || !GameDisplayLaunch.ValidArguments(recipe)) return null;
+        var start=new ProcessStartInfo(client) { UseShellExecute=false, WorkingDirectory=Path.GetDirectoryName(client)! };
+        start.ArgumentList.Add("-applaunch");
+        start.ArgumentList.Add(appId);
+        foreach (string token in recipe.Split(' ')) start.ArgumentList.Add(token);
+        return start;
+    }
+
+    internal static bool ExplicitLaunchSettings(GameOverrideRecord? overrides, string args, string workingDir) =>
+        !string.IsNullOrWhiteSpace(args) || !string.IsNullOrWhiteSpace(workingDir) ||
+        !string.IsNullOrWhiteSpace(overrides?.CustomExe) || !string.IsNullOrWhiteSpace(overrides?.CustomDir) ||
+        !string.IsNullOrWhiteSpace(overrides?.CustomSource) || !string.IsNullOrWhiteSpace(overrides?.LaunchArgs) ||
+        !string.IsNullOrWhiteSpace(overrides?.WorkingDir);
+
+    private (GameDisplayRecipe Plan,ProcessStartInfo? Steam) PlanDisplay(JsonObject? steamCard, string id, string appId,
+        string target, GameOverrideRecord? overrides, string args, string requestedDir)
+    {
+        var fallback=new GameDisplayRecipe(GameDisplayLaunch.Unknown,"keep","","Could not verify the launch route.");
+        try
+        {
+            if (ExplicitLaunchSettings(overrides,args,requestedDir))
+                return (fallback.Keep("Existing launch overrides take priority."),null);
+            var card=steamCard ?? GetAllGames(false).FirstOrDefault(c=>id!="" && c["id"]?.ToString()==id &&
+                string.Equals(GameStart.Target(c["exe"]?.ToString()),target,StringComparison.OrdinalIgnoreCase));
+            if (card==null) return (fallback,null);
+            if (steamCard==null && string.Equals(card["source"]?.ToString(),"Steam",StringComparison.OrdinalIgnoreCase))
+                return (fallback.Keep("Steam launch route unavailable. No display arguments added."),null);
+
+            var plan=GameSessionOptimizer.LaunchDisplay(target,card);
+            if (!plan.Ready || steamCard==null) return (plan,null);
+
+            // Recheck options after pre-launch scripts; the library snapshot can be stale.
+            if (!_hydraSteam.GetSteamLibraryData(force:true).ByAppId.TryGetValue(appId,out var install) ||
+                !SteamDisplayEligible(card,id,appId,target,overrides,args,install))
+                return (plan.Keep("Steam installation changed or launch options are already set."),null);
+            string client=UniversalPlatformResolver.ResolveSteamExe(PcProfileManager.Current.SteamRoot);
+            var request=File.Exists(client) ? SteamDisplayRequest(client,
+                DlcAndIntegrityService.VerifyAuthenticodeSignature(client),appId,plan.Arguments) : null;
+            if (request==null) return (plan.Keep("Steam client or display arguments could not be verified."),null);
+            return (plan,request);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+            InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        {
+            _runner.Log("Launch","Kept existing launch options",ex.GetType().Name);
+            return (fallback,null);
+        }
+    }
 
     internal static bool ShellGameTarget(string path) => Path.IsPathFullyQualified(path)
         && Path.GetExtension(path).ToLowerInvariant() is ".lnk" or ".cmd" or ".bat" or ".ps1" or ".url";
@@ -1288,9 +1396,6 @@ public sealed class GamesCoopAndOverlaysService
                     ? prEl.GetString()
                     : (payload.TryGetProperty("priorityClass", out var pr2El) && pr2El.ValueKind == JsonValueKind.String ? pr2El.GetString() : null);
 
-                GameAffinityLaunchOutcome LaunchDirectExe(string targetExe, string argsToUse, string? dirToUse) =>
-                    _optEngine.LaunchDirectGameWithPreInstructionAffinity(targetExe, GameSessionOptimizer.LaunchOptions(targetExe,gameName,argsToUse), dirToUse, gameName, explicitAffinity, explicitPriority);
-
                 // Resolve the final route before any optional hooks. Opening a store view is never playtime.
                 bool vulkan=action=="launchVulkan";
                 if(vulkan)
@@ -1302,6 +1407,7 @@ public sealed class GamesCoopAndOverlaysService
                 string target=GameStart.Target(exePath);
                 bool hasTarget=target.Length>0 && File.Exists(target);
                 string link="", via="", linkArgs="";
+                JsonObject? steamCard=null;
                 bool direct=false;
                 bool shell=action=="launch" && prepare==null && ShellGameTarget(exePath) && File.Exists(exePath) &&
                     (!string.IsNullOrWhiteSpace(ov?.CustomExe) || GetAllGames(false).Any(card=>card["id"]?.ToString()==gameId &&
@@ -1334,7 +1440,7 @@ public sealed class GamesCoopAndOverlaysService
                 }
                 else if(source.Equals("Steam",StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(customArgs)
                     && steamAppId.Length>0 && steamAppId.All(char.IsAsciiDigit) && hasTarget
-                    && GetAllGames(false).Any(card=>VerifiedSteamTarget(card,gameId,steamAppId,target))
+                    && (steamCard=GetAllGames(false).FirstOrDefault(card=>VerifiedSteamTarget(card,gameId,steamAppId,target)))!=null
                     && DownloadsTrackerService.IsProtocolHandlerRegistered("steam"))
                 {
                     link=$"steam://rungameid/{steamAppId}"; via="Steam";
@@ -1401,15 +1507,34 @@ public sealed class GamesCoopAndOverlaysService
                 if(hasTarget && _playniteParity!=null)
                     await _playniteParity.RunPreLaunchScriptsAsync(gameId,gameName,gameDir,target);
 
+                GameDisplayRecipe? launchDisplay=null;
+                ProcessStartInfo? steamStart=null;
+                if (action=="launch" && (direct || via=="Steam"))
+                {
+                    (launchDisplay,steamStart)=PlanDisplay(via=="Steam"?steamCard:null,gameId,steamAppId,
+                        target,ov,customArgs,requestedDir);
+                    _runner.Log("Launch",launchDisplay.Engine+" display",
+                        launchDisplay.Ready ? launchDisplay.Arguments : launchDisplay.Reason);
+                }
                 var requestUtc=DateTime.UtcNow;
                 int pid=0;
                 try
                 {
                     if(direct)
                     {
-                        var launched=LaunchDirectExe(target,customArgs,Directory.Exists(workingDir)?workingDir:Path.GetDirectoryName(target));
+                        string options=launchDisplay is {Ready:true} ? launchDisplay.Arguments : customArgs;
+                        var launched=_optEngine.LaunchDirectGameWithPreInstructionAffinity(target,options,
+                            Directory.Exists(workingDir)?workingDir:Path.GetDirectoryName(target),gameName,explicitAffinity,explicitPriority);
                         pid=CSharp15DomainUnionFormatters.GetLaunchedProcessId(launched);
                         if(pid<=0)return new {ok=false,state="failed",message="Windows returned no game process. Check launch options."};
+                    }
+                    else if(steamStart!=null)
+                    {
+                        // The client PID is not the game PID. The existing watcher verifies the target image.
+                        using var client=Process.Start(steamStart);
+                        if(client==null)return new {ok=false,state="failed",message="Steam did not accept the launch request."};
+                        via=$"Steam ({launchDisplay!.Engine} display options)";
+                        _runner.Log("Launch",via,string.Join(" ",steamStart.ArgumentList));
                     }
                     else _runner.LaunchDetached(link,linkArgs,shell && Directory.Exists(workingDir)?workingDir:null);
                 }
@@ -1421,7 +1546,7 @@ public sealed class GamesCoopAndOverlaysService
                     code.TryGetInt32(out int limit) && limit is >=1 and <=1000?limit:0;
                 bool watching=hasTarget && _playniteParity?.RegisterLaunchedSession(gameId,gameName,source,target,gameDir,
                     playniteId,requestUtc,pid,steamAppId,requestedLimit:request,launcherActive:existed,onConfirmed:confirmed)==true;
-                return new {ok=true,state="requested",watching,pid,message=$"Requested {gameName} via {via}. "+
+                return new {ok=true,state="requested",watching,pid,launchDisplay,message=$"Requested {gameName} via {via}. "+
                     (watching?"Waiting for the game process.":"Game process has not been verified.")};
             }
             case "launchPlaynite":

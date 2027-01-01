@@ -22,6 +22,9 @@ public sealed class GameOverlayConfig
     public bool ShowSparkline { get; set; } = true;
     public bool ShowSensors { get; set; } = true;
     public bool AutoRecordGames { get; set; } = true;
+    public bool PresentMonFallback { get; set; } = true;
+    public int StutterFloorMs { get; set; } = 22;
+    public double StutterMultiplier { get; set; } = 2.2;
     public bool EnableAlerts { get; set; } = true;
     public bool AlertSound { get; set; } = false;
     public bool AutoLaunchHwInfo { get; set; } = UserCustomizationAndRulesService.DetectIsOwnerRigFast();
@@ -30,6 +33,14 @@ public sealed class GameOverlayConfig
 
 public sealed class GamePerfSession
 {
+    public double SampleSeconds {get;set;}
+    public string GameKey {get;set;} = "";
+    public string WindowSize {get;set;} = "";
+    public string Scheduling {get;set;} = "";
+    public double StutterThresholdMs {get;set;}
+    public string CaptureBackend {get;set;} = "";
+    public string OutputMode {get;set;} = "";
+    public string FrameScope {get;set;} = "";
     public string SessionId { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string Label { get; set; } = ""; // e.g. Baseline | After Optimization | 60s Benchmark
     public string Date { get; set; } = "";
@@ -147,6 +158,8 @@ public sealed class OverlayLiveSnapshot
     public long MeasurementTick {get;set;}
     public double MeasuredFps {get;set;}
     public int SessionFrames { get; set; }
+    public string CaptureState { get; set; } = "";
+    public double MeasuredSeconds {get;set;}
     public double SessionSec { get; set; }
     public double LiveFps { get; set; }
     public double AvgFps { get; set; }
@@ -271,7 +284,44 @@ public sealed class GameMetricsOverlayService : IDisposable
     private DateTime _sessStartUtc = DateTime.MinValue;
     private uint _lastRtssBufPos;
     internal readonly FrameTrial Trial=new();
-    private readonly List<double> _frameTimesMs = new(18000);
+    private readonly SessionFrames _sessionFrames=new();
+    private readonly Queue<double> _frameTimesMs=new(18000);
+    private string _captureBackend="", _outputMode="", _gameKey="", _windowSize="", _scheduling="";
+    private long _nextEvidenceTick;
+    internal static string MergeReading(string previous,string current)=>previous=="" || previous==current?current:"Mixed";
+    private void ReadOutputEvidence(int pid)
+    {
+        if(Environment.TickCount64<_nextEvidenceTick)return;
+        _nextEvidenceTick=Environment.TickCount64+4000;
+        try
+        {
+            if(AvCapture.Current([pid]) is not { } target)return;
+            using var proc=Process.GetProcessById(pid);
+            if(proc.StartTime.ToUniversalTime()!=target.ProcessStart)return;
+            _windowSize=MergeReading(_windowSize,$"{target.Width} × {target.Height}");
+            var display=target.Screen;
+            if(display.Width>0 && display.Height>0)_outputMode=MergeReading(_outputMode,$"{display.Width} × {display.Height} @ {display.Hz} Hz");
+            _scheduling=proc.PriorityClass.ToString();
+            if(_gameKey=="" && proc.MainModule?.FileName is string file)_gameKey=CinemaAndSystemService.AvKey("game",file);
+        }
+        catch(Exception ex) when(ex is InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) {}
+    }
+    internal GameRunReport? LastRun(string file)
+    {
+        var key=CinemaAndSystemService.AvKey("game",file);
+        lock(_lock)
+        {
+            if(!_stats.TryGetValue(Path.GetFileName(file),out var record))return null;
+            var runs=record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).ToArray();
+            if(runs.Length==0)return null;
+            return GameRunReport.Describe(runs[^1],runs.Length>1?runs[^2]:null);
+        }
+    }
+    private double _floorMs=22, _multiple=2.2;
+    private double _busySum;
+    private long _busyCount;
+    private int _rtssPid;
+    private long _rtssLastSample;
     private readonly Queue<double> _sparklineMs = new(128);
     private double _peakCpuT, _peakGpuT, _peakGpuHs, _peakGpuMem;
     private double _sumCpuPpt, _sumGpuPwr, _sumGpuUtil, _sumCpuUtil;
@@ -413,7 +463,7 @@ public sealed class GameMetricsOverlayService : IDisposable
 
     private static readonly string[] NonGameInstallerOrHelperTokens =
     {
-        "unins000", "uninst", "crashreport", "crashhandler", "unitycrashhandler",
+        "installer", "displaywidgetcenter", "unins000", "uninst", "crashreport", "crashhandler", "unitycrashhandler",
         "ue4prereq", "ueprereq", "dxsetup", "vc_redist", "vcredist", "dotnet",
         "presentmon", "steamerrorreporter", "easyanticheat_eos_setup", "beservice"
     };
@@ -477,6 +527,8 @@ public sealed class GameMetricsOverlayService : IDisposable
         c.OpacityPct = Math.Clamp(c.OpacityPct, 40, 98);
         c.ScalePct = Math.Clamp(c.ScalePct, 80, 150);
         c.PollMs = Math.Clamp(c.PollMs, 250, 2000);
+        c.StutterFloorMs=Math.Clamp(c.StutterFloorMs,8,250);
+        c.StutterMultiplier=Math.Clamp(c.StutterMultiplier,1.1,10);
         return c;
     }
 
@@ -614,6 +666,8 @@ public sealed class GameMetricsOverlayService : IDisposable
         Enabled = c.Enabled, Mode = c.Mode, Corner = c.Corner, OpacityPct = c.OpacityPct,
         ScalePct = c.ScalePct, RtssMirror = c.RtssMirror, ShowSparkline = c.ShowSparkline,
         ShowSensors = c.ShowSensors, AutoRecordGames = c.AutoRecordGames,
+        PresentMonFallback=c.PresentMonFallback, StutterFloorMs=Math.Clamp(c.StutterFloorMs,8,250),
+        StutterMultiplier=Math.Clamp(c.StutterMultiplier,1.1,10),
         EnableAlerts = c.EnableAlerts, AlertSound = c.AlertSound, AutoLaunchHwInfo = c.AutoLaunchHwInfo, PollMs = c.PollMs
     };
 
@@ -678,7 +732,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 ok = true,
                 config = CloneCfg(_cfg),
                 live = _latest,
-                trackedGames = _stats.Count
+                trackedGames = _stats.Values.Count(g=>IsGameExe(g.ExeName))
             };
         }
     }
@@ -694,7 +748,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         List<(int score, string lastPlayed, object dto)> rows;
         lock (_lock)
         {
-            rows = _stats.Values.Select(g =>
+            rows = _stats.Values.Where(g=>IsGameExe(g.ExeName)).Select(g =>
             {
                 var fixState = InspectLiveGameFixState(g.ExeName, g.LastPlayed);
                 bool awaitingRun = g.TotalSessions == 0 && g.ArchivedBaselineScore.HasValue;
@@ -705,7 +759,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                     })
                     : DiagnoseGame(g, fixState);
 
-                if (awaitingRun) { awaitingPostFix++; smooth++; }
+                if (awaitingRun) { awaitingPostFix++; }
                 else if (diag.Tier == "Problematic") problematic++;
                 else if (diag.Tier == "Minor Dips") minor++;
                 else smooth++;
@@ -726,6 +780,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                     g.AvgGpuUtil, g.AvgCpuUtil, g.MaxPptLimitPct, g.MaxTdcLimitPct, g.MaxEdcLimitPct, g.MaxThermalLimitPct,
                     g.EarlySpikePct, g.Bottleneck, g.TopBgProcesses, g.WheaTotal,
                     consistencyScore = diag.Score,
+                    sampleSeconds=g.Sessions.LastOrDefault()?.SampleSeconds,
+                    scoreBasis="1% low divided by average FPS, with stutter, WHEA and temperature penalties",
                     tier = diag.Tier,
                     issues = diag.Issues,
                     recommendations = diag.Recommendations,
@@ -1279,7 +1335,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         _ => ""
     };
 
-    private static bool IsGameExe(string exeName)
+    internal static bool IsGameExe(string exeName)
     {
         if (string.IsNullOrWhiteSpace(exeName)) return false;
         string stem = Path.GetFileNameWithoutExtension(exeName);
@@ -1719,26 +1775,38 @@ public sealed class GameMetricsOverlayService : IDisposable
         }
     }
 
+    internal static bool NeedsFallback(bool enabled, bool trial, bool selected, int pid) =>
+        pid>0 && !selected && (enabled || trial);
+
     private async Task PollLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             bool enabled;
             bool rtssMirror;
-            bool autoRec;
+            bool autoRec, permitFallback;
             int delayMs;
             lock (_lock)
             {
                 enabled = _cfg.Enabled;
                 rtssMirror = _cfg.RtssMirror;
                 autoRec = _cfg.AutoRecordGames;
+                permitFallback=_cfg.PresentMonFallback && (enabled || autoRec);
                 delayMs = Trial.Armed?200:enabled ? _cfg.PollMs : 1500;
+                if (_sessPid>0 && autoRec) delayMs=Math.Min(delayMs,750);
             }
 
             try
             {
                 var rtss = ReadRtssForeground();
+                _lastRtssBufPos=rtss.bufPos;
                 bool isRtssGame = rtss.ok && rtss.pid > 0 && IsGameExe(rtss.exeName);
+                // A shared memory map can exist while the foreground game supplies no new frames.
+                long tick=Environment.TickCount64;
+                if(_rtssPid!=rtss.pid || rtss.newFrameTimesMs.Count>0)
+                { _rtssPid=rtss.pid; _rtssLastSample=tick; }
+                if(isRtssGame && (rtss.bufPos>=1024 || tick-_rtssLastSample>3200) && (permitFallback || Trial.Armed))
+                    isRtssGame=false;
                 int activePid = isRtssGame ? rtss.pid : 0;
                 string activeExe = isRtssGame ? rtss.exeName : "";
                 string activeApi = isRtssGame ? rtss.api : "";
@@ -1758,7 +1826,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                         activePid = fg.pid;
                         activeExe = fg.exeName;
                         activeApi = "Win32/3D";
-                        if (!rtss.ok || Trial.Armed)
+                        if (NeedsFallback(permitFallback,Trial.Armed,isRtssGame,activePid))
                         {
                             EnsurePresentMonSampler(activePid);
                             var pm = DrainPresentMonSample(activePid,gpuBusyBatch);
@@ -1836,7 +1904,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                         _sessExe = activeExe;
                         _sessApi = activeApi;
                         _sessStartUtc = DateTime.UtcNow;
-                        _lastRtssBufPos = rtss.bufPos;
+                        _sessionFrames.Clear(); _busySum=0; _busyCount=0; _captureBackend="";
+                        _floorMs=Math.Clamp(_cfg.StutterFloorMs,8,250);
+                        _multiple=Math.Clamp(_cfg.StutterMultiplier,1.1,10);
+                        _outputMode=_gameKey=_windowSize=_scheduling="";
+                        _nextEvidenceTick=0;
                         _frameTimesMs.Clear();
                         _sparklineMs.Clear();
                         _peakCpuT = _peakGpuT = _peakGpuHs = _peakGpuMem = _sumCpuPpt = _sumGpuPwr = _sumGpuUtil = _sumCpuUtil = 0;
@@ -1851,22 +1923,31 @@ public sealed class GameMetricsOverlayService : IDisposable
                         _sessApi = activeApi;
                     }
 
+                    ReadOutputEvidence(activePid);
+                    _busySum+=gpuBusyBatch.Sum();
+                    _busyCount+=gpuBusyBatch.Count;
                     _sessionGpuBusyMs.AddRange(gpuBusyBatch);
+                    if(_sessionGpuBusyMs.Count>20000)_sessionGpuBusyMs.RemoveRange(0,_sessionGpuBusyMs.Count-18000);
                     double elapsedSessSec = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
                     double curAvgMs = _frameTimesMs.Count > 10 ? _frameTimesMs.TakeLast(120).Average() : 16.6;
-                    double curSpikeThresh = Math.Max(22.0, curAvgMs * 2.2);
+                    double curSpikeThresh = Math.Max(_floorMs, curAvgMs * _multiple);
 
                     // Pull new frame times from RTSS ring buffer or PresentMon fallback stream
-                    if (isRtssGame) _lastRtssBufPos = rtss.bufPos;
+                    if(activeNewFrames.Count>0)
+                    {
+                        var backend=usingPresentMon?"PresentMon":"RTSS";
+                        _captureBackend=_captureBackend.Length==0 || _captureBackend==backend?backend:"RTSS + PresentMon";
+                    }
                     if (activeNewFrames.Count > 0)
                     {
                         foreach (var ft in activeNewFrames)
                         {
                             if (ft > 0.3 && ft < 2000)
                             {
-                                _frameTimesMs.Add(ft);
+                                _sessionFrames.Add(ft);
+                                _frameTimesMs.Enqueue(ft);
                                 if (ft > curSpikeThresh) { _totalLiveStutters++; if (elapsedSessSec <= 60.0) _earlyStutters++; }
-                                if (_frameTimesMs.Count > 18000) _frameTimesMs.RemoveAt(0);
+                                if (_frameTimesMs.Count > 18000) _frameTimesMs.Dequeue();
                                 _sparklineMs.Enqueue(ft);
                                 while (_sparklineMs.Count > 120) _sparklineMs.Dequeue();
                             }
@@ -1902,7 +1983,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 }
 
                 double dur = _sessStartUtc > DateTime.MinValue ? (DateTime.UtcNow - _sessStartUtc).TotalSeconds : 0;
-                var m = ComputeMetrics(_frameTimesMs, dur);
+                var m = _sessionFrames.Read(_floorMs,_multiple);
                 double liveFps = isGame && activeLiveFps > 0 ? Math.Round(activeLiveFps, 0) : 0;
                 double liveFrameMs = isGame && activeFrameMs > 0 && activeFrameMs < 2000 ? Math.Round(activeFrameMs, 1) : 0;
 
@@ -1961,7 +2042,11 @@ public sealed class GameMetricsOverlayService : IDisposable
                     FrameSource = measurement.Source??"",
                     MeasurementTick = measurement.At,
                     MeasuredFps = measurement.Fps,
-                    SessionFrames = _frameTimesMs.Count,
+                    SessionFrames = _sessionFrames.Count,
+                    MeasuredSeconds=Math.Round(_sessionFrames.Seconds,1),
+                    CaptureState=!isGame?"Idle":!autoRec?"Recording off":activeNewFrames.Count>0?
+                        (usingPresentMon?"PresentMon":"RTSS"):!isRtssGame && !permitFallback?"Fallback off":
+                        DateTime.UtcNow<_presentMonBackoffUntilUtc?"PresentMon unavailable":"Waiting for frame data",
                     SessionSec = Math.Round(dur, 0),
                     LiveFps = liveFps,
                     AvgFps = m.avgFps,
@@ -2048,16 +2133,11 @@ public sealed class GameMetricsOverlayService : IDisposable
     {
         if (_sessPid == 0 || string.IsNullOrWhiteSpace(_sessExe)) return;
         double dur = (DateTime.UtcNow - _sessStartUtc).TotalSeconds;
-        if (dur >= 15.0 && _frameTimesMs.Count >= 90)
+        if (dur >= 15.0 && _sessionFrames.Count >= 90 && _sessionFrames.Seconds >= 2)
         {
-            var warmTrimmed = TrimWarmupFrames(_frameTimesMs, 15.0, out bool warmupTrimmed);
-            var evalFrames = FilterTeardownAndLoadFreezeFrames(warmTrimmed, out _);
-            double evalDur = Math.Max(5.0, evalFrames.Sum() / 1000.0);
-            var m = ComputeMetrics(evalFrames, evalDur);
-            var pcts = ComputePercentilesMs(evalFrames);
-            double avgGpuBusy = 0;
+            var m = _sessionFrames.Read(_floorMs,_multiple);
             var busySnap = _sessionGpuBusyMs.ToList();
-            if (busySnap.Count > 0) avgGpuBusy = Math.Round(busySnap.Average(), 2);
+            double avgGpuBusy = _busyCount>0?Math.Round(_busySum/_busyCount,2):0;
             double avgGpuPwr = _gpuPwrSamples > 0 ? Math.Round(_sumGpuPwr / _gpuPwrSamples, 1) : 0;
             var sess = new GamePerfSession
             {
@@ -2065,10 +2145,14 @@ public sealed class GameMetricsOverlayService : IDisposable
                 Source = "live",
                 Api = _sessApi,
                 DurationSec = Math.Round(dur, 1),
-                Frames = evalFrames.Count,
+                Frames = _sessionFrames.Count,
+                GameKey=_gameKey,WindowSize=_windowSize,Scheduling=_scheduling,
+                SampleSeconds=Math.Round(_sessionFrames.Seconds,2), CaptureBackend=_captureBackend, OutputMode=_outputMode,
+                FrameScope="All valid captured frames including loads. Timeline shows up to the last 18000 frames.",
+                StutterThresholdMs=m.threshold,
                 AvgFps = m.avgFps, Low1Fps = m.low1Fps, Low01Fps = m.low01Fps,
                 MinFps = m.minFps, MaxFps = m.maxFps, AvgFrameMs = m.avgMs,
-                P50Ms = pcts.p50, P95Ms = pcts.p95, P99Ms = m.p99Ms, P999Ms = pcts.p999,
+                P50Ms = m.p50, P95Ms = m.p95, P99Ms = m.p99Ms, P999Ms = m.p999,
                 AvgGpuBusyMs = avgGpuBusy,
                 AvgCpuWaitMs = avgGpuBusy > 0 ? Math.Round(Math.Max(0, m.avgMs - avgGpuBusy), 2) : 0,
                 FpsPerWatt = avgGpuPwr > 10 ? Math.Round(m.avgFps / avgGpuPwr, 3) : 0,
@@ -2086,8 +2170,8 @@ public sealed class GameMetricsOverlayService : IDisposable
                 MaxEdcLimitPct = Math.Round(_maxEdcPct, 0),
                 MaxThermalLimitPct = Math.Round(_maxThermPct, 0),
                 EarlySpikePct = _totalLiveStutters > 0 ? Math.Round(100.0 * _earlyStutters / _totalLiveStutters, 0) : 0,
-                WarmupTrimmed = warmupTrimmed,
-                FrameTimelineMs = DownsampleTimeline(evalFrames, 120),
+                WarmupTrimmed = false,
+                FrameTimelineMs = DownsampleTimeline(_frameTimesMs.ToList(), 120),
                 GpuBusyTimelineMs = DownsampleTimeline(busySnap, 120),
                 TopBgProcesses = _sessBgCulprits.ToList(),
                 WheaDelta = Math.Max(0, (_hwCache.whea ?? 0) - _sessWheaStart)
@@ -2110,6 +2194,7 @@ public sealed class GameMetricsOverlayService : IDisposable
         _sessPid = 0;
         _sessExe = "";
         _sessApi = "";
+        _sessionFrames.Clear();
         _frameTimesMs.Clear();
     }
 
@@ -2293,7 +2378,7 @@ public sealed class GameMetricsOverlayService : IDisposable
                 low01 = (uint)Marshal.ReadInt32(p, chosenOff + 9180);
             }
 
-            if (pid == _sessPid && bufPos != _lastRtssBufPos && bufPos < 1024 && _lastRtssBufPos < 1024)
+            if (pid == _rtssPid && bufPos != _lastRtssBufPos && bufPos < 1024 && _lastRtssBufPos < 1024)
             {
                 int delta = (int)((bufPos - _lastRtssBufPos + 1024) % 1024);
                 for (int k = delta; k >= 1; k--)

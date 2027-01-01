@@ -3757,7 +3757,31 @@ public sealed partial class HydraParityService : IDisposable
         if (setupExe != null && (hasRepackBins || nonHelperExes.Count == 0))
             return (setupExe, true);
 
-        if (nonHelperExes.Count == 0) return (allExes[0], false);
+        if (nonHelperExes.Count == 0)
+        {
+            var installer = allExes.FirstOrDefault(f =>
+                Path.GetFileName(f).StartsWith("setup_", StringComparison.OrdinalIgnoreCase));
+            return installer is null ? ("", false) : (installer, true);
+        }
+
+        // Match a client only when its companion tool is in the same directory.
+        // Never let a nested tool in a backup folder override a working installation.
+        var candidates = new HashSet<string>(allExes, StringComparer.OrdinalIgnoreCase);
+        var clients = nonHelperExes.Where(f =>
+        {
+            var relative = Path.GetRelativePath(folder, f);
+            if (relative.Split('\\', '/').SkipLast(1).Any(seg => seg.StartsWith('_'))) return false;
+            string? companion = Path.GetFileName(f).ToLowerInvariant() switch
+            {
+                "cs2.exe" => "vconsole2.exe",
+                "hl.exe" => "hlds.exe",
+                "lotrbfme.exe" => "worldbuilder.exe",
+                "rdr.exe" => "PlayRDR.exe",
+                _ => null
+            };
+            return companion != null && candidates.Contains(Path.Combine(Path.GetDirectoryName(f)!, companion));
+        }).Take(2).ToList();
+        if (clients.Count == 1) return (clients[0], false);
 
         string folderLeaf = Path.GetFileName(folder.TrimEnd('\\', '/')) ?? "";
         // Convert Roman numerals II/III/IV -> 2/3/4 for stem matching (e.g. "Hades II" -> "hades2")
@@ -3805,7 +3829,28 @@ public sealed partial class HydraParityService : IDisposable
             .OrderByDescending(x => x.Score)
             .First();
 
-        return (ranked.Path, false);
+        return (PreferPairedClient(folder, ranked.Path), false);
+    }
+
+    // Both saved render hints and size-based folder scans can point to an auxiliary
+    // program. Require a known layout and an existing client inside this installation.
+    internal static string PreferPairedClient(string folder, string selected)
+    {
+        string? client = Path.GetFileName(selected).ToLowerInvariant() switch
+        {
+            "hoblauncher.exe" => "HOB.exe",
+            "mod manager.exe" when selected.EndsWith(@"\SMF\Mod Manager\Mod Manager.exe", StringComparison.OrdinalIgnoreCase)
+                => @"..\..\Retail\HITMAN3.exe",
+            "language.exe" => @"GameData\sweaw.exe",
+            "lotr the return of the king tm_ez.exe" when selected.EndsWith(@"\Support\LOTR The Return of the King tm_EZ.exe", StringComparison.OrdinalIgnoreCase)
+                => @"..\ROTK.exe",
+            _ => null
+        };
+        if (client == null) return selected;
+        string candidate = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(selected)!, client));
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar;
+        return candidate.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(candidate)
+            ? candidate : selected;
     }
 
     public static bool IsSecondaryOrHelperExecutable(string? path)
@@ -5901,7 +5946,7 @@ public sealed partial class HydraParityService : IDisposable
     [GeneratedRegex(@"(?i)(trial|demo|benchmark|dedicated|server|srv|editor|modtools|publish|workshop|uploader|authoring|reporter|launcher_helper|config|settings|setup|patch|crashdumper)$")]
     private static partial Regex SecondaryOrCrashStemRx();
 
-    [GeneratedRegex(@"^(?i)(unins\d*|uninstall|UnityCrashHandler\d*|CrashReportClient|CrashSender\d*|CrashHandler\d*|.*CrashDumper.*|crashpad_handler|BugSplat.*|BsSndRpt\d*|F10|UE4PrereqSetup.*|UEPrereqSetup.*|DXSETUP|dxwebsetup|vc_redist.*|vcredist.*|dotnet.*|oalinst|PhysX.*|EasyAntiCheat.*|EAAntiCheat.*|EOSBootstrapper.*|BEService.*|BattlEye.*|QuickSFV|Verify.*|LanguageSelector|Launcher_helper|ActivationUI|Touchup|Cleanup|CaptiveAppEntry|SaveConverter|ShaderConverter|PeacockPatcher|PATCH|Setup|SierraUp|Join_by_IP|lithtechdev|NolfServ|NOLF2Srv|NOLFTools.*|FRED2.*|qtfred.*|ProtoInput.*|EasyHook.*|Nucleus\.IJ.*|cnc-ddraw.*|dgVoodooCpl|IPXConfig|elementviewer|hammer|hammerplusplus|hlmv|hlfaceposer|studiomdl|vrad.*|vvis.*|vbsp.*|bspzip|captioncompiler|dcsetup|wmad|logagent|_wmanscp|DEdit|FxED|lipcompiler|LithRez|LTC|LTDMTest|ModelEdit|Model_Packer|RenderStylesEditor|RenderStylesViewer|RenderStyle_Packer|TSCompiler|WaveEdit|WinLTC|winpacker)\.exe$")]
+    [GeneratedRegex(@"^(?i)(unins\d*|uninstall|UnityCrashHandler\d*|CrashReportClient|CrashSender\d*|CrashHandler\d*|.*CrashDumper.*|crashpad_handler|BugSplat.*|BsSndRpt\d*|F10|UE4PrereqSetup.*|UEPrereqSetup.*|DXSETUP|dxwebsetup|vc_redist.*|vcredist.*|dotnet.*|oalinst|PhysX.*|EasyAntiCheat.*|EAAntiCheat.*|EOSBootstrapper.*|BEService.*|BattlEye.*|QuickSFV|Verify.*|LanguageSelector|Launcher_helper|ActivationUI|Touchup|Cleanup|CaptiveAppEntry|SaveConverter|ShaderConverter|PeacockPatcher|PATCH|Setup|setup_.*|hlds|vconsole2|worldbuilder|Rockstar-Games-Launcher|Social-Club-Setup|SierraUp|Join_by_IP|lithtechdev|NolfServ|NOLF2Srv|NOLFTools.*|FRED2.*|qtfred.*|ProtoInput.*|EasyHook.*|Nucleus\.IJ.*|cnc-ddraw.*|dgVoodooCpl|IPXConfig|elementviewer|hammer|hammerplusplus|hlmv|hlfaceposer|studiomdl|vrad.*|vvis.*|vbsp.*|bspzip|captioncompiler|dcsetup|wmad|logagent|_wmanscp|DEdit|FxED|lipcompiler|LithRez|LTC|LTDMTest|ModelEdit|Model_Packer|RenderStylesEditor|RenderStylesViewer|RenderStyle_Packer|TSCompiler|WaveEdit|WinLTC|winpacker)\.exe$")]
     private static partial Regex HelperOrRedistExeRx();
 
     [GeneratedRegex(@"(?i)\.(part\d+|7z|zip|rar)$")]

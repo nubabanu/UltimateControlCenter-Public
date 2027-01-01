@@ -1226,10 +1226,11 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             try
             {
                 var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(_inventoryDiskCachePath);
-                if (age.TotalHours < 24)
+                if (age.TotalHours < 24 && (!File.Exists(_scanCachePath) ||
+                    File.GetLastWriteTimeUtc(_inventoryDiskCachePath)>=File.GetLastWriteTimeUtc(_scanCachePath)))
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(_inventoryDiskCachePath));
-                    if (doc.RootElement.TryGetProperty("targetSchema", out var schema) && schema.TryGetInt32(out int version) && version == 14
+                    if (doc.RootElement.TryGetProperty("targetSchema", out var schema) && schema.TryGetInt32(out int version) && version == 15
                         && doc.RootElement.TryGetProperty("counts", out var cntEl) && cntEl.TryGetProperty("deltaPatchesReady", out _))
                     {
                         var cloned = doc.RootElement.Clone();
@@ -1501,7 +1502,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
                         cachedUpd.UpdateAvailable = false;
                         cachedUpd.UpdateConfidence = "unknown";
                         cachedUpd.LatestVersion = localVer;
-                        cachedUpd.SummaryNote = $"Up to date ({localVer}).";
+                        cachedUpd.SummaryNote = "No comparable newer offer remains. Check the launcher.";
                     }
                     else if (stillNewer.Count > 0)
                     {
@@ -1514,17 +1515,19 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             if (channel == "GOG" && cachedUpd != null)
             {
                 // Self-heal standalone GOG folders whose on-disk goggame-*.id buildId already matches upstream GOG build_id
-                if (!string.IsNullOrEmpty(localGogBuildId)
+                if (!string.IsNullOrWhiteSpace(localGogId) && localGogId==cachedUpd.ResolvedGogId
+                    && !cachedUpd.UpdateAvailable
+                    && !string.IsNullOrWhiteSpace(localGogBuildId)
                     && !string.IsNullOrEmpty(cachedUpd.ResolvedGogBuildId)
                     && string.Equals(localGogBuildId, cachedUpd.ResolvedGogBuildId, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.IsNullOrWhiteSpace(cachedUpd.LatestVersion) && versionSource != "User Pinned" && versionSource != "UCC Update Ledger")
+                    if (cachedUpd.LatestSource=="GOG Official Builds API" && !string.IsNullOrWhiteSpace(cachedUpd.LatestVersion) && versionSource != "User Pinned" && versionSource != "UCC Update Ledger")
                     {
                         localVer = cachedUpd.LatestVersion;
                         versionSource = "GOG Build ID (.id)";
                     }
                     cachedUpd.UpdateAvailable = false;
-                    cachedUpd.UpdateConfidence = "unknown";
+                    cachedUpd.UpdateConfidence = "up-to-date";
                     cachedUpd.SummaryNote = $"Up to date (GOG Build {localGogBuildId} / {localVer}).";
                 }
                 // Downgrade stale gog-official candidates on standalone offline GOG copies not registered in GOG Galaxy
@@ -1549,7 +1552,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             {
                 cachedUpd.UpdateAvailable = false;
                 cachedUpd.UpdateConfidence = "unknown";
-                cachedUpd.SummaryNote = $"Up to date ({localVer}).";
+                cachedUpd.SummaryNote = $"Reported versions match ({localVer}). Verify the build in the launcher.";
             }
             if (channel == "Steam" && !steamQueuedUpdate && string.IsNullOrWhiteSpace(ov?.GitHubRepo) && cachedUpd?.UpdateAvailable == true)
             {
@@ -1558,7 +1561,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
                 cachedUpd.LatestVersion = localVer;
                 cachedUpd.SummaryNote = "No queued Steam download. Latest build has not been compared.";
             }
-            if (channel != "Steam" && cachedUpd == null && !(ov?.IgnoreUpdates ?? false))
+            if (channel is "GOG" or "Epic" or "DRM-Free" && installationStamp!="" && cachedUpd == null && !(ov?.IgnoreUpdates ?? false))
                 unscannedNonSteamCnt++;
             bool hasUpdate = steamQueuedUpdate || (cachedUpd?.UpdateAvailable == true && !(ov?.IgnoreUpdates ?? false));
             var delivery = ClassifyUpdateDelivery(channel, steamQueuedUpdate, hasUpdate, cachedUpd);
@@ -1618,6 +1621,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
                 hasFullRedownload = delivery.HasFullRedownload,
                 deltaPatchCandidateSize = delivery.DeltaPatchSize,
                 fullBuildCandidateSize = delivery.FullBuildSize,
+                coverage=Coverage(channel,ov?.IgnoreUpdates??false,installationStamp,stmStat!=null,hasUpdate || stmStat?.CheckLauncher==true,cachedUpd),
                 upstream = cachedUpd
             }));
         }
@@ -1625,7 +1629,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
         var resultPayload = new
         {
             ok = true,
-            targetSchema = 14,
+            targetSchema = 15,
             totalInstalled = steamCnt + drmFreeCnt + gogCnt + epicCnt + otherCnt,
             counts = new
             {
@@ -1654,7 +1658,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             try
             {
                 string tmp = _inventoryDiskCachePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(resultPayload), new UTF8Encoding(false));
+                File.WriteAllText(tmp, JsonSerializer.Serialize(resultPayload,UccJson.Web), new UTF8Encoding(false));
                 File.Move(tmp, _inventoryDiskCachePath, overwrite: true);
             }
             catch { }
@@ -1924,16 +1928,37 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
         return await CheckGameRowInternalAsync(g, includeHydraSources, epic, isBatchScan: false);
     }
 
+    internal static string Coverage(string channel,bool ignored,string stamp,bool steamVerified,bool offer,CachedUpstreamCheckResult? check)
+    {
+        if(ignored)return "Skipped";
+        if(channel=="Steam")return !steamVerified?"Verify installation":offer?"Check launcher":"Manifest only";
+        if(string.IsNullOrEmpty(stamp))return "Verify installation";
+        if(channel is not ("GOG" or "Epic" or "DRM-Free") && check==null)return "Check launcher";
+        if(check==null || check.TargetStamp!=stamp)return "Unchecked";
+        if(offer)return "Review offer";
+        return check.UpdateConfidence=="up-to-date"?"Matched at check":"Inconclusive";
+    }
+
+    private readonly SemaphoreSlim _libraryScanGate = new(1,1);
     public async Task<object> ScanLibraryUpdatesAsync(string scope = "drmfree-and-gog", int maxGames = 80)
     {
+        if(!await _libraryScanGate.WaitAsync(0))
+            return new {ok=false,message="A library scan is already running. Refresh after it finishes."};
+        try { return await ScanBatchAsync(scope,maxGames); }
+        finally { _libraryScanGate.Release(); }
+    }
+
+    private async Task<object> ScanBatchAsync(string scope,int maxGames)
+    {
         // scope: all | drmfree | gog | epic | drmfree-and-gog
-        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all"));
+        var invNode = JsonSerializer.SerializeToNode(GetInstalledGamesUpdateInventory("all",forceRefresh:true));
         var allRows = invNode?["games"]?.AsArray()?.OfType<JsonObject>().ToList() ?? new();
 
         var targets = allRows
             .Where(r =>
             {
-                if (r["ignoreUpdates"]?.GetValue<bool>() == true) return false;
+                if (r["ignoreUpdates"]?.GetValue<bool>() == true || string.IsNullOrWhiteSpace(r["targetStamp"]?.ToString()))return false;
+                if(scope=="unchecked")return r["coverage"]?.ToString()=="Unchecked";
                 string ch = r["channel"]?.ToString() ?? "";
                 return scope.ToLowerInvariant() switch
                 {
@@ -1946,6 +1971,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
                 };
             })
             .OrderBy(r => r["upstream"] != null ? 1 : 0) // Unscanned titles first so successive scans sweep 100% of the library!
+            .ThenBy(r=>r["upstream"]?["CheckedAtIso"]?.ToString()??r["upstream"]?["checkedAtIso"]?.ToString()??"",StringComparer.Ordinal)
             .ThenByDescending(r =>
             {
                 string ch = r["channel"]?.ToString() ?? "";
@@ -1957,16 +1983,17 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
                 if (typedVer) return 2;
                 return 1;
             })
-            .Take(Math.Clamp(maxGames, 1, 500))
+            .Take(scope is "unchecked" or "supported" ? int.MaxValue : Math.Clamp(maxGames, 1, 500))
             .ToList();
 
         // Pre-check Legendary Epic updates once in batch
         var legendaryMap = new Dictionary<string, (string OldVer, string NewVer)>(StringComparer.OrdinalIgnoreCase);
-        if (scope.ToLowerInvariant() is "all" or "epic" or "drmfree-and-gog")
+        if (targets.Any(g=>g["channel"]?.ToString()=="Epic"))
         {
-            var legUpds = await _hydraParity.CheckLegendaryUpdatesListAsync();
+            try { var legUpds = await _hydraParity.CheckLegendaryUpdatesListAsync();
             foreach (var lu in legUpds)
-                legendaryMap[lu.AppName] = (lu.OldVersion, lu.NewVersion);
+                legendaryMap[lu.AppName] = (lu.OldVersion, lu.NewVersion); }
+            catch (Exception ex) { _runner.Log("Game Updater","Epic scan unavailable: "+ex.GetType().Name); }
         }
 
         using var sem = new SemaphoreSlim(14, 14);
@@ -1974,6 +2001,19 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
         {
             await sem.WaitAsync();
             try { return await CheckGameRowInternalAsync(row, includeHydraSources: true, legendaryMap, isBatchScan: true); }
+            catch(Exception ex) when(ex is not OperationCanceledException)
+            {
+                var failed=new CachedUpstreamCheckResult
+                {
+                    GameId=row["id"]?.ToString()??"",
+                    TargetStamp=row["targetStamp"]?.ToString()??"",
+                    CheckedAtIso=DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
+                    UpdateConfidence="unknown",
+                    SummaryNote="Scan failed: "+ex.GetType().Name
+                };
+                if(failed.GameId.Length>0)lock(_lock){_scanCache[failed.GameId]=failed;}
+                return failed;
+            }
             finally { sem.Release(); }
         });
 
@@ -1983,7 +2023,10 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             SaveIdCacheLocked();
             SaveScanCacheLocked();
         }
+        var inventory=GetInstalledGamesUpdateInventory("all",forceRefresh:true);
         int updatesFound = results.Count(r => r.UpdateAvailable);
+        int matched=results.Count(r=>!r.UpdateAvailable && r.UpdateConfidence=="up-to-date");
+        int unresolved=results.Length-updatesFound-matched;
 
         _runner.Log("Game Updater", $"Scanned {results.Length} installed game(s) ({scope}) -> {updatesFound} update(s) available.");
         return new
@@ -1992,10 +2035,8 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             scannedCount = results.Length,
             updatesFoundCount = updatesFound,
             scope,
-            inventory = GetInstalledGamesUpdateInventory("all"),
-            message = updatesFound > 0
-                ? $"Found {updatesFound} game(s) with newer upstream builds/patches across {results.Length} scanned titles!"
-                : $"Checked {results.Length} installed game(s) — all scanned builds match latest upstream releases!"
+            inventory, matched, unresolved,
+            message = $"Checked {results.Length} records · {updatesFound} potential offers · {matched} version matches · {unresolved} unresolved. The queue filters offers against installed versions. No patches installed."
         };
     }
 
@@ -3834,11 +3875,16 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
 
         try
         {
-            var scan = JsonSerializer.SerializeToNode(await ScanLibraryUpdatesAsync("drmfree-and-gog", 120));
-            drmAndGogUpdates = scan?["updatesFoundCount"]?.GetValue<int>() ?? 0;
-            actions.Add($"GOG and standalone · {drmAndGogUpdates} offers across {scan?["scannedCount"]} checks");
+            var scan = JsonSerializer.SerializeToNode(await ScanLibraryUpdatesAsync("supported", 120));
+            if(scan?["ok"]?.GetValue<bool>()!=true)
+                unavailable.Add(scan?["message"]?.ToString()??"GOG, Epic and standalone scan");
+            else
+            {
+                drmAndGogUpdates = scan["updatesFoundCount"]?.GetValue<int>() ?? 0;
+                actions.Add($"GOG, Epic and standalone · {drmAndGogUpdates} potential offers across {scan["scannedCount"]} checks");
+            }
         }
-        catch { unavailable.Add("GOG and standalone"); }
+        catch { unavailable.Add("GOG, Epic and standalone"); }
         if (unavailable.Count > 0) actions.Add("Unavailable · " + string.Join(", ", unavailable));
         actions.Add("Installation remains unverified.");
         string summary = string.Join(" • ", actions);

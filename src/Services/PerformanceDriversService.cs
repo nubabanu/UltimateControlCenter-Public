@@ -617,7 +617,7 @@ if ($dgpu) {
                 {
                     new { label = "AFMF (Fluid Motion Frames)", recommended = "OFF", note = "Stored in Adrenalin GUI DB (gmdb.blb) — keep OFF for Zero Frame Gen & low latency." },
                     new { label = "Radeon Super Resolution (RSR)", recommended = "OFF", note = "Use OptiScaler / in-game upscaling instead so HUD stays sharp." },
-                    new { label = "Radeon Anti-Lag", recommended = "ON", note = "Standard Anti-Lag 1 is safe across DX11/DX12 games." },
+                    new { label = "Radeon Anti-Lag", recommended = "Compare per game", note = "Look for Anti-Lag 2 in supported games. Test input response and frame pacing with one latency control at a time." },
                     new { label = "Radeon Image Sharpening (RIS)", recommended = "OFF (global)", note = "Only enable 15–25% per-game on soft TAA if OptiScaler CAS is OFF." }
                 };
 
@@ -936,7 +936,7 @@ if ($dgpu) {
         var checklist = new[]
         {
             new { label = "NVIDIA Shader Cache Size", recommended = "10 GB or 100 GB", note = "NVIDIA Control Panel -> Manage 3D Settings -> Shader Cache Size -> 10 GB+ prevents DX12 open-world traversal stutter." },
-            new { label = "NVIDIA Reflex / Low Latency Mode", recommended = "ON (In-Game Reflex) / Global On", note = "Eliminates GPU render-queue input latency when GPU utilization hits 99%." },
+            new { label = "NVIDIA Reflex / Low Latency Mode", recommended = "In-game Reflex where supported", note = "Compare response and frame pacing with Reflex on and off. Check the per-game driver setting if Reflex is unavailable." },
             new { label = "HAGS + DLSS 3/4 Frame Generation", recommended = "HAGS ON for RTX 40/50", note = "Windows HAGS must remain ON for DLSS Frame Generation & Reflex Frame Warp." },
             new { label = "G-Sync + V-Sync + -3 FPS Cap", recommended = "G-Sync ON + NVCP V-Sync ON", note = "Pair G-Sync with RTSS/NVCP cap ~3–5% below max Hz for tear-free minimum latency." }
         };

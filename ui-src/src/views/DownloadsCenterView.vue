@@ -23,6 +23,21 @@ const updatesInventory = ref(null);
 const updatesDash = ref(null);
 const updateChannelFilter = ref('all'); // all | DRM-Free | GOG | Epic | Steam
 const scanUpdatesBusy = ref(false);
+const coverageSearch = ref('');
+const selectedCoverage = ref('all');
+const coverageRows = computed(() => (updatesInventory.value?.games || []).map(g=>({
+  ...g, coverage:g.coverage || (g.ignoreUpdates?'Skipped':g.channel==='Steam'?(g.hasUpdate?'Check launcher':'Manifest only'):
+    !g.targetStamp?'Verify installation':g.hasUpdate?'Review offer':!g.upstream?'Unchecked':
+    g.upstream.updateConfidence==='up-to-date'?'Matched at check':'Inconclusive')
+})));
+const coverageCounts = computed(()=>coverageRows.value.reduce((acc,g)=>{
+  acc[g.coverage]=(acc[g.coverage]||0)+1;
+  return acc;
+},{}));
+const filteredCoverage = computed(()=>coverageRows.value.filter(g=>
+  (selectedCoverage.value==='all'||g.coverage===selectedCoverage.value) &&
+  (g.name+' '+g.channel).toLowerCase().includes(coverageSearch.value.trim().toLowerCase())
+));
 const updateAllBusy = ref(false);
 const batchPatchBusy = ref(false);
 const patchingGameId = ref('');
@@ -422,7 +437,7 @@ const allUnifiedGameUpdates = computed(() => {
       steamAppId: g.steamAppId || '',
       installDir: g.installDir || '',
       localVersion: g.localVersion || 'Installed',
-      latestVersion: g.upstream?.latestVersion || (stmLive ? 'Steam Depot Update' : 'Newer Build'),
+      latestVersion: g.upstream?.latestVersion || (stmLive ? 'Check Steam' : 'Verify build'),
       latestSource: g.upstream?.latestSource || (g.channel === 'Steam' ? 'Steam Client Manifest' : g.channel),
       summaryNote: g.upstream?.summaryNote || '',
       officialPatchUrl: g.upstream?.officialPatchUrl || '',
@@ -450,7 +465,7 @@ const allUnifiedGameUpdates = computed(() => {
       steamAppId: String(appId),
       installDir: '',
       localVersion: 'Installed',
-      latestVersion: 'Steam Depot Update',
+      latestVersion: 'Check Steam',
       latestSource: 'Steam Client Manifest',
       summaryNote: '',
       officialPatchUrl: '',
@@ -491,12 +506,6 @@ function countUpdatesByChannel(ch) {
 }
 
 const unscannedNonSteamCount = computed(() => Number(updatesInventory.value?.counts?.unscannedNonSteam || 0));
-const totalNonSteamInstalled = computed(() => {
-  const c = updatesInventory.value?.counts;
-  if (!c) return 0;
-  return (c.drmFree || 0) + (c.gog || 0) + (c.epic || 0) + (c.other || 0);
-});
-
 function channelBadgeClass(ch) {
   if (ch === 'DRM-Free') return 'badge-amber';
   if (ch === 'GOG') return 'badge-purple';
@@ -505,11 +514,11 @@ function channelBadgeClass(ch) {
   return 'badge-teal';
 }
 
-async function scanNonSteamUpdatesFromQueue() {
+async function scanNonSteamUpdatesFromQueue(remaining = false) {
   scanUpdatesBusy.value = true;
   try {
     showNotice('Scanning all DRM-Free Standalone, GOG & Epic installed games against GOG Public Builds, Hydra 24-Source Feeds, Steam Patchnotes & GitHub Releases...');
-    const r = await api('/api/updates/scan', { scope: 'drmfree-and-gog', maxGames: 300 });
+    const r = await api('/api/updates/scan', { scope: remaining ? 'unchecked' : 'supported', maxGames: 500 });
     if (r?.inventory?.ok) updatesInventory.value = r.inventory;
     showNotice(r?.message || 'Completed upstream update scan across DRM-Free, GOG & Epic games!', !r?.ok);
     await pollAll(true);
@@ -1137,22 +1146,25 @@ async function clearAllDownloadsFilters() {
     <!-- UNIFIED ALL-CHANNEL GAME UPDATES (DRM-FREE, GOG, EPIC, HYDRA, GITHUB & STEAM!) -->
     <div v-if="domainFilter === 'all' || domainFilter === 'game'" class="card accent-amber" style="margin-bottom:14px;">
       <div class="card-title">
-        <span>Game Updates Available — All Stores &amp; DRM-Free ({{ allUnifiedGameUpdates.length }})</span>
+        <span>Game update offers &amp; launcher checks ({{ allUnifiedGameUpdates.length }})</span>
         <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
+          <button v-if="unscannedNonSteamCount" class="btn btn-sm btn-amber" :disabled="scanUpdatesBusy || updateAllBusy" @click="scanNonSteamUpdatesFromQueue(true)">
+            Check remaining ({{ unscannedNonSteamCount }})
+          </button>
           <button
             class="btn btn-sm btn-amber"
-            :disabled="scanUpdatesBusy"
-            @click="scanNonSteamUpdatesFromQueue"
+            :disabled="scanUpdatesBusy || updateAllBusy"
+            @click="scanNonSteamUpdatesFromQueue(false)"
             title="Checks all installed DRM-Free Standalone folders, GOG builds &amp; Epic games against GOG Content-System, Hydra 24-Source Feeds, Steam Patchnotes &amp; GitHub Releases"
           >
             <BreezeIcon name="refresh" :size="11" />
-            {{ scanUpdatesBusy ? 'Scanning DRM-Free & GOG...' : (unscannedNonSteamCount > 0 ? `Scan DRM-Free, GOG & Epic (${unscannedNonSteamCount} Unchecked)` : 'Re-Scan DRM-Free, GOG & Epic') }}
+            {{ scanUpdatesBusy ? 'Checking versions…' : 'Check all DRM-free, GOG & Epic' }}
           </button>
           <button
             class="btn btn-sm btn-teal"
-            :disabled="updateAllBusy"
+            :disabled="updateAllBusy || scanUpdatesBusy"
             @click="runUpdateAllFromQueue"
-            title="Queues Steam updates, Headless Epic Legendary updates, RenoDX HDR shader updates, and scans DRM-Free &amp; GOG upstream builds"
+            title="Check launcher manifests, upstream versions and HDR mod availability. No automatic installation."
           >
             <BreezeIcon name="refresh" :size="11" />
             {{ updateAllBusy ? 'Scanning All...' : 'Scan All & HDR Mods' }}
@@ -1177,7 +1189,32 @@ async function clearAllDownloadsFilters() {
         </div>
       </div>
       <div class="card-sub">
-        Unified across <strong>DRM-Free Standalone</strong>, <strong>GOG</strong>, <strong>Epic / Legendary</strong>, <strong>Hydra 24-Source / GitHub</strong>, and <strong>Steam</strong> ({{ totalNonSteamInstalled }} non-Steam installed games tracked • Save &amp; RenoDX HDR Mod Shield active on in-place patches).
+        <template v-if="updatesInventory">
+          {{ coverageRows.length }} installed records · {{ coverageCounts.Unchecked || 0 }} unchecked · {{ coverageCounts.Inconclusive || 0 }} inconclusive ·
+          {{ coverageCounts['Matched at check'] || 0 }} version matches · {{ coverageCounts['Manifest only'] || 0 }} Steam manifest only
+          <p>Offers may be announcements or replacement builds. A quiet launcher queue does not prove that the latest build is installed. Updates can replace mods and settings. Review the source, edition, save backup and rollback options before installing.</p>
+          <details>
+            <summary>Review every installed record ({{ filteredCoverage.length }})</summary>
+            <div class="btn-row" style="flex-wrap:wrap;margin:8px 0">
+              <input v-model="coverageSearch" class="input" type="search" placeholder="Find game or store" aria-label="Find game or store">
+              <select v-model="selectedCoverage" class="select" aria-label="Filter by version evidence">
+                <option value="all">All checks</option>
+                <option v-for="(n,k) in coverageCounts" :key="k" :value="k">{{ k }} ({{ n }})</option>
+              </select>
+              <button class="btn btn-sm btn-teal" @click="refreshInventoryNonBlocking(true)">Refresh local records</button>
+            </div>
+            <div style="max-height:320px;overflow:auto">
+              <div v-for="row in filteredCoverage" :key="row.id" class="setting-row" style="flex-wrap:wrap;gap:8px">
+                <strong>{{ row.name }}</strong> · {{ row.channel }} · {{ row.localVersion || 'Version unknown' }}
+                <span class="badge">{{ row.coverage }}</span>
+                <span v-if="row.channel==='Steam' && row.steamEvidence?.differentTarget">Target build {{ row.steamEvidence.targetBuildId }}</span>
+                <span v-if="row.upstream?.checkedAtIso">{{ row.upstream.checkedAtIso }} · {{ row.upstream.latestSource }} · {{ row.upstream.summaryNote }}</span>
+                <button v-if="row.targetStamp && !row.ignoreUpdates && ['Epic','GOG','DRM-Free'].includes(row.channel)" class="btn btn-sm btn-teal" :disabled="!!checkingGameId || scanUpdatesBusy || updateAllBusy" @click="refreshSingleGameFromQueue(row)">Check version</button>
+              </div>
+            </div>
+          </details>
+        </template>
+        <span v-else>Loading installed versions…</span>
       </div>
 
       <div class="btn-row" style="flex-wrap:wrap;gap:5px;margin-bottom:10px;">
@@ -1219,9 +1256,9 @@ async function clearAllDownloadsFilters() {
       </div>
 
       <div v-if="!visibleGameUpdates.length" style="font-size:12px;color:var(--text-muted);padding:8px 4px;">
-        No pending updates in this channel filter right now.
+        No visible offers in this filter. Check the coverage above.
         <template v-if="unscannedNonSteamCount > 0">
-          <strong>{{ unscannedNonSteamCount }}</strong> DRM-Free / GOG / Epic installed games haven't been checked against upstream yet — click <strong>Scan DRM-Free, GOG &amp; Epic</strong> above to check all of them.
+          <strong>{{ unscannedNonSteamCount }}</strong> DRM-Free / GOG / Epic installed games haven't been checked against upstream yet — click <strong>Check remaining</strong> above to check all of them.
         </template>
       </div>
 
@@ -1241,10 +1278,10 @@ async function clearAllDownloadsFilters() {
             <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">
               <template v-if="u.channel === 'Steam' && u.pendingMb > 0">
                 AppID {{ u.steamAppId }} • {{ u.pendingMb }} MB pending • {{ u.pct || 0 }}%
-                <template v-if="u.latestVersion && u.latestVersion !== 'Steam Depot Update'"> • Upstream {{ u.latestVersion }}</template>
+                <template v-if="u.latestVersion && u.latestVersion !== 'Check Steam'"> • Upstream {{ u.latestVersion }}</template>
               </template>
               <template v-else>
-                Installed: <strong>{{ u.localVersion }}</strong> → Latest: <strong style="color:var(--text-emerald);">{{ u.latestVersion }}</strong>
+                Installed: <strong>{{ u.localVersion }}</strong> → Reported: <strong style="color:var(--text-emerald);">{{ u.latestVersion }}</strong>
                 <template v-if="u.latestSource"> • Source: {{ u.latestSource }}</template>
                 <template v-if="u.bestCandidate?.fileSize"> ({{ u.bestCandidate.fileSize }})</template>
               </template>

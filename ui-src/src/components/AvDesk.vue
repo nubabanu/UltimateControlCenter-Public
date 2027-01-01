@@ -245,20 +245,27 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   <button class="btn" :disabled="busy||changed||!r.sidecar" @click="run('measure')">{{tr('Measure timing')}}</button>
                 </template>
                 <template v-else>
-                  <div class="signal">{{r.evidence?.hdr}} · {{r.evidence?.engine}} · {{tr('Suggested cap')}} {{r.evidence?.suggested}} FPS</div>
+                  <div class="signal">{{r.evidence?.hdr}} · {{r.evidence?.engine}} · {{tr('Suggested cap')}} {{r.evidence?.session?.targetFps || '—'}} FPS</div>
                   <h3>{{tr('Automatic game session')}} · {{r.evidence?.session?.strategy}}</h3>
+                  <p v-if="r.evidence?.session?.intent">{{tr(r.evidence.session.intent.style)}} · {{tr(r.evidence.session.intent.source)}} · {{tr(r.evidence.session.intent.priority)}} · {{tr(r.evidence.session.intent.output)}} · {{tr(r.evidence.session.intent.motion)}}</p>
+                  <p v-if="r.evidence?.session?.intent && (['shooter','souls','precision'].includes(r.evidence.session.intent.style)||r.evidence.session.intent.goal==='high_fps')">
+                    {{tr('In-game latency option to check')}} · {{r.evidence.latencyOption || tr('Check the rendering GPU and game settings')}}.
+                    {{tr('Support and current setting unverified. Compare on and off in the same scene. A frame cap does not measure input latency.')}}
+                  </p>
                   <p v-if="!r.evidence?.watcher?.enabled || !r.evidence?.watcher?.cpu" class="warn">{{tr('Session watcher or CPU boost is off. Check Automations.')}}</p>
                   <p>{{tr('Foreground only. Uses the active display and audio profile. Skips battery mode, protected sessions and exclusions.')}}</p>
                   <div class="signal">{{r.evidence?.session?.reason}} · {{r.evidence?.session?.priority}} · {{r.evidence?.session?.targetFps}} FPS · {{r.evidence?.session?.pacing}}</div>
                   <div class="av-grid">
+                    <label>{{tr('Gameplay style')}}<select v-model="p.gameStyle"><option v-for="(label,v) in {auto:'Auto',shooter:'Shooter',souls:'Soulslike',story:'Story',precision:'Precision / puzzle',balanced:'Balanced'}" :key="v" :value="v">{{tr(label)}}</option></select></label>
                     <label>{{tr('Scheduling')}}<select v-model="p.session"><option v-for="v in ['auto','balanced','responsive','off']" :key="v" :value="v">{{tr(v)}}</option></select></label>
                     <label>{{tr('GPU preference')}}<select v-model="p.gpu"><option v-for="v in ['auto','keep','prefer']" :key="v" :value="v">{{tr(v)}}</option></select></label>
                     <label>{{tr('Limit existing RTSS profile')}}<input type="checkbox" v-model="p.paceSession" :disabled="p.session==='off'"></label>
-                    <label v-if="r.evidence?.session?.unity||unity">{{tr('Unity resolution')}}<select v-model="p.unityDisplay"><option v-for="v in ['keep','desktop','1080p','borderless']" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                    <label>{{tr('Game display')}}<select v-model="p.unityDisplay"><option v-for="v in ['auto','keep','desktop','1080p','borderless']" :key="v" :value="v">{{tr(v)}}</option></select></label>
                   </div>
                   <p>{{tr('Balanced requests full CPU speed. Responsive also requests Above Normal priority. Existing limits are never raised. Auto GPU keeps explicit choices.')}}</p>
-                  <p v-if="r.evidence?.session?.unity">{{tr('Unity arguments apply to direct launches with no conflicting arguments. Use the preview below for store launches.')}}</p>
-                  <p v-if="r.evidence?.session?.unityArguments">{{r.evidence.session.unityArguments}}</p>
+                  <p v-if="r.evidence?.launchDisplay">{{tr('Saved display request')}} · {{r.evidence.launchDisplay.engine}} · {{tr(r.evidence.launchDisplay.reason)}}
+                    <code v-if="r.evidence.launchDisplay.ready">{{r.evidence.launchDisplay.arguments}}</code>
+                  </p>
                   <details v-if="unity" open>
                     <summary>{{tr('Unity settings across launchers')}}</summary>
                     <p>HKCU · {{unity.location}} · {{tr(unity.backup?'Restore Unity resolution':'Apply Unity resolution')}}</p>
@@ -273,7 +280,7 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
                   <h3>{{tr('Game file changes')}}</h3>
                   <p>{{tr('Save to activate session rules. Preview file edits separately.')}}</p>
                   <div class="av-grid">
-                    <label>{{tr('Quality goal')}}<select v-model="p.quality"><option v-for="v in ['optimal','quality','balanced','high_fps']" :key="v" :value="v">{{tr(v)}}</option></select></label>
+                    <label>{{tr('Quality goal')}}<select v-model="p.quality"><option v-for="(label,v) in {optimal:'Auto',quality:'Maximum Fidelity',balanced:'Balanced',high_fps:'Maximum FPS'}" :key="v" :value="v">{{tr(label)}}</option></select></label>
                     <label>{{tr('FPS cap · 0 keeps current')}}<input v-model.number="p.targetFps" type="number" min="0" :max="r.selected.hz"></label>
                     <label>{{tr('UE render scale')}}<select v-model="p.upscale"><option value="inherit">{{tr('Keep existing')}}</option><option value="native">100%</option><option value="quality">67%</option><option value="balanced">58%</option><option value="performance">50%</option></select></label>
                     <label v-for="(v,k) in {graphics:'VRAM quality',syncHdr:'Sync HDR peak',zeroBlur:'Reduce blur',performance:'Engine settings',skipIntros:'Skip intros'}" :key="k">{{tr(v)}}<input type="checkbox" v-model="p[k]"></label>
