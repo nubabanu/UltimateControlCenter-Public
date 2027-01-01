@@ -1,0 +1,64 @@
+using UltimateControlCenter.Services;
+using Xunit;
+
+namespace UltimateControlCenter.Tests;
+
+public sealed class OverviewSnapshotTests : IDisposable
+{
+    private readonly DirectoryInfo _root=Directory.CreateTempSubdirectory("ucc-overview-");
+    private readonly Lock _gate=new();
+    private string Cache=>Path.Combine(_root.FullName,"overview.json");
+    public void Dispose()=>_root.Delete(true);
+
+    [Fact]
+    public async Task OverviewFlushDoesNotNeedTheReaderLockAndInvalidationRejectsPreparedData()
+    {
+        var work=new PerformanceDriversService.OverviewWork();
+        long generation=(long)await work.Start(false,(_,id)=>Task.FromResult<object>(id));
+        File.WriteAllText(Cache,"[2]");
+        File.WriteAllText(Cache+".prev","[1]");
+        bool Prepared()
+        {
+            var file=_root.GetFiles("*.tmp").SingleOrDefault();
+            if(file==null)return false;
+            try { return File.ReadAllText(file.FullName)=="[3]"; }
+            catch(IOException) { return false; } // The writer still has exclusive access.
+        }
+        bool ready;
+        Task<bool> writer;
+        lock (_gate)
+        {
+            writer=Task.Factory.StartNew(()=>AtomicJsonStore.TryWriteSnapshot(Cache,"[3]",_gate,()=>
+            {
+                Assert.True(_gate.IsHeldByCurrentThread);
+                return work.IsCurrent(generation);
+            }),CancellationToken.None,TaskCreationOptions.LongRunning,TaskScheduler.Default);
+            ready=SpinWait.SpinUntil(Prepared,TimeSpan.FromSeconds(5));
+            work.Invalidate();
+        }
+        Assert.False(await writer);
+        Assert.True(ready,"The writer could not prepare the snapshot while a reader held the overview lock.");
+        Assert.Equal("[2]",File.ReadAllText(Cache));
+        Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void OnlyCurrentValidDataReplacesTheCacheAndItsBackup()
+    {
+        Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[1]",_gate,()=>true));
+        Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[2]",_gate,()=>true));
+        Assert.False(AtomicJsonStore.TryWriteSnapshot(Cache,"[3]",_gate,()=>false));
+        Assert.Throws<InvalidOperationException>(()=>AtomicJsonStore.TryWriteSnapshot(Cache,"[",_gate,()=>true));
+        Assert.Equal("[2]",File.ReadAllText(Cache));
+        Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
+        Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[4]",_gate,()=>true));
+        Assert.Equal("[4]",File.ReadAllText(Cache));
+        Assert.Equal("[2]",File.ReadAllText(Cache+".prev"));
+        File.WriteAllText(Cache,"[broken");
+        Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[5]",_gate,()=>true));
+        Assert.Equal("[5]",File.ReadAllText(Cache));
+        Assert.Equal("[2]",File.ReadAllText(Cache+".prev"));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+}
