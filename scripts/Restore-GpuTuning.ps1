@@ -64,7 +64,7 @@ try {
     if (($Defaults -and $TestSet) -or (($Defaults -or $TestSet) -and $Profile -ne 'Auto') -or
         ($SelectProfile -and ($TestSet -or $WhatIf -or $effProfile -eq 'Auto'))) { throw 'Conflicting GPU request.' }
     # Guard the automatic path under the same mutex as selection and readback.
-    # Never clear a pending recovery on a preview, a manual test or an automatic switch.
+    # Existing pauses block every automatic request, including an automatic return to Stock.
     if (-not $WhatIf -and (Test-Path -LiteralPath $pause) -and
         ($FromAutomation -or (-not $SelectProfile -and -not $Defaults -and -not $TestSet))) {
         throw 'GPU restore paused after a Stock request. Driver settings unverified. Select a profile manually to resume.'
@@ -223,7 +223,9 @@ public static class UccOd8Restore {
     if ($SelectProfile) {
         try {
             Save-Selection
-            if (-not $FromAutomation) { [IO.File]::Delete($pause) }
+            # An automated Stock selection created its own pause under the mutex.
+            # Verified Stock now blocks retuning through gpu-stock.flag instead.
+            if (-not $FromAutomation -or $Defaults) { [IO.File]::Delete($pause) }
             $selected = $true
         }
         catch { throw 'The GPU settings were verified but saving the restore policy failed. Check the selection flags.' }

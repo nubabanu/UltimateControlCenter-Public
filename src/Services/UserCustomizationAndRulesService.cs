@@ -1265,8 +1265,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         CustomAutomationRule? rule;
         lock (_lock) rule = _state.AutomationRules.FirstOrDefault(r => r.Id.Equals(id ?? "", StringComparison.OrdinalIgnoreCase));
         if (rule == null) return new { ok = false, message = "Automation rule not found." };
-        string note = await ExecuteRuleActionAsync(rule);
-        return new { ok = true, message = $"Executed '{rule.Name}': {note}", dashboard = GetFullDashboard() };
+        var receipt = await ExecuteRuleActionAsync(rule);
+        return new { ok = receipt.Ok, message = $"{rule.Name} · {receipt.Message}", dashboard = GetFullDashboard() };
     }
 
     private async Task RunRulesLoopAsync(CancellationToken ct)
@@ -1324,8 +1324,8 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                         _ruleLastFiredUtc[rule.Id] = DateTime.UtcNow;
                         _ = Task.Run(async () =>
                         {
-                            string res = await ExecuteRuleActionAsync(rule);
-                            _runner.Log("Automation Rule", $"Rule '{rule.Name}' fired -> {res}");
+                            var receipt = await ExecuteRuleActionAsync(rule);
+                            _runner.Log("Automation Rule", $"Rule '{rule.Name}' · {receipt.Message}", isError: !receipt.Ok);
                         }, ct);
                     }
                 }
@@ -1359,7 +1359,14 @@ public sealed class UserCustomizationAndRulesService : IDisposable
         return 0;
     }
 
-    public async Task<string> ExecuteRuleActionAsync(CustomAutomationRule rule)
+    // A test run exercises exactly the same policy as the scheduled trigger.
+    private async Task<(bool Ok, string Message)> ExecuteRuleActionAsync(CustomAutomationRule rule)
+    {
+        try { return await RunRuleAsync(rule); }
+        catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    private async Task<(bool Ok, string Message)> RunRuleAsync(CustomAutomationRule rule)
     {
         string val = (rule.ActionValue ?? "").Trim();
         lock (_lock)
@@ -1377,44 +1384,45 @@ public sealed class UserCustomizationAndRulesService : IDisposable
             case "run_scene":
                 if (_occasions != null && !string.IsNullOrEmpty(val))
                 {
-                    await _occasions.ExecuteOccasionAsync(val);
-                    return $"Activated Scene '{val}'";
+                    var scene = await _occasions.ExecuteOccasionAsync(val, fromAutomation: true);
+                    return OccasionsAndEncyclopediaService.StepReceipt(scene, $"Activated scene '{val}'");
                 }
                 break;
             case "switch_display":
                 if (_audio != null)
                 {
                     var hdr = new HdrGuardAndModUpdaterService(_runner);
-                    await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(string.IsNullOrEmpty(val) ? "Toggle" : val, PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch, _runner, _audio, hdr);
-                    return $"Switched Display ({val})";
+                    var display = await NativeDisplaySwitchHelper.ToggleOrSwitchAsync(string.IsNullOrEmpty(val) ? "Toggle" : val, PcProfileManager.Current.AutoPowerOffTvOnDeskSwitch, _runner, _audio, hdr);
+                    return OccasionsAndEncyclopediaService.StepReceipt(display, $"Switched display ({val})");
                 }
                 break;
             case "set_audio_matrix":
                 if (_audio != null && !string.IsNullOrEmpty(val))
                 {
-                    await _audio.SetAudioMatrixModeAsync(val);
-                    return $"Applied Audio Matrix '{val}'";
+                    var matrix = await _audio.SetAudioMatrixModeAsync(val);
+                    return OccasionsAndEncyclopediaService.StepReceipt(matrix, $"Applied audio matrix '{val}'");
                 }
                 break;
             case "set_eq_preset":
                 if (_audio != null && !string.IsNullOrEmpty(val))
                 {
-                    await _audio.ApplyHeadphoneEqPresetOrCustomAsync(val, null, null, null, null, true);
-                    return $"Applied EQ Preset '{val}' (paused Auto Genre EQ so rule sticks)";
+                    var preset = await _audio.ApplyHeadphoneEqPresetOrCustomAsync(val, null, null, null, null, true);
+                    return OccasionsAndEncyclopediaService.StepReceipt(preset, $"Applied EQ preset '{val}'");
                 }
                 break;
             case "set_gpu_profile":
                 if (_hwTv != null && !string.IsNullOrEmpty(val))
                 {
-                    await _hwTv.SetGpuProfileAsync(val);
-                    return $"Set GPU Profile '{val}'";
+                    var profile = await _hwTv.SetGpuProfileAsync(val, fromAutomation: true);
+                    return OccasionsAndEncyclopediaService.StepReceipt(profile, $"Saved GPU preference '{val}'");
                 }
                 break;
             case "launch_target":
                 if (!string.IsNullOrEmpty(val))
                 {
-                    Process.Start(new ProcessStartInfo { FileName = val, UseShellExecute = true });
-                    return $"Launched '{val}'";
+                    using var request = Process.Start(new ProcessStartInfo { FileName = val, UseShellExecute = true });
+                    return request == null ? (false, "Windows did not confirm a new process. Check the target.") :
+                        (true, $"Requested launch of '{val}'");
                 }
                 break;
             case "close_process":
@@ -1423,21 +1431,21 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                     string pn = StripExe(val);
                     if (!pn.Equals("Discord", StringComparison.OrdinalIgnoreCase) && !pn.Equals("UltimateControlCenter", StringComparison.OrdinalIgnoreCase))
                     {
-                        ActiveProcessSnapshotService.CloseOrKillByName(pn, closeMainWindowFirst: true);
-                        return $"Closed process '{pn}'";
+                        int count = ActiveProcessSnapshotService.CloseOrKillByName(pn, closeMainWindowFirst: true);
+                        return count > 0 ? (true, $"Requested close of {count} matching processes") :
+                            (false, $"No close request was confirmed for '{pn}'");
                     }
                 }
                 break;
             case "apply_tweak":
             case "undo_tweak":
                 var outcome=await ExecuteCustomTweakActionAsync(val, rule.ActionType=="apply_tweak"?"apply":"undo",interactive:false);
-                var result=JsonSerializer.SerializeToElement(outcome);
-                return result.TryGetProperty("message",out var message)?message.ToString():"See action history.";
+                return OccasionsAndEncyclopediaService.StepReceipt(outcome, "See action history.");
             case "run_script":
                 if (!string.IsNullOrEmpty(val))
                 {
                     var r = await _runner.RunPsCommandAsync(val, 20000, false, "Automation Rule Script");
-                    return string.IsNullOrWhiteSpace(r.StdOut) ? "Script executed." : r.StdOut.Trim();
+                    return OccasionsAndEncyclopediaService.StepReceipt(r, "Script completed.", "The script failed.");
                 }
                 break;
             case "notify":
@@ -1450,10 +1458,10 @@ public sealed class UserCustomizationAndRulesService : IDisposable
                     severity: "info",
                     source: "Automation Rules");
                 try { _awayAlertNotifier?.Invoke($"Automation Rule: {rule.Name}", msg); } catch { }
-                return msg;
+                return (true, msg);
             }
         }
-        return "Completed";
+        return (false, "The rule is incomplete or its action is unavailable.");
     }
 
     // =========================================================================

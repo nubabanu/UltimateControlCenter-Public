@@ -14,6 +14,54 @@ using NAudio.CoreAudioApi;
 
 namespace UltimateControlCenter.Services;
 
+// A successful command alone does not establish that the requested change took effect.
+internal sealed record GraphicsRepairReceipt(bool Ok, string Message)
+{
+    internal static bool KnownProfile(string? mode) => mode is "Quiet" or "Stock" or "Tuned";
+
+    internal static GraphicsRepairReceipt Profile(string mode, ExecResult? result, string? current)
+    {
+        if (result == null) return new(false, "GPU change skipped because the 24/7 profile is locked.");
+        if (!result.Ok) return new(false, result.Combined.Length == 0 ? "GPU change failed." : result.Combined);
+        if (!KnownProfile(mode) || current != mode)
+            return new(false, "UCC could not confirm the requested GPU preference. Check the current profile.");
+        return new(true, $"UCC GPU preference confirmed as {mode}. {result.Combined}".TrimEnd());
+    }
+
+    internal static bool Completed(object? result) => result is GraphicsRepairReceipt receipt
+        ? receipt.Ok : From(result).Ok;
+
+    internal static GraphicsRepairReceipt From(object? result, bool shaderCleanup = false)
+    {
+        var json = JsonSerializer.SerializeToElement(result, UccJson.Web);
+        if (json.ValueKind != JsonValueKind.Object)
+            return new(false, "No repair result was returned.");
+        var message = json.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String
+            ? msg.GetString() ?? "" : "";
+        if (!json.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
+            return new(false, message.Length == 0 ? "The operation did not confirm success." : message);
+        foreach (var flag in new[] { "partial", "pending", "isolatedDryRun", "dryRun" })
+            if (json.TryGetProperty(flag, out var value) && value.ValueKind != JsonValueKind.False)
+                return new(false, $"The operation is incomplete. {message}".TrimEnd());
+
+        if (shaderCleanup)
+        {
+            if (!json.TryGetProperty("deleted", out var deleted) || deleted.ValueKind != JsonValueKind.Number
+                || !deleted.TryGetInt32(out int count) || count < 0
+                || !json.TryGetProperty("skipped", out var skipped) || skipped.ValueKind != JsonValueKind.Number
+                || !skipped.TryGetInt32(out int inUse) || inUse < 0)
+                return new(false, "Shader cleanup did not report valid file counts.");
+            if (inUse > 0) return new(false, $"Shader cleanup incomplete. {count} files deleted, {inUse} skipped.");
+            if (count == 0) return new(false, "No shader cache files were removed.");
+            return new(true, message.Length == 0 ? $"Removed {count} shader cache files." : message);
+        }
+        return new(true, message.Length == 0 ? "Operation completed." : message);
+    }
+
+    internal static GraphicsRepairReceipt Combine(GraphicsRepairReceipt gpu, GraphicsRepairReceipt shaders) =>
+        new(gpu.Ok && shaders.Ok, $"{gpu.Message} {shaders.Message}");
+}
+
 public sealed class QuarantinedDllRecord
 {
     public string Id { get; set; } = "";
@@ -1842,6 +1890,20 @@ public sealed class SystemCrashAndSelfDoctorService
         catch { }
     }
 
+    private GraphicsRepairReceipt ClearShaders(out object detail)
+    {
+        try
+        {
+            detail = _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }, UccJson.Web));
+            return GraphicsRepairReceipt.From(detail, shaderCleanup: true);
+        }
+        catch (Exception ex)
+        {
+            detail = new { ok = false, message = ex.Message };
+            return new(false, $"Shader cleanup failed. {ex.Message}");
+        }
+    }
+
     public async Task<object> ApplyRepairAsync(string action, JsonElement body)
     {
         string act = (action ?? "").Trim().ToLowerInvariant();
@@ -1969,26 +2031,21 @@ public sealed class SystemCrashAndSelfDoctorService
 
                 case "clear_shader_cache":
                 {
-                    var r = _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }));
-                    AutoAckHistoricalCrashIfRepaired();
+                    var receipt = ClearShaders(out var detail);
+                    if (receipt.Ok) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
-                    return r;
+                    return receipt.Ok ? detail : new { ok = false, message = receipt.Message, detail };
                 }
 
                 case "gpu_safe_quiet":
-                {
-                    var r = await _hwTv.SetGpuProfileAsync("Quiet", fromAutomation: true);
-                    if (r.Ok) AutoAckHistoricalCrashIfRepaired();
-                    InvalidateCache();
-                    return new { ok = r.Ok, message = r.Ok ? "Switched GPU profile to Safe Quiet efficiency mode." : r.Combined };
-                }
-
                 case "gpu_safe_stock":
                 {
-                    var r = await _hwTv.SetGpuProfileAsync("Stock", fromAutomation: true);
-                    if (r.Ok) AutoAckHistoricalCrashIfRepaired();
+                    string mode = act == "gpu_safe_stock" ? "Stock" : "Quiet";
+                    var r = await _hwTv.SetGpuProfileAsync(mode, fromAutomation: true);
+                    var receipt = GraphicsRepairReceipt.Profile(mode, r, _hwTv.GetCurrentGpuProfile());
+                    if (receipt.Ok) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
-                    return new { ok = r.Ok, message = r.Ok ? "Switched GPU to factory Stock defaults (driver-safe, auto-OC paused)." : r.Combined };
+                    return new { ok = receipt.Ok, message = receipt.Message };
                 }
 
                 case "fix_restore_mpo_default":
@@ -1998,7 +2055,10 @@ public sealed class SystemCrashAndSelfDoctorService
                     string tmpPs = Path.Combine(Path.GetTempPath(), $"ucc_mpo_restore_{Guid.NewGuid():N}.ps1");
                     try
                     {
-                        await File.WriteAllTextAsync(tmpPs, "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Name 'OverlayTestMode' -ErrorAction SilentlyContinue\r\n", new UTF8Encoding(false));
+                        using var dwm = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\Dwm");
+                        if (dwm?.GetValue("OverlayTestMode") is not int previous)
+                            return new { ok = false, message = "No readable MPO override was found. No changes were made." };
+                        await File.WriteAllTextAsync(tmpPs, "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Name 'OverlayTestMode' -ErrorAction Stop\r\n", new UTF8Encoding(false));
                         var psi = new ProcessStartInfo(ProcessRunner.PsExe, $"-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{tmpPs}\"")
                         {
                             Verb = "runas",
@@ -2007,14 +2067,14 @@ public sealed class SystemCrashAndSelfDoctorService
                         };
                         using var p = Process.Start(psi);
                         if (p != null) await p.WaitForExitAsync();
-                        bool ok = p?.ExitCode == 0;
-                        if (ok) UnifiedChangeLedger.RecordChange("Display MPO", "OverlayTestMode", "5 (Disabled)", "Removed (Windows Default)");
+                        bool ok = p?.ExitCode == 0 && dwm.GetValue("OverlayTestMode") == null;
+                        if (ok) UnifiedChangeLedger.RecordChange("Display MPO", "OverlayTestMode", previous.ToString(CultureInfo.InvariantCulture), "Removed (Windows Default)");
                         InvalidateCache();
                         return new
                         {
                             ok,
                             rebootRecommended = ok,
-                            message = ok ? "Removed OverlayTestMode override (Windows default MPO restored — reboot recommended)." : "UAC prompt cancelled."
+                            message = ok ? "Removed the MPO override. Restart Windows for the change to take effect." : "Windows did not confirm removal of the MPO override."
                         };
                     }
                     catch (Exception ex) { return new { ok = false, message = $"Could not restore MPO default: {ex.Message}" }; }
@@ -2023,18 +2083,14 @@ public sealed class SystemCrashAndSelfDoctorService
 
                 case "gpu_safe_and_clear_shaders":
                 {
-                    if (!NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic)
-                        await _hwTv.SetGpuProfileAsync("Quiet", fromAutomation: true);
-                    _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }));
-                    AutoAckHistoricalCrashIfRepaired();
+                    var applied = NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic
+                        ? null : await _hwTv.SetGpuProfileAsync("Quiet", fromAutomation: true);
+                    var gpu = GraphicsRepairReceipt.Profile("Quiet", applied, _hwTv.GetCurrentGpuProfile());
+                    var shaders = ClearShaders(out var detail);
+                    var receipt = GraphicsRepairReceipt.Combine(gpu, shaders);
+                    if (receipt.Ok) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
-                    return new
-                    {
-                        ok = true,
-                        message = NativeAutomationWatchersService.IsGpuTuned24x7LockedStatic
-                            ? "Cleared stale DirectX/Vulkan shader caches (kept your locked 24/7 Max-OC Tuned GPU profile active)."
-                            : "Switched GPU to Safe Quiet mode and cleared stale DirectX/Vulkan shader caches."
-                    };
+                    return new { ok = receipt.Ok, message = receipt.Message, gpu, shaders, detail };
                 }
 
                 case "start_steam":
@@ -2088,7 +2144,7 @@ public sealed class SystemCrashAndSelfDoctorService
                     string exeName = Param("exeName");
                     string gameDir = Param("gameDir");
                     var res = StabilizeClassicDx9AndSageGame(exePath, exeName, gameDir);
-                    AutoAckHistoricalCrashIfRepaired();
+                    if (GraphicsRepairReceipt.Completed(res)) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
                     return res;
                 }
@@ -2306,7 +2362,7 @@ public sealed class SystemCrashAndSelfDoctorService
                     string gameTitle = Param("gameTitle");
                     string exeName = Param("exeName");
                     var res = StabilizeUnrealDx12GameConfigAndShaders(gameTitle, exeName, gameRoot, configDir);
-                    AutoAckHistoricalCrashIfRepaired();
+                    if (GraphicsRepairReceipt.Completed(res)) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
                     return res;
                 }
@@ -2316,7 +2372,7 @@ public sealed class SystemCrashAndSelfDoctorService
                 {
                     bool disableHagsForRdna2 = act == "fix_rdna2_hags_and_black_screen_shield";
                     var res = await ApplyUniversalBlackScreenAndGpuStabilityShieldAsync(disableHagsForRdna2);
-                    AutoAckHistoricalCrashIfRepaired();
+                    if (GraphicsRepairReceipt.Completed(res)) AutoAckHistoricalCrashIfRepaired();
                     InvalidateCache();
                     return res;
                 }
@@ -3225,28 +3281,25 @@ public sealed class SystemCrashAndSelfDoctorService
             changes.AddRange(iniChanges);
         }
 
-        if (!PcProfileManager.PortableIsolatedMode)
+        var result = FinishGraphicsStabilizer(label, changes, "Classic DX9 / SAGE Stabilizer", "StabilizeClassicDx9Game");
+        return new { ok = result.Ok, exeName = label, changes, message = result.Message };
+    }
+
+    private GraphicsRepairReceipt FinishGraphicsStabilizer(string title, List<string> changes, string feature, string action)
+    {
+        bool titleChanged = changes.Count > 0;
+        var shaders = PcProfileManager.PortableIsolatedMode ? null : ClearShaders(out _);
+        if (shaders?.Ok == true) changes.Add(shaders.Message);
+        if (changes.Count > 0)
         {
-            try
-            {
-                _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }));
-                changes.Add("Flushed stale DirectX shader caches");
-            }
-            catch { }
+            UnifiedChangeLedger.RecordChange(feature, title, "Previous settings not captured", string.Join("; ", changes));
+            FlightRecorder.RecordEvent("DoctorRepair", action, $"{title}: {string.Join("; ", changes)}");
         }
-
-        UnifiedChangeLedger.RecordChange("Classic DX9 / SAGE Stabilizer", label, "Legacy 1080p / Unscaled DPI / Unpinned GPU", string.Join("; ", changes));
-        FlightRecorder.RecordEvent("DoctorRepair", "StabilizeClassicDx9Game", $"{label}: {string.Join("; ", changes)}");
-
-        return new
-        {
-            ok = true,
-            exeName = label,
-            changes,
-            message = changes.Count > 0
-                ? $"Stabilized {label}: {string.Join(" • ", changes)}!"
-                : $"Verified {label} High-DPI, discrete GPU pin, and DirectX 9 launch configuration!"
-        };
+        string message = changes.Count == 0 ? $"No changes confirmed for {title}." : $"{title}: {string.Join(" • ", changes)}";
+        if (shaders == null) return new(false, $"{message} Driver shader cleanup skipped in isolated mode.");
+        if (!shaders.Ok) return new(false, $"{message} {shaders.Message}");
+        if (!titleChanged) return new(false, $"{message} No game-specific change could be confirmed.");
+        return new(true, message);
     }
 
     private static List<string> DiscoverSageUserDataDirs(string? gameDir, bool includeHostAppData)
@@ -3406,28 +3459,8 @@ public sealed class SystemCrashAndSelfDoctorService
             configDir,
             includeLocalAppData: !PcProfileManager.PortableIsolatedMode);
 
-        if (!PcProfileManager.PortableIsolatedMode)
-        {
-            try
-            {
-                _perf.ApplyOptimization("clearShaderCache", JsonSerializer.SerializeToElement(new { }));
-                changes.Add("Flushed stale DirectX/driver shader caches");
-            }
-            catch { }
-        }
-
-        UnifiedChangeLedger.RecordChange("UE4/DX12 Crash Stabilizer", title, "Exclusive FS + Uncapped + 8GB Pool", string.Join("; ", changes));
-        FlightRecorder.RecordEvent("DoctorRepair", "StabilizeUeDx12Game", $"{title}: {string.Join("; ", changes)}");
-
-        return new
-        {
-            ok = true,
-            gameTitle = title,
-            changes,
-            message = changes.Count > 0
-                ? $"Stabilized {title}: {string.Join(" • ", changes)}!"
-                : $"Verified {title} launch config and flushed stale DirectX shader caches!"
-        };
+        var result = FinishGraphicsStabilizer(title, changes, "UE4/DX12 Crash Stabilizer", "StabilizeUeDx12Game");
+        return new { ok = result.Ok, gameTitle = title, changes, message = result.Message };
     }
 
     public static List<string> StabilizeUnrealDx12GameFilesCore(
@@ -3562,17 +3595,19 @@ public sealed class SystemCrashAndSelfDoctorService
 
         var psLines = new List<string>
         {
-            "$ErrorActionPreference = 'Continue'",
-            "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Force | Out-Null",
+            "$ErrorActionPreference = 'Stop'",
+            "if (!(Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm')) { New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' | Out-Null }",
             "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Name 'OverlayTestMode' -Value 5 -Type DWord",
-            "New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Force | Out-Null",
+            "if (!(Test-Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers')) { New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' | Out-Null }",
             "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'TdrDelay' -Value 10 -Type DWord",
             "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'TdrDdiDelay' -Value 10 -Type DWord",
             "powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 | Out-Null",
+            "if ($LASTEXITCODE -ne 0) { exit 1 }",
             "powercfg.exe /setactive SCHEME_CURRENT | Out-Null",
-            "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {",
-            "  $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue",
-            "  if ($null -ne $p.EnableUlps) { Set-ItemProperty -Path $_.PSPath -Name 'EnableUlps' -Value 0 -Type DWord -ErrorAction SilentlyContinue }",
+            "if ($LASTEXITCODE -ne 0) { exit 1 }",
+            "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}' | Where-Object { $_.PSChildName -match '^[0-9]{4}$' } | ForEach-Object {",
+            "  $p = Get-ItemProperty $_.PSPath",
+            "  if ($null -ne $p.EnableUlps) { Set-ItemProperty -Path $_.PSPath -Name 'EnableUlps' -Value 0 -Type DWord }",
             "}"
         };
 
@@ -3611,10 +3646,10 @@ public sealed class SystemCrashAndSelfDoctorService
             return new
             {
                 ok,
-                rebootRecommended = shouldDisableHags && hagsBefore,
+                rebootRecommended = ok && shouldDisableHags && hagsBefore,
                 message = ok
-                    ? $"Applied Black-Screen & DX12 Stability Shield: Windows MPO flicker disabled (OverlayTestMode=5), GPU TDR extended to 10s, PCIe ASPM & ULPS link drops disabled{(shouldDisableHags ? $", and RDNA2 HAGS set to OFF on {gpuName} (takes full effect on next Windows restart)" : "")}!"
-                    : "UAC prompt was cancelled — approve UAC once to write HKLM graphics stability keys."
+                    ? $"Set OverlayTestMode to 5, GPU timeouts to 10 seconds, AC PCIe ASPM off and ULPS off where present.{(shouldDisableHags ? $" HAGS was set to off on {gpuName} for the next Windows restart." : "")} Verify stability during playback or gaming."
+                    : "Windows did not confirm all display changes. Some settings may have changed. Review them before retrying."
             };
         }
         catch (Exception ex)

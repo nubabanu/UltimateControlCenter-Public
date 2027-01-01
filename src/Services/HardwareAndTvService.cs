@@ -757,7 +757,13 @@ public sealed class HardwareAndTvService
 
     private static readonly SemaphoreSlim GpuProfileGate = new(1,1);
 
-    public async Task<ExecResult> SetGpuProfileAsync(string mode, bool fromAutomation = false, bool captureUndo = true)
+    public Task<ExecResult> SetGpuProfileAsync(string mode, bool fromAutomation = false, bool captureUndo = true) =>
+        SetGpuProfileAsync(mode,fromAutomation,captureUndo,expectedCurrent:null);
+
+    internal static bool MatchesGpuPreference(string? expectedCurrent, string current) =>
+        expectedCurrent is null || expectedCurrent is ("Stock" or "Quiet" or "Tuned") && expectedCurrent==current;
+
+    public async Task<ExecResult> SetGpuProfileAsync(string mode, bool fromAutomation, bool captureUndo, string? expectedCurrent)
     {
         // Mode: Tuned | Quiet | Stock
         if (mode is not ("Tuned" or "Quiet" or "Stock")) return new ExecResult(-1, "", "Unknown GPU preset.", 0);
@@ -774,6 +780,8 @@ public sealed class HardwareAndTvService
             if (fromAutomation && RestorePaused)
                 return new ExecResult(-1,"","Automatic GPU restore is paused after a Stock request. Select a profile manually to resume.",0);
             string previous=GetCurrentGpuProfile();
+            if (!MatchesGpuPreference(expectedCurrent,previous))
+                return new ExecResult(-1,"","The GPU preference changed or is unconfirmed. Review it again before switching.",0);
             if (fromAutomation && mode!="Stock" && previous is not ("Tuned" or "Quiet"))
                 return new ExecResult(-1,"","Automatic tuning requires an explicit Quiet or Tuned preference.",0);
             var result=await ApplyGpuProfileAsync(mode,fromAutomation,captureUndo,previous);

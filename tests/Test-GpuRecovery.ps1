@@ -96,6 +96,19 @@ try {
     [UccOd8Restore]::Fail = $false
     $run = & $select -Mode Stock -NoWindow
     Assert-Recovery ($LASTEXITCODE -eq 0 -and -not (Test-Path $hold) -and (Test-Path $stock) -and -not (Test-Path $tuned) -and [UccOd8Restore]::Current()[0] -eq 2400) "Verified Stock selection failed. $run"
+    # A scheduled return to Stock must resolve the temporary pause it created.
+    # An unconfirmed request from a previous run still requires a manual decision.
+    [IO.File]::Delete($stock)
+    [IO.File]::WriteAllText($tuned,'prior preference')
+    [void][UccOd8Restore]::Set([int[]]@(0),[int[]]@(2700))
+    $run = & $select -Mode Stock -NoWindow -FromAutomation
+    Assert-Recovery ($LASTEXITCODE -eq 0 -and -not (Test-Path $hold) -and (Test-Path $stock) -and -not (Test-Path $tuned) -and [UccOd8Restore]::Current()[0] -eq 2400) "Verified automatic Stock recovery left a pending pause. $run"
+    $status = & $select -Mode Status -NoWindow
+    Assert-Recovery ($status -match 'paused by the Stock selection' -and $status -notmatch 'unconfirmed') "Verified preference was lost. $status"
+    [IO.File]::WriteAllText($hold,'prior pause')
+    $writes = [UccOd8Restore]::Writes
+    $run = & $select -Mode Stock -NoWindow -FromAutomation
+    Assert-Recovery ($LASTEXITCODE -ne 0 -and [IO.File]::ReadAllText($hold) -eq 'prior pause' -and [UccOd8Restore]::Writes -eq $writes) "An automated switch overrode a pre-existing pause. $run"
     'PASS synthetic GPU recovery'
 } finally {
     $resolved = (Resolve-Path -LiteralPath $sandbox).Path

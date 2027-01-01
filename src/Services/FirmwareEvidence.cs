@@ -30,6 +30,17 @@ internal static class FirmwareEvidence
 
     internal static Snapshot Read() => Collect(ReadRows, ReadMemoryTest, DateTimeOffset.UtcNow);
 
+    internal static object Verification(Snapshot report)
+    {
+        bool complete = new[] { report.Boards.State, report.Bios.State, report.Processors.State,
+                report.Adapters.State, report.Memory.State }.All(s => s == "read");
+        bool deviceWarning = report.Adapters.Items.Any(gpu => gpu.DeviceCode is not 0);
+        string summary = !complete ? "Some Windows inventory is unavailable." :
+            deviceWarning ? "Review display device status in Live monitor." : "Windows inventory read.";
+        return new { ok = complete && !deviceWarning, report,
+            message = summary + " No settings changed. Check memory and tuning separately." };
+    }
+
     private static bool Unavailable(Exception ex) =>
         ex is ManagementException or EventLogException or UnauthorizedAccessException or IOException or
             System.Security.SecurityException or System.Runtime.InteropServices.COMException or

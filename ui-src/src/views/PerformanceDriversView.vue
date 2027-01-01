@@ -25,9 +25,19 @@ const SteamParityModal = defineAsyncComponent(() => import('../components/SteamP
 // Preserve each user's last performance tab.
 const section = useViewPref('perfHub', 'section', 'live');
 
+// The firmware panel is an asynchronous component. Wait until it can be opened.
+const requestedFirmware = ref(false);
+watch([requestedFirmware, firmwarePanel], ([pending, panel]) => {
+  if (!pending || !panel?.$el) return;
+  requestedFirmware.value = false;
+  jumpFromHardware('firmware');
+}, { flush: 'post' });
+
 watch(() => store.pendingNav, (nav) => {
   if (!nav || nav.tab !== 'tab-perf') return;
-  if (nav.subTab && ['live', 'benchmarks', 'hardware', 'autoopt', 'batch', 'overlays'].includes(nav.subTab)) {
+  requestedFirmware.value = nav.subTab === 'firmware';
+  if (requestedFirmware.value) section.value = 'live';
+  else if (nav.subTab && ['live', 'benchmarks', 'hardware', 'autoopt', 'batch', 'overlays'].includes(nav.subTab)) {
     section.value = nav.subTab;
   }
   store.pendingNav = null;

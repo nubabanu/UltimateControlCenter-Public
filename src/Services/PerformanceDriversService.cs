@@ -724,12 +724,17 @@ if ($dgpu) {
             cur.dmDisplayFrequency = (uint)m.MaxSupportedHz;
             cur.dmFields = 0x00400000u; // DM_DISPLAYFREQUENCY
             int rc = ChangeDisplaySettingsExW(m.DeviceName, ref cur, IntPtr.Zero, 0x01u, IntPtr.Zero); // CDS_UPDATEREGISTRY
-            if (rc == 0)
-                upgraded.Add($"{m.DeviceName} ({m.Width}x{m.Height}: {m.ActiveHz}Hz -> {m.MaxSupportedHz}Hz)");
+            var after = new DEVMODEW_PERF { dmSize = (ushort)Marshal.SizeOf<DEVMODEW_PERF>() };
+            if (rc == 0 && EnumDisplaySettingsW(m.DeviceName, -1, ref after)
+                && after.dmPelsWidth == m.Width && after.dmPelsHeight == m.Height && after.dmDisplayFrequency == m.MaxSupportedHz)
+                upgraded.Add($"{m.DeviceName} ({m.Width}x{m.Height} · {m.ActiveHz} Hz → {m.MaxSupportedHz} Hz)");
         }
-        if (upgraded.Count == 0)
-            return new { ok = true, message = "All active monitors are already running at their maximum supported refresh rate!" };
-        return new { ok = true, upgraded, message = $"Upgraded {upgraded.Count} monitor(s) to max refresh rate: {string.Join(", ", upgraded)}!" };
+        int requested = monitors.Count(m => m.StuckBelowMax);
+        if (monitors.Count == 0) return new { ok = false, message = "No active display modes could be verified." };
+        if (requested == 0) return new { ok = true, message = "No eligible refresh rate changes at the active resolutions." };
+        bool confirmed = requested == upgraded.Count;
+        return new { ok = confirmed, partial = !confirmed, upgraded,
+            message = $"{upgraded.Count} of {requested} refresh changes confirmed. " + string.Join(", ", upgraded) };
     }
 
     private static (bool AccelerationOn, int Threshold1, int Threshold2, int SpeedFlag) ReadMouseAccelerationState()
@@ -748,6 +753,7 @@ if ($dgpu) {
     {
         int[] target = disableAcceleration ? new[] { 0, 0, 0 } : new[] { 6, 10, 1 };
         bool ok = SystemParametersInfoW(0x0004u, 0, target, 0x01u | 0x02u); // SPI_SETMOUSE + SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+        if (!ok) return new { ok = false, message = "Windows rejected the pointer setting." };
         try
         {
             using var k = Registry.CurrentUser.CreateSubKey(@"Control Panel\Mouse");
@@ -755,14 +761,16 @@ if ($dgpu) {
             k.SetValue("MouseThreshold1", disableAcceleration ? "0" : "6", RegistryValueKind.String);
             k.SetValue("MouseThreshold2", disableAcceleration ? "0" : "10", RegistryValueKind.String);
         }
-        catch { }
+        catch { ok = false; }
+        int[] observed = new int[3];
+        bool read = SystemParametersInfoW(0x0003u, 0, observed, 0);
+        ok = ok && read && observed.SequenceEqual(target);
         return new
         {
-            ok,
-            accelerationOn = !disableAcceleration,
-            message = disableAcceleration
-                ? "Disabled Windows 'Enhance Pointer Precision' (Mouse Acceleration OFF — true 1:1 esports aim active)!"
-                : "Re-enabled standard Windows Pointer Precision."
+            ok, partial = !ok,
+            accelerationOn = read ? observed[2] != 0 : (bool?)null,
+            message = !ok ? "Pointer setting or persistence unconfirmed. Review Windows mouse settings." :
+                disableAcceleration ? "Windows pointer acceleration is off." : "Windows pointer acceleration is on."
         };
     }
 
@@ -2790,16 +2798,26 @@ try {{
         File.WriteAllText(_backupPath, JsonSerializer.Serialize(bk, UccJson.Indented), new UTF8Encoding(false));
     }
 
+    internal static bool PlanMatches(string requested, string current, int? exitCode)
+        => exitCode == 0 && Guid.TryParseExact(requested,"D",out var expected) && expected != Guid.Empty &&
+            Guid.TryParseExact(current,"D",out var actual) && actual == expected;
+
     private static void SetPowerPlanGuid(string guid)
     {
-        using var p = Process.Start(new ProcessStartInfo("powercfg", $"/setactive {guid}")
+        if (!Guid.TryParseExact(guid, "D", out var plan) || plan == Guid.Empty)
+            throw new InvalidOperationException("The saved power plan is invalid.");
+        using var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"powercfg.exe"), $"/setactive {plan:D}")
         {
             UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
+            CreateNoWindow = true
         });
-        p?.WaitForExit(4000);
+        if (p == null || !p.WaitForExit(4000))
+        {
+            try { p?.Kill(); } catch { }
+            throw new InvalidOperationException("Power plan request timed out. Check the active plan before retrying.");
+        }
+        if (!PlanMatches(guid, GetActivePowerPlan().Guid, p.ExitCode))
+            throw new InvalidOperationException("Windows did not confirm the requested power plan. Review the current selection.");
     }
 
     private static string EnsureUltimatePlanGuid()
@@ -2825,6 +2843,8 @@ try {{
     {
         using var k = Registry.CurrentUser.CreateSubKey(sub);
         k.SetValue(name, value, RegistryValueKind.DWord);
+        if (k.GetValue(name) is not int observed || observed != value)
+            throw new InvalidOperationException($"Windows did not confirm {name}.");
     }
 
     public object ApplyOptimization(string action, JsonElement body)
@@ -2849,13 +2869,16 @@ try {{
                     WriteHkcuDword(@"System\GameConfigStore", "GameDVR_Enabled", 0);
                     WriteHkcuDword(@"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 0);
                     WriteHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0);
-                    try { ApplyRawMouseAccelerationToggle(true); } catch { }
-                    try { ApplyMaxMonitorRefreshRates(); } catch { }
-                    string planDesc = presetBp.IsDualCcdAsymmetricX3D
-                        ? "Dual-CCD 3D V-Cache Safe Balanced + Core Parking ON"
-                        : "Ultimate Performance + 100% Core Unpark + CPPC2/SpeedShift";
-                    _runner.Log("Perf Optimizer", $"Applied Hardware-Adaptive Preset ({planDesc}) + PCIe/USB Zero-Sleep + 1:1 Raw Mouse + Max Hz + Game Mode ON + GameDVR OFF (Undo backup saved).");
-                    return new { ok = true, message = $"Applied Hardware-Adaptive Whole-PC Preset ({planDesc} + Zero-Sleep PCIe/USB + 1:1 Raw Mouse + Max Hz + Game Mode ON + GameDVR OFF). Undo backup saved!" };
+                    var pending = new List<string>();
+                    try { if (!GraphicsRepairReceipt.Completed(ApplyRawMouseAccelerationToggle(true))) pending.Add("mouse"); }
+                    catch { pending.Add("mouse"); }
+                    try { if (!GraphicsRepairReceipt.Completed(ApplyMaxMonitorRefreshRates())) pending.Add("refresh rate"); }
+                    catch { pending.Add("refresh rate"); }
+                    if (!PlanMatches(maxGuid, GetActivePowerPlan().Guid, 0)) pending.Add("power plan");
+                    string result = pending.Count == 0 ? "Preset commands completed." : "Check " + string.Join(", ", pending) + ".";
+                    result += " Check the hardware audit for active settings. Undo covers the saved power plan selection and three Game Bar/capture values only.";
+                    _runner.Log("Perf Optimizer", result, isError: pending.Count != 0);
+                    return new { ok = pending.Count == 0, partial = pending.Count != 0, message = result };
 
                 case "setPowerPlan":
                 {
@@ -2983,12 +3006,14 @@ try {{
                         return new { ok = false, message = "No saved optimizer backup found yet." };
                     var bk = JsonSerializer.Deserialize<PerfOptimizerBackup>(File.ReadAllText(_backupPath));
                     if (bk == null) return new { ok = false, message = "Backup file unreadable." };
-                    if (!string.IsNullOrWhiteSpace(bk.PowerPlanGuid)) SetPowerPlanGuid(bk.PowerPlanGuid);
+                    if (string.IsNullOrWhiteSpace(bk.PowerPlanGuid))
+                        return new { ok = false, message = "The backup has no prior power plan. Review it before restoring." };
+                    SetPowerPlanGuid(bk.PowerPlanGuid);
                     if (bk.AllowAutoGameMode >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AllowAutoGameMode", bk.AllowAutoGameMode);
                     if (bk.AutoGameModeEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AutoGameModeEnabled", bk.AutoGameModeEnabled);
                     if (bk.AppCaptureEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", bk.AppCaptureEnabled);
                     File.Delete(_backupPath);
-                    return new { ok = true, message = $"Restored original Power Plan ({bk.PowerPlanName}) & Game Mode/DVR settings from {bk.SavedAt}." };
+                    return new { ok = true, message = $"Restored the saved power plan selection and recorded Game Bar/capture values from {bk.SavedAt}. Other preset changes are outside this backup." };
                 }
 
                 default:

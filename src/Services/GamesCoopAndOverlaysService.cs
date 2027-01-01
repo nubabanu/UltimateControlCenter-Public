@@ -3885,7 +3885,7 @@ $task = (Get-ScheduledTask -TaskName 'GameTools-ControllerCouchWake' -ErrorActio
             case "updateAllGamesNow":
             {
                 if (_universalUpdater != null)
-                    return await _universalUpdater.RunUnifiedUpdateAllAsync(wakeStoreClients: true);
+                    return await _universalUpdater.RunUnifiedUpdateAllAsync(wakeStoreClients: false);
                 return new { ok = false, message = "Universal Game Updater service is not attached." };
             }
             case "scanNewGamesNow":
@@ -3958,8 +3958,10 @@ $task = (Get-ScheduledTask -TaskName 'GameTools-ControllerCouchWake' -ErrorActio
             }
             case "verifyAfterBios":
             {
-                var res = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Verify-AfterBiosSetup.ps1"), null, 45000, true, "Verify Hardware & Restore GPU OC After BIOS");
-                return new { ok = res.Ok, message = res.Combined };
+                // Upgraded installations can still have a legacy script which reapplies an overclock.
+                // Keep verification entirely read-only, even for requests from older clients.
+                var report = await Task.Run(FirmwareEvidence.Read);
+                return FirmwareEvidence.Verification(report);
             }
             case "installControllerDriversAdmin":
             {

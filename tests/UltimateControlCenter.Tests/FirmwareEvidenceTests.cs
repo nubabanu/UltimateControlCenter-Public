@@ -11,6 +11,23 @@ public sealed class FirmwareEvidenceTests
     private static readonly DateTimeOffset Stamp = new(2026, 8, 4, 17, 15, 0, TimeSpan.FromHours(2));
 
     [Theory]
+    [InlineData("0", false, true)]
+    [InlineData("43", false, false)]
+    [InlineData(null, false, false)]
+    [InlineData("0", true, false)]
+    public void ReadOnlyVerificationDistinguishesUnavailableAndFaultedDevices(string? code, bool empty, bool expected)
+    {
+        IEnumerable<Fields> Query(string source, string[] fields) =>
+            empty && source == "Win32_BIOS" ? [] :
+            [new Dictionary<string, string?> { ["ConfigManagerErrorCode"] = code }];
+        var state = FirmwareEvidence.Collect(Query, () => new("not-found"), Stamp);
+        var report = JsonSerializer.SerializeToElement(FirmwareEvidence.Verification(state), UccJson.Web);
+        Assert.Equal(expected, report.GetProperty("ok").GetBoolean());
+        Assert.Contains("No settings changed", report.GetProperty("message").GetString());
+        Assert.Equal("unknown", report.GetProperty("report").GetProperty("memoryProfile").GetString());
+    }
+
+    [Theory]
     [InlineData(1101, "no-errors-reported")]
     [InlineData(1102, "errors-reported")]
     [InlineData(1103, "cancelled")]

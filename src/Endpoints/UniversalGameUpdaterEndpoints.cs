@@ -106,7 +106,8 @@ public static class UniversalGameUpdaterEndpoints
 
         app.MapPost("/api/updates/update-all", async (JsonElement body, UniversalGameUpdaterService updater) =>
         {
-            bool wake = !body.TryGetProperty("wakeStoreClients", out var w) || w.GetBoolean();
+            bool wake = body.ValueKind == JsonValueKind.Object &&
+                body.TryGetProperty("wakeStoreClients", out var w) && w.ValueKind == JsonValueKind.True;
             return Results.Json(await updater.RunUnifiedUpdateAllAsync(wake));
         });
 

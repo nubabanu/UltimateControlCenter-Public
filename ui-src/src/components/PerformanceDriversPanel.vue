@@ -271,25 +271,32 @@ async function resolveRgbConflictInline(strategy) {
   }
 }
 
+const presetScope = 'Changes may include the active power plan and device sleep settings, Game Mode, capture, startup delay, pointer acceleration and display refresh. Undo covers the saved power plan selection and three Game Bar/capture values only.';
 async function optimizeAllPendingPillars() {
+  if (!await askConfirm({title:'Review pending settings',message:presetScope+' This also requests administrator changes for kernel, storage and network settings and can stop competing RGB services. Review each section first if unsure.'})) return;
   busyAction.value = 'optimize-all-pending';
   try {
+    const run = async (path, body) => {
+      const result = await api(path, body);
+      if (result?.ok !== true || result.partial || result.pending || result.dryRun)
+        throw new Error(result?.message || 'Action was not confirmed. Check the audit before retrying.');
+    };
     if (!optUserAudit.value?.allActive) {
-      await api('/api/perf/optimize', { action: 'applyOptimalPreset' });
+      await run('/api/perf/optimize', { action: 'applyOptimalPreset' });
     }
     if (!optAdminAudit.value?.allActive) {
-      await api('/api/perf/optimize', { action: 'applyWholePcHardwareAdmin' });
+      await run('/api/perf/optimize', { action: 'applyWholePcHardwareAdmin' });
     }
     if (rgbHasActiveConflict.value) {
       const stacks = radarData.value?.rgbConflict?.activeStacks || [];
       const hasRazer = stacks.some(s => String(s).toLowerCase().includes('razer'));
-      await api('/api/perf/bloat-radar/resolve-rgb', { strategy: hasRazer ? 'keep_razer' : 'keep_primary' });
+      await run('/api/perf/bloat-radar/resolve-rgb', { strategy: hasRazer ? 'keep_razer' : 'keep_primary' });
     }
-    notify('Verified & applied all pending Whole-PC, Kernel/NIC/NVMe, and RGB optimizations!');
-    await Promise.all([loadOverview(true), loadBloatRadar(), loadGameStats()]);
+    notify('Requests accepted. Check the refreshed audit for active and pending settings.');
   } catch (err) {
     notify(`Auto-optimize error: ${err?.message || err}`, true);
   } finally {
+    await Promise.allSettled([loadOverview(true), loadBloatRadar(), loadGameStats()]);
     busyAction.value = '';
   }
 }
@@ -1014,6 +1021,8 @@ async function loadOverview(force = false) {
 }
 
 async function runOpt(action, payload = {}, label = '') {
+  if (action === 'applyOptimalPreset' && !await askConfirm({title:'Review PC settings',message:presetScope})) return;
+  if (action === 'undoOptimizer' && !await askConfirm({title:'Review restore',message:'Restore the saved power plan selection and Game Bar/capture values. Other changes, including monitor refresh, pointer and advanced power settings, will stay in place.'})) return;
   busyAction.value = action;
   adminCmdNotice.value = '';
   try {
@@ -1698,7 +1707,7 @@ onUnmounted(() => {
               <div class="hw-strip-head">
                 <span>Live dGPU VRAM</span>
                 <span class="badge" :class="radarData.vram.usedPct==null ? '' : radarData.vram.usedPct >= 35 ? 'badge-rose' : (radarData.vram.usedPct >= 20 ? 'badge-amber' : 'badge-emerald')">
-                  {{ radarData.vram.usedPct==null ? '—' : radarData.vram.usedPct+'%' }} • 3D {{ radarData.vram.gpu3dPct }}%
+                  {{ radarData.vram.usedPct==null ? '—' : radarData.vram.usedPct+'%' }} • 3D {{ radarData.vram.gpu3dPct == null ? '—' : radarData.vram.gpu3dPct+'%' }}
                 </span>
               </div>
               <div class="hw-strip-val">{{ radarData.vram.usedGb ?? '—' }} / {{ radarData.vram.totalGb || '—' }} GB</div>
@@ -1709,11 +1718,11 @@ onUnmounted(() => {
               <div class="hw-strip-head">
                 <span>Live System RAM</span>
                 <span class="badge" :class="radarData.ram.usedPct >= 85 ? 'badge-rose' : (radarData.ram.usedPct >= 75 ? 'badge-amber' : 'badge-emerald')">
-                  {{ radarData.ram.usedPct }}% Used
+                  {{ radarData.ram.usedPct == null ? '—' : radarData.ram.usedPct+'% Used' }}
                 </span>
               </div>
-              <div class="hw-strip-val">{{ radarData.ram.usedGb }} / {{ radarData.ram.totalGb }} GB</div>
-              <div class="hw-strip-sub">{{ radarData.ram.freeGb }} GB free • Compression: {{ radarData.ram.memCompressionMb }} MB</div>
+              <div class="hw-strip-val">{{ radarData.ram.usedGb ?? '—' }} / {{ radarData.ram.totalGb || '—' }} GB</div>
+              <div class="hw-strip-sub">{{ radarData.ram.freeGb ?? '—' }} GB free · Compression {{ radarData.ram.memCompressionMb ?? '—' }} MB</div>
             </div>
 
             <div class="hw-strip-tile" :style="{ borderLeft: !rgbHasActiveConflict ? '3px solid var(--emerald)' : (radarData.rgbConflict.conflictCount >= 3 ? '3px solid var(--rose)' : '3px solid var(--amber)') }">
@@ -1775,8 +1784,8 @@ onUnmounted(() => {
                   :class="radarData.osFlags.maxPowerPlan ? 'btn-emerald' : 'btn-amber'"
                   style="padding:1px 6px;font-size:10.2px;"
                   :disabled="!!busyAction"
-                  title="Click to enforce hardware-optimal Power Plan"
-                  @click="runOpt('applyOptimalPreset', {}, 'Optimal Power Plan')"
+                  title="Select the Ultimate power plan when available, otherwise High performance"
+                  @click="runOpt('setPowerPlan', {mode:'ultimate'}, 'Power plan')"
                 >
                   {{ radarData.osFlags.maxPowerPlan ? '✓ Max Power' : '⚡ Set Max Power' }}
                 </button>
@@ -1871,7 +1880,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div v-if="!radarVisibleFindings.length" class="perf-hint-strip">
-              Zero active gaming-stutter bloat findings — your rig is tournament clean!
+              No matching background-process issues in this scan. Use Live monitor to check performance under load.
             </div>
           </div>
 
@@ -3868,7 +3877,7 @@ onUnmounted(() => {
                     <td style="font-size:11px;color:var(--text-muted);">{{ h.verdictNote }}</td>
                     <td>
                       <button
-                        v-if="h.status !== 'reverted' && ['setGpuProfile', 'setRtssCap', 'applyOptimalOsPreset', 'applyIniTweak', 'offloadBgVram'].includes(h.actionType)"
+                        v-if="h.undoable !== false && h.status !== 'reverted' && ['setGpuProfile', 'setRtssCap', 'applyOptimalOsPreset', 'applyIniTweak', 'offloadBgVram'].includes(h.actionType)"
                         class="btn btn-sm btn-amber"
                         :disabled="diagModal.busyId === h.id"
                         @click="revertAutoFix(h)"

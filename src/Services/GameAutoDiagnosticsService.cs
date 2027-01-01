@@ -30,6 +30,14 @@ public sealed class GameFixHistoryEntry
     public string Status { get; set; } = "pending_verify"; // pending_verify | improved | neutral | regressed | reverted
     public string VerdictNote { get; set; } = "Play another run to verify before/after impact.";
     public Dictionary<string, string> PreviousState { get; set; } = new();
+    public bool Undoable => Status != "reverted" && (ActionType switch
+    {
+        "setGpuProfile" => GameAutoDiagnosticsService.HasGpuReceipt(PreviousState),
+        "setRtssCap" => PreviousState != null && PreviousState.ContainsKey("rtssId") &&
+            PreviousState.ContainsKey("rtssPath") && PreviousState.ContainsKey("rtssStamp"),
+        "applyOptimalOsPreset" or "applyIniTweak" or "offloadBgVram" => true,
+        _ => false
+    });
     public FixMetricsSnapshot? Baseline { get; set; }
     public FixMetricsSnapshot? After { get; set; }
     public double? AvgDeltaPct { get; set; }
@@ -115,15 +123,19 @@ public sealed class GameAutoDiagnosticsService
         catch { _history = new(); }
     }
 
-    private void SaveHistory()
+    private bool SaveHistory()
     {
         try
         {
-            List<GameFixHistoryEntry> snap;
-            lock (_lock) snap = _history.TakeLast(120).ToList();
-            File.WriteAllText(_historyPath, JsonSerializer.Serialize(snap, JsonOpts), new UTF8Encoding(false));
+            lock (_lock)
+                AtomicJsonStore.WriteText(_historyPath,JsonSerializer.Serialize(_history.TakeLast(120).ToList(),JsonOpts));
+            return true;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            _runner.Log("Fix Finder","Could not save fix history.",ex.Message,true);
+            return false;
+        }
     }
 
     public async Task<object> DiagnoseAndFindFixesAsync(string? exeName, string? gameName, bool includePcgw = true)
@@ -490,6 +502,54 @@ public sealed class GameAutoDiagnosticsService
 
     private sealed record BgCulprit(string Name, double Mb, int Procs, bool CanClose);
 
+    internal readonly record struct FixResult(bool Ok,string Message,bool Partial=false);
+
+    internal static bool HasGpuReceipt(IReadOnlyDictionary<string,string>? state) =>
+        state != null && state.TryGetValue("gpuProfile",out var prior) && GraphicsRepairReceipt.KnownProfile(prior) &&
+        state.TryGetValue("gpuProfileTarget",out var target) && GraphicsRepairReceipt.KnownProfile(target) && prior!=target;
+
+    // A preference is not a readback of clocks, fan settings or voltage. The
+    // hardware service repeats the comparison inside its profile-switch gate.
+    internal static async Task<FixResult> SwitchPreferenceAsync(string previous,string target,
+        Func<string> read,Func<string,string,Task<ExecResult>> change)
+    {
+        if (!GraphicsRepairReceipt.KnownProfile(target)) return new(false,"Select an explicit GPU preference in Performance.");
+        if (!GraphicsRepairReceipt.KnownProfile(previous)) return new(false,"The prior GPU preference is unconfirmed. Review it in Performance before applying a reversible fix.");
+        if (previous==target) return new(false,$"The GPU preference is already {target}. No change made.");
+        if (read()!=previous) return new(false,"The GPU preference changed. Review it in Performance before retrying.");
+        var result=await change(target,previous);
+        var receipt=GraphicsRepairReceipt.Profile(target,result,result.Ok?read():null);
+        if (!receipt.Ok) return new(false,receipt.Message,result.Ok);
+        return new(true,$"GPU preference changed from {previous} to {target}. {result.Combined}".TrimEnd());
+    }
+
+    private Task<FixResult> SwitchPreferenceAsync(string previous,string target,bool captureUndo) =>
+        SwitchPreferenceAsync(previous,target,_hwTv.GetCurrentGpuProfile,(mode,expected) =>
+            _hwTv.SetGpuProfileAsync(mode,fromAutomation:false,captureUndo:captureUndo,expectedCurrent:expected));
+
+    internal static FixResult ConfirmAction(object? response,bool shaderCleanup=false)
+    {
+        var reply=JsonSerializer.SerializeToElement(response,UccJson.Web);
+        var receipt=GraphicsRepairReceipt.From(reply,shaderCleanup);
+        bool partial=reply.ValueKind==JsonValueKind.Object && reply.TryGetProperty("partial",out var p) && p.ValueKind==JsonValueKind.True;
+        return new(receipt.Ok,receipt.Message,partial);
+    }
+
+    internal static FixResult CompleteRevert(GameFixHistoryEntry entry,FixResult result,Func<bool> save)
+    {
+        if (!result.Ok || result.Partial) return result with {Ok=false};
+        string previous=entry.Status,note=entry.VerdictNote;
+        entry.Status="reverted";
+        entry.VerdictNote=$"Reverted at {DateTime.Now:yyyy-MM-dd HH:mm}. {result.Message}";
+        bool saved=false;
+        try { saved=save(); }
+        finally
+        {
+            if (!saved) {entry.Status=previous; entry.VerdictNote=note;}
+        }
+        return saved?result:new(false,"The restore succeeded but its history could not be saved. Check the current settings before retrying.",true);
+    }
+
     public async Task<object> ApplyFixAsync(JsonElement body)
     {
         string exe = body.TryGetProperty("exeName", out var ee) ? (ee.GetString() ?? "").Trim() : "";
@@ -509,11 +569,14 @@ public sealed class GameAutoDiagnosticsService
             {
                 case "setGpuProfile":
                 {
-                    string mode = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("mode", out var m) ? (m.GetString() ?? "Stock") : "Stock";
-                    prev["gpuProfile"] = _hwTv.GetCurrentGpuProfile();
-                    var res = await _hwTv.SetGpuProfileAsync(mode);
-                    if (!res.Ok) return new { ok = false, message = $"GPU profile switch failed: {res.Combined}" };
-                    message = $"GPU switched {prev["gpuProfile"]} → {mode} (Undoable).";
+                    string mode=p.ValueKind==JsonValueKind.Object && p.TryGetProperty("mode",out var m) &&
+                        m.ValueKind==JsonValueKind.String ? m.GetString()??"" : "";
+                    string previous=_hwTv.GetCurrentGpuProfile();
+                    var result=await SwitchPreferenceAsync(previous,mode,captureUndo:true);
+                    if (!result.Ok) return new {ok=false,message=result.Message,partial=result.Partial,undoable=false};
+                    prev["gpuProfile"]=previous;
+                    prev["gpuProfileTarget"]=mode;
+                    message=result.Message;
                     break;
                 }
                 case "setRtssCap":
@@ -544,34 +607,28 @@ public sealed class GameAutoDiagnosticsService
                 }
                 case "applyOptimalOsPreset":
                 {
-                    prev["osOptimizer"] = "backup_saved";
                     var empty = JsonSerializer.SerializeToElement(new { });
-                    var r = _perf.ApplyOptimization("applyOptimalPreset", empty);
-                    using var rd = JsonDocument.Parse(JsonSerializer.Serialize(r));
-                    bool ok = rd.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-                    message = rd.RootElement.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "Applied OS preset.") : "Applied OS preset.";
-                    if (!ok) return new { ok = false, message };
+                    var result=ConfirmAction(_perf.ApplyOptimization("applyOptimalPreset",empty));
+                    if (!result.Ok) return new {ok=false,message=result.Message,partial=result.Partial};
+                    prev["osOptimizer"] = "backup_saved";
+                    message=result.Message;
                     break;
                 }
                 case "offloadBgVram":
                 {
-                    prev["vramOffload"] = "backup_saved";
                     bool elevateRazer = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("elevateRazer", out var er) && er.GetBoolean();
-                    var r = _perf.OffloadBackgroundVramToIgpu(elevateRazer);
-                    using var rd = JsonDocument.Parse(JsonSerializer.Serialize(r));
-                    bool ok = rd.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-                    message = rd.RootElement.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "Offloaded background apps to iGPU.") : "Offloaded background apps to iGPU.";
-                    if (!ok) return new { ok = false, message };
+                    var result=ConfirmAction(_perf.OffloadBackgroundVramToIgpu(elevateRazer));
+                    if (!result.Ok) return new {ok=false,message=result.Message,partial=result.Partial};
+                    prev["vramOffload"] = "backup_saved";
+                    message=result.Message;
                     break;
                 }
                 case "clearShaderCache":
                 {
                     trackVerify = false;
                     var empty = JsonSerializer.SerializeToElement(new { });
-                    var r = _perf.ApplyOptimization("clearShaderCache", empty);
-                    using var rd = JsonDocument.Parse(JsonSerializer.Serialize(r));
-                    message = rd.RootElement.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "Shader cache cleaned.") : "Shader cache cleaned.";
-                    return new { ok = true, message, undoable = false };
+                    var result=ConfirmAction(_perf.ApplyOptimization("clearShaderCache",empty),shaderCleanup:true);
+                    return new {ok=result.Ok,message=result.Message,partial=result.Partial,undoable=false};
                 }
                 case "applyIniTweak":
                 {
@@ -637,30 +694,42 @@ public sealed class GameAutoDiagnosticsService
                 Score = _overlay.ComputeConsistencyScore(rec)
             } : null
         };
-        lock (_lock) _history.Add(entry);
-        SaveHistory();
+        lock (_lock)
+        {
+            _history.Add(entry);
+            if (!SaveHistory())
+                return new {ok=false,partial=true,message=$"{message} The change was applied but its history could not be saved.",entry};
+        }
         _runner.Log("Fix Finder", $"Applied '{entry.FixTitle}' for {gameName}", message);
-        return new { ok = true, message, entry, history = GetFixHistoryList(exe) };
+        return new { ok = true, message, entry, undoable=entry.Undoable, history = GetFixHistoryList(exe) };
     }
 
+    private readonly SemaphoreSlim _revertGate=new(1,1);
     public async Task<object> RevertFixAsync(string recordId)
+    {
+        if (!await _revertGate.WaitAsync(0)) return new {ok=false,message="Another fix is being restored. Retry when it finishes."};
+        try { return await RevertFixCoreAsync(recordId); }
+        finally { _revertGate.Release(); }
+    }
+
+    private async Task<object> RevertFixCoreAsync(string recordId)
     {
         GameFixHistoryEntry? entry;
         lock (_lock) entry = _history.FirstOrDefault(x => x.Id == recordId);
         if (entry == null) return new { ok = false, message = "Fix history entry not found." };
         if (entry.Status == "reverted") return new { ok = false, message = "This fix was already reverted." };
 
-        string msg;
+        FixResult outcome;
         try
         {
             switch (entry.ActionType)
             {
                 case "setGpuProfile":
                 {
-                    string prevMode = entry.PreviousState.TryGetValue("gpuProfile", out var pm) ? pm : "Stock";
-                    var res = await _hwTv.SetGpuProfileAsync(prevMode);
-                    if (!res.Ok) return new { ok = false, message = $"Could not restore GPU profile {prevMode}: {res.Combined}" };
-                    msg = $"Reverted GPU profile back to {prevMode}.";
+                    if (!HasGpuReceipt(entry.PreviousState))
+                        return new {ok=false,undoable=false,message="This record lacks confirmed prior and target GPU preferences. Review them in Performance. Nothing was changed."};
+                    outcome=await SwitchPreferenceAsync(entry.PreviousState["gpuProfileTarget"],
+                        entry.PreviousState["gpuProfile"],captureUndo:false);
                     break;
                 }
                 case "setRtssCap":
@@ -671,23 +740,18 @@ public sealed class GameAutoDiagnosticsService
                         return new {ok=false,message="This legacy change has no verified installation. Review the template in Game Studio."};
                     var undo=JsonSerializer.SerializeToElement(new {id,exe=path,reviewed=true,rtssTableStamp=revision});
                     var result=await _gamesCoop.ExecuteGameActionAsync("undoRtssCaps",undo);
-                    var restored=JsonSerializer.SerializeToElement(result);
-                    if(!restored.TryGetProperty("ok",out var ok) || ok.ValueKind!=JsonValueKind.True)return result;
-                    msg=restored.GetProperty("message").ToString();
+                    outcome=ConfirmAction(result);
                     break;
                 }
                 case "applyOptimalOsPreset":
                 {
                     var empty = JsonSerializer.SerializeToElement(new { });
-                    _perf.ApplyOptimization("undoOptimizer", empty);
-                    msg = "Restored previous Windows Power Plan / Game Mode / GameDVR backup.";
+                    outcome=ConfirmAction(_perf.ApplyOptimization("undoOptimizer",empty));
                     break;
                 }
                 case "offloadBgVram":
                 {
-                    var r = _perf.UndoBackgroundVramOffload();
-                    using var rd = JsonDocument.Parse(JsonSerializer.Serialize(r));
-                    msg = rd.RootElement.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "Restored app GPU preferences to Windows Default.") : "Restored app GPU preferences to Windows Default.";
+                    outcome=ConfirmAction(_perf.UndoBackgroundVramOffload());
                     break;
                 }
                 case "applyIniTweak":
@@ -697,7 +761,7 @@ public sealed class GameAutoDiagnosticsService
                     if (string.IsNullOrEmpty(iniPath) || string.IsNullOrEmpty(bakPath) || !File.Exists(bakPath))
                         return new { ok = false, message = "INI backup file missing — cannot revert automatically." };
                     File.Copy(bakPath, iniPath, true);
-                    msg = $"Restored original INI file from backup ({Path.GetFileName(iniPath)}).";
+                    outcome=new(true,$"Restored original INI file from backup ({Path.GetFileName(iniPath)}).");
                     break;
                 }
                 default:
@@ -706,14 +770,10 @@ public sealed class GameAutoDiagnosticsService
         }
         catch (Exception ex) { return new { ok = false, message = $"Revert failed: {ex.Message}" }; }
 
-        lock (_lock)
-        {
-            entry.Status = "reverted";
-            entry.VerdictNote = $"Reverted at {DateTime.Now:yyyy-MM-dd HH:mm}. {msg}";
-        }
-        SaveHistory();
-        _runner.Log("Fix Finder", $"Reverted '{entry.FixTitle}'", msg);
-        return new { ok = true, message = msg, history = GetFixHistoryList(entry.ExeName) };
+        lock (_lock) outcome=CompleteRevert(entry,outcome,SaveHistory);
+        if (!outcome.Ok) return new {ok=false,message=outcome.Message,partial=outcome.Partial};
+        _runner.Log("Fix Finder", $"Reverted '{entry.FixTitle}'", outcome.Message);
+        return new { ok = true, message=outcome.Message, history = GetFixHistoryList(entry.ExeName) };
     }
 
     public object VerifyLatestRun(string exeName)
