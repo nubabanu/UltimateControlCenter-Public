@@ -501,7 +501,7 @@ internal static class Program
                 return (snap.IsGameActive, snap.ActiveExe ?? "", snap.ActiveApp ?? "");
             },
             () => hwTv.GetCurrentGpuProfile(),
-            async mode => { await hwTv.SetGpuProfileAsync(mode, fromAutomation: true); },
+            mode => hwTv.SetGpuProfileAsync(mode, fromAutomation: true),
             audioMic.SetSessionCompatibility);
 
         string bootVer = SentryTelemetryAndUpdaterService.GetCurrentAppVersion();

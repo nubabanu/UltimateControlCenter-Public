@@ -71,7 +71,7 @@ internal static class TuningHealth
             var logs=ReadEvents(now);
             var snapshot=result with {CheckedUtc=now,UnexpectedShutdown=logs.Shutdown,DisplayReset=logs.Display,Whea=logs.Whea};
             if(snapshot.Ok)
-                _cached=new(edit?snapshot with {Message=""}:snapshot,isolated,root,Environment.TickCount64+60000);
+                _cached=new(edit?snapshot with {Message=snapshot.BaselineSaved?"":HistoryWarning}:snapshot,isolated,root,Environment.TickCount64+60000);
             return snapshot;
         }
     }
@@ -129,6 +129,8 @@ internal static class TuningHealth
         return AtomicJsonStore.ComputeSha256Hex(Encoding.UTF8.GetBytes(payload))[..16];
     }
 
+    private const string HistoryWarning="Memory history is unavailable or invalid. Check local storage.";
+
     private static int? ReadRate(string path)
     {
         if(!File.Exists(path))return null;
@@ -163,30 +165,41 @@ internal static class TuningHealth
             catch(AbandonedMutexException){} // The waiting thread now owns the mutex.
             try
             {
-                int? previous=ReadRate(baseline);
-                int best=Math.Max(previous??0,current.Value);
-                state=state with {PriorBestMt=previous,BestMt=best,BaselineSaved=previous==best};
-                if(!isolated && previous!=best)
+                // A missing history file can be learned. An unreadable one must
+                // be preserved and must not hide an independent user target.
+                string warning="";
+                try
                 {
-                    AtomicJsonStore.WriteText(baseline,best.ToString(CultureInfo.InvariantCulture));
-                    state=state with {BaselineSaved=true};
+                    int? previous=ReadRate(baseline);
+                    int best=Math.Max(previous??0,current.Value);
+                    state=state with {PriorBestMt=previous,BestMt=best,BaselineSaved=previous==best};
+                    if(!isolated && previous!=best)
+                    {
+                        AtomicJsonStore.WriteText(baseline,best.ToString(CultureInfo.InvariantCulture));
+                        state=state with {BaselineSaved=true};
+                    }
                 }
+                catch(Exception ex) when(Unavailable(ex) || ex is InvalidDataException)
+                {warning=HistoryWarning;}
+                state=state with {CanEditTarget=!isolated};
                 if(edit)
                 {
                     if(targetMt.HasValue)AtomicJsonStore.WriteText(target,targetMt.Value.ToString(CultureInfo.InvariantCulture));
                     else File.Delete(target);
                 }
-                state=state with {CanEditTarget=!isolated};
-                int? saved=ReadRate(target);
+                int? saved;
+                try {saved=ReadRate(target);}
+                catch(Exception ex) when(Unavailable(ex) || ex is InvalidDataException)
+                {return Error(("The comparison target is unavailable or invalid. "+warning).TrimEnd());}
                 if(edit && saved!=targetMt)return Error("Could not verify the saved comparison target.");
-                return state with {TargetMt=saved,
-                    Message=!edit?"":saved.HasValue?"Comparison target saved. Hardware settings are unchanged."
-                        :"Comparison target cleared. Hardware settings are unchanged."};
+                string confirmation=!edit?"":saved.HasValue?"Comparison target saved. Hardware settings are unchanged."
+                    :"Comparison target cleared. Hardware settings are unchanged.";
+                return state with {TargetMt=saved,Message=(confirmation+" "+warning).Trim()};
             }
             finally {gate.ReleaseMutex();}
         }
         catch(Exception ex) when(Unavailable(ex) || ex is InvalidDataException)
-        {return Error("Memory history is unavailable or invalid. Check local storage.");}
+        {return Error(edit?"Could not save the comparison target. Check local storage.":HistoryWarning);}
     }
 
     internal sealed record LogEntry(string Provider,int Id,DateTimeOffset Time);

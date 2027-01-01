@@ -114,10 +114,11 @@ internal static class GameLearning
     // The foreground game can be on a different monitor from the UCC window or
     // Windows primary. After it exits, keep the context of its last recorded run.
     internal static (string Key,string Source) DisplayFor(string gameKey,LiveDisplay? live,
-        GamePerfSession? latest,long now)
+        GamePerfSession? latest,long now,bool gameRunning=false)
     {
         if(live?.GameKey==gameKey && now-live.Tick is >=0 and <=5500)
             return Known(live.OutputKey)?(live.OutputKey,"foreground game"):("","unverified");
+        if(gameRunning)return ("","unverified");
         return latest?.GameKey==gameKey && Known(latest.OutputKey)
             ?(latest.OutputKey,"last recorded game display"):("","unverified");
     }
@@ -295,14 +296,21 @@ public sealed partial class GameMetricsOverlayService
         var key=CinemaAndSystemService.AvKey("game",file);
         GamePerfSession[] history;
         int warning;
+        bool foreground;
+        GameLearning.LiveDisplay? observed;
         lock(_lock)
         {
             history=_stats.TryGetValue(Path.GetFileName(file),out var record)?
                 record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).Reverse().ToArray():[];
             warning=_cfg.HotspotWarningC;
+            foreground=_latest.IsGameActive && _latest.HudGameKey==key;
+            observed=foreground && _cfg.AutoRecordGames?_liveLearningDisplay:null;
         }
         string install="",hardware="";
-        var (output,source)=GameLearning.DisplayFor(key,_liveLearningDisplay,history.FirstOrDefault(),Environment.TickCount64);
+        // A game can still be open when the user switches to UCC to review it.
+        // An unobserved output must not inherit the previous session's display.
+        bool running=foreground || history.Length>0 && ActiveProcessSnapshotService.Shared.IsRunning(file,250);
+        var (output,source)=GameLearning.DisplayFor(key,observed,history.FirstOrDefault(),Environment.TickCount64,running);
         if(history.Length>0)
         {
             try

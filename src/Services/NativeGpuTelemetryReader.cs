@@ -178,9 +178,14 @@ public sealed class NativeGpuTelemetryReader : IDisposable
     public static List<(string Name, long DedicatedVramBytes, uint VendorId)> EnumerateAllAdapters() =>
         EnumerateNamedAdapters().Select(d=>(d.Name,d.DedicatedVramBytes,d.VendorId)).ToList();
 
-    internal static List<(string Name, long DedicatedVramBytes, uint VendorId, string Luid)> EnumerateNamedAdapters()
+    internal sealed record Board(string Name, long DedicatedVramBytes, uint VendorId, string Luid, uint DeviceId, uint SubSystemId);
+
+    internal static List<(string Name, long DedicatedVramBytes, uint VendorId, string Luid)> EnumerateNamedAdapters() =>
+        EnumerateBoards().Select(b=>(b.Name,b.DedicatedVramBytes,b.VendorId,b.Luid)).ToList();
+
+    internal static List<Board> EnumerateBoards()
     {
-        var list = new List<(string Name, long DedicatedVramBytes, uint VendorId, string Luid)>();
+        var list = new List<Board>();
         try
         {
             var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
@@ -200,7 +205,7 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                             if (string.IsNullOrEmpty(nm) || nm.Contains("Basic Render", StringComparison.OrdinalIgnoreCase)) continue;
                             string luid = $"luid_0x{d.LuidHighPart:x8}_0x{d.LuidLowPart:x8}";
                             if (!seenLuids.Add(luid)) continue;
-                            list.Add((nm, (long)d.DedicatedVideoMemory, d.VendorId, luid));
+                            list.Add(new(nm,(long)d.DedicatedVideoMemory,d.VendorId,luid,d.DeviceId,d.SubSysId));
                         }
                     }
                     finally { try { Marshal.ReleaseComObject(adp); } catch { } }

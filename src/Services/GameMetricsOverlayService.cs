@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -382,16 +383,22 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         }
         catch(Exception ex) when(ex is InvalidOperationException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) {}
     }
-    internal bool CanRecordBenchmark()
+    internal static bool BenchmarkRecorderAvailable(string file,bool rtss,bool fallback,
+        Func<string,bool?> readHook,Func<bool> presentMonReady) =>
+        rtss && readHook(Path.GetFileName(file))!=false || fallback && presentMonReady();
+
+    internal bool CanRecordBenchmark(string file)
     {
-        bool fallback;
+        bool rtss,fallback;
         lock (_lock)
         {
             if (!_cfg.AutoRecordGames) return false;
-            if (_latest.RtssConnected) return true;
+            rtss = _latest.RtssConnected;
             fallback = _cfg.PresentMonFallback;
         }
-        return fallback && File.Exists(ResolvePresentMonExe());
+        return BenchmarkRecorderAvailable(file,rtss,fallback,ReadRtssProfileHookEnabled,
+            () => !_headless && DateTime.UtcNow>=_presentMonBackoffUntilUtc &&
+                File.Exists(ResolvePresentMonExe(recheckMissing:true)));
     }
 
     internal bool BenchmarkRecording { get { lock(_lock)return _cfg.AutoRecordGames; } }
@@ -1677,10 +1684,18 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         }
     }
 
-    private string ResolvePresentMonExe()
+    [GeneratedRegex(@"\APresentMon(?:-[0-9]+\.[0-9]+(?:\.[0-9]+){0,2}-x64)?\.exe\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PresentMonCliName();
+    internal static bool IsPresentMonCli(string path) =>
+        !string.IsNullOrWhiteSpace(path) && PresentMonCliName().IsMatch(Path.GetFileName(path));
+
+    private string ResolvePresentMonExe(bool recheckMissing=false)
     {
-        if (_cachedPresentMonExe != null && (DateTime.UtcNow - _lastPresentMonResolveUtc).TotalMinutes < 5)
-            return _cachedPresentMonExe;
+        var cached=_cachedPresentMonExe;
+        if (cached != null && (DateTime.UtcNow - _lastPresentMonResolveUtc).TotalMinutes < 5 &&
+            (cached.Length==0 ? !recheckMissing : IsPresentMonCli(cached) && File.Exists(cached)))
+            return cached;
 
         _lastPresentMonResolveUtc = DateTime.UtcNow;
         string[] directCandidates =
@@ -1709,7 +1724,8 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             {
                 if (Directory.Exists(searchDir))
                 {
-                    var found = Directory.EnumerateFiles(searchDir, "*PresentMon*.exe", SearchOption.AllDirectories).FirstOrDefault();
+                    var found = Directory.EnumerateFiles(searchDir, "PresentMon*.exe", SearchOption.AllDirectories)
+                        .FirstOrDefault(IsPresentMonCli);
                     if (!string.IsNullOrEmpty(found))
                     {
                         _cachedPresentMonExe = found;
@@ -1720,7 +1736,8 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             catch { }
         }
 
-        _cachedPresentMonExe = UniversalPlatformResolver.FindViaPackageManagersAndPath("PresentMon.exe", "*PresentMon*") ?? "";
+        var candidate = UniversalPlatformResolver.FindViaPackageManagersAndPath("PresentMon.exe", "*PresentMon*");
+        _cachedPresentMonExe = candidate!=null && IsPresentMonCli(candidate) && File.Exists(candidate) ? candidate : "";
         return _cachedPresentMonExe;
     }
 
@@ -2795,6 +2812,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
     }
 
     public string ResolvePresentMonExePublic() => ResolvePresentMonExe();
+    public string ResolvePresentMonExePublic(bool recheckMissing) => ResolvePresentMonExe(recheckMissing);
 
     public void StampActiveRigAndGameConfig(GamePerfSession sess, string? exeName)
     {
@@ -3456,10 +3474,23 @@ internal static class OverlayHud
         var lines=text.Split('\n');
         // Keep the warning and FPS line ahead of optional sensors on older 255-byte slots.
         var result=new StringBuilder(255);
-        foreach(var line in lines.OrderByDescending(row=>row.Contains(">! ",StringComparison.Ordinal))
+        foreach(var row in lines.OrderByDescending(row=>row.Contains(">! ",StringComparison.Ordinal))
             .ThenByDescending(row=>row.Contains(" FPS",StringComparison.Ordinal)))
         {
-            if(result.Length+line.Length+1>255)continue;
+            int space=255-result.Length-(result.Length==0?0:1);
+            string line=row;
+            if(line.Length>space)
+            {
+                // Compact puts four spaces between the name/API and frame readings.
+                // Trim the name first, preserving both color tags and the complete readings.
+                int start=line.IndexOf('>')+1;
+                int metrics=line.LastIndexOf("    ",StringComparison.Ordinal);
+                int excess=line.Length-space;
+                if(start<=0 || metrics-start<excess || !line.AsSpan(metrics).Contains(" FPS",StringComparison.Ordinal))continue;
+                int nameEnd=line.LastIndexOf("  ",metrics-1,StringComparison.Ordinal);
+                int end=nameEnd-start>=excess?nameEnd:metrics;
+                line=line.Remove(end-excess,excess);
+            }
             if(result.Length>0)result.Append('\n');
             result.Append(line);
         }

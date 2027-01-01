@@ -5,6 +5,15 @@ import BreezeIcon from '../components/BreezeIcon.vue';
 import { store, api, notify, switchTab } from '../stores/appStore';
 import { useViewPref } from '../utils/viewPrefs';
 
+const HardwareCompanions = defineAsyncComponent(() => import('../components/HardwareCompanions.vue'));
+const firmwarePanel=ref(null), healthPanel=ref(null);
+function jumpFromHardware(name) {
+  if(name==='overlays'){section.value='hardware';return;}
+  const target=(name==='firmware'?firmwarePanel:healthPanel).value?.$el;
+  if(!target)return;
+  if(name==='firmware')target.open=true;
+  target.scrollIntoView({block:'start'});
+}
 const LiveResources = defineAsyncComponent(() => import('../components/LiveResources.vue'));
 const TuningHealthPanel = defineAsyncComponent(() => import('../components/TuningHealthPanel.vue'));
 const FirmwareEvidence = defineAsyncComponent(() => import('../components/FirmwareEvidence.vue'));
@@ -151,8 +160,9 @@ onMounted(syncOsdAndWatchers);
     <!-- 1. BEFORE / AFTER BENCHMARKS & A/B PROOF LAB -->
     <div v-if="section === 'live'">
       <LiveResources @section="section=$event" />
-      <TuningHealthPanel />
-      <FirmwareEvidence />
+      <HardwareCompanions in-monitor @jump="jumpFromHardware" />
+      <TuningHealthPanel ref="healthPanel" />
+      <FirmwareEvidence ref="firmwarePanel" />
     </div>
     <PerformanceBenchmarkLabPanel v-else-if="section === 'benchmarks'" />
 

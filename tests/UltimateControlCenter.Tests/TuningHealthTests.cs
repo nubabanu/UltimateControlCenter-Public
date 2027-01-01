@@ -124,6 +124,33 @@ public sealed class TuningHealthTests : IDisposable
     }
 
     [Fact]
+    public void CorruptHistoryPreservesComparisonTargetAndAllowsEditAndReset()
+    {
+        var first=Read(Kit());
+        string path=Path.Combine(_root.FullName,"logs",$"ram-baseline-{first.KitId}.txt");
+        File.WriteAllText(path,"not a rate");
+        File.WriteAllText(Path.Combine(_root.FullName,$"ram-target-{first.KitId}.txt"),"6000");
+        var next=Read(Kit());
+        Assert.False(next.BaselineSaved);
+        Assert.Null(next.PriorBestMt);
+        Assert.Equal(6000,next.ReferenceMt);
+        Assert.True(next.BelowReference);
+        Assert.True(next.CanEditTarget);
+        Assert.Contains("history",next.Message,StringComparison.OrdinalIgnoreCase);
+        var isolated=Read(Kit(),true);
+        Assert.True(isolated.BelowReference);
+        Assert.False(isolated.CanEditTarget);
+        var edited=Edit(first.KitId,4400);
+        Assert.True(edited.Ok);
+        Assert.False(edited.BelowReference);
+        Assert.Equal(4400,Read(Kit()).TargetMt);
+        Assert.Contains("history",edited.Message,StringComparison.OrdinalIgnoreCase);
+        Assert.True(Edit(first.KitId,null).Ok);
+        Assert.Null(Read(Kit()).ReferenceMt);
+        Assert.Equal("not a rate",File.ReadAllText(path));
+    }
+
+    [Fact]
     public void LogCountsUseOnlyMatchingProvidersAndTheLastTwentyFourHours()
     {
         var now=new DateTimeOffset(2026,1,1,12,0,0,TimeSpan.Zero);

@@ -12,6 +12,7 @@ async function locateCompanion(){
 function showExperience(){window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:'game',tab:3}}));}
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { api, notify, openExternalUrl } from '../stores/appStore';
+import HardwareCompanions from './HardwareCompanions.vue';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import { askConfirm } from '../composables/useConfirm';
 import BreezeIcon from './BreezeIcon.vue';
@@ -289,6 +290,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <HardwareCompanions />
   <div class="card accent-cyan" style="margin-bottom:16px;">
     <div class="card-title">
       <span>CreamInstaller · CreamAPI</span>

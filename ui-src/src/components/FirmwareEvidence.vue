@@ -11,7 +11,7 @@ const text = {
   refresh: ['Refresh readings', 'Werte aktualisieren', 'Verileri yenile'],
   reading: ['Reading Windows records…', 'Windows-Daten werden gelesen…', 'Windows kayıtları okunuyor…'],
   error: ['Could not read this PC. Try again.', 'PC-Daten konnten nicht gelesen werden. Erneut versuchen.', 'Veriler okunamadı. Yeniden deneyin.'],
-  local: ['Read-only. No settings changed and no new test started.', 'Nur lesend. Keine Änderungen oder neuen Tests.', 'Salt okunur. Ayarlar değiştirilmedi ve yeni test başlatılmadı.'],
+  local: ['Opening this panel reads Windows records. A RAM sample starts only when you request it.', 'Beim Öffnen werden Windows-Daten gelesen. Der RAM-Test startet nur auf Wunsch.', 'Panel açıldığında Windows kayıtları okunur. RAM kontrolü yalnızca talebinizle başlar.'],
   unknown: ['Unknown', 'Unbekannt', 'Bilinmiyor'],
   unavailable: ['Source unavailable', 'Quelle nicht verfügbar', 'Kaynağa erişilemiyor'],
   empty: ['No records returned', 'Keine Einträge gefunden', 'Kayıt bulunamadı'],

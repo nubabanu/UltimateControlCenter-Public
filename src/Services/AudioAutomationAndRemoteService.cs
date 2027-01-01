@@ -768,9 +768,8 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
             if(!string.IsNullOrWhiteSpace(active.ActiveNames))dispMode=active.Mode;
         }
         catch { }
-        bool stock=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-stock.flag"));
-        bool quiet=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-quiet.flag"));
-        string gpuProf=stock==quiet?"":stock?"Stock":"Quiet";
+        string selected=_hwTv.GetCurrentGpuProfile();
+        string gpuProf=selected is "Stock" or "Quiet" ? selected : "";
 
         string primaryId = "", commsId = "", micId = "";
         try

@@ -7,6 +7,7 @@ public sealed partial class CinemaAndSystemService
 {
     private static readonly Lock RecipeLaunchLock=new();
     private static long _lastBenchmarkStart;
+    internal static GameStart.Reservation? ReserveBenchmark(string file) => GameStart.Reserve(GameStart.Target(file));
 
     internal static string BenchmarkBlock(OverlayLiveSnapshot live,long now,bool displayReady,bool incident,bool protectedGame,bool busy)
     {
@@ -26,7 +27,7 @@ public sealed partial class CinemaAndSystemService
     internal static string BenchmarkAvailability(bool recording, bool provider, ProcessTableSnapshot processes)
     {
         if (!recording) return "Enable automatic recording before starting this test.";
-        if (!provider) return "No frame provider available. Connect RTSS or enable and install PresentMon.";
+        if (!provider) return "No frame provider available for this game. Check its RTSS hook or enable and install PresentMon.";
         if (processes.TotalProcesses <= 0 || processes.Stems.Count == 0)
             return "Could not verify running processes. Retry before launching a test.";
         return "";
@@ -76,12 +77,12 @@ public sealed partial class CinemaAndSystemService
             if(!BenchmarkInventory.TryGetRecipe(file,out _,out _))return "No verified automatic test for this installation.";
             if(PcProfileManager.LocalOnly)return "Automatic launches are disabled in isolated sessions.";
             var snapshot=ActiveProcessSnapshotService.CaptureForLaunch();
-            string missing=BenchmarkAvailability(metrics.BenchmarkRecording, metrics.CanRecordBenchmark(), snapshot);
+            string missing=BenchmarkAvailability(metrics.BenchmarkRecording, metrics.CanRecordBenchmark(file), snapshot);
             if(missing.Length!=0)return missing;
             if(title.Game==null || games.BenchmarkOverridden(title.Game))return "Preserve the launcher, protection or custom launch options. Use ordinary gameplay.";
             if(metrics.LastRun(file) is { } last && GameLearning.Safety(last.Run,last.HotspotWarningC).Length>0)
                 return "Last recorded session reported a hardware alert. Check cooling and hardware before testing again.";
-            bool busy=library.Any(x=>snapshot.IsRunning(x.File));
+            bool busy=snapshot.IsRunning(file) || library.Any(x=>snapshot.IsRunning(x.File));
             bool anti=UniversalPlatformResolver.HasActiveKernelAntiCheat(snapshot.Stems) ||
                 Wave4SemanticMediaAndHardwareService.DetectAntiCheatProtection(title.Title,title.Game?["dir"]?.ToString()).IsProtected;
             return BenchmarkBlock(metrics.GetLiveSnapshot(),Environment.TickCount64,displayReady,incident,anti,busy);
@@ -99,10 +100,13 @@ public sealed partial class CinemaAndSystemService
         {
             if(_lastBenchmarkStart>0 && Environment.TickCount64-_lastBenchmarkStart<90000)
                 return new {ok=false,message="Wait 90 seconds between test launches."};
-            string problem=Check();
-            if(problem.Length!=0)return new {ok=false,message=problem};
+            // Share the ordinary launcher's reservation, including its pre-launch script window.
+            using var reservation=ReserveBenchmark(file);
+            if(reservation==null)return new {ok=false,message="This game is already starting or its launch path is unavailable."};
             if(r.Revision!=RecipeStamp(file) || !BenchmarkInventory.TryGetRecipe(file,out var arguments,out var directory))
                 return new {ok=false,message="Test files changed. Check this installation."};
+            string problem=Check();
+            if(problem.Length!=0)return new {ok=false,message=problem};
             ct.ThrowIfCancellationRequested();
             var start=new ProcessStartInfo(file){WorkingDirectory=directory,UseShellExecute=false};
             foreach(string arg in arguments)start.ArgumentList.Add(arg);

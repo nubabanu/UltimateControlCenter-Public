@@ -8,6 +8,7 @@ import { uiLang as ramLanguage } from '../composables/useI18n';
 import BreezeIcon from './BreezeIcon.vue';
 import TuningHealthPanel from './TuningHealthPanel.vue';
 import FirmwareEvidence from './FirmwareEvidence.vue';
+import { focusRecorderIfRequested } from '../utils/hardwareCompanions';
 const tuningHealth=ref(null);
 
 const props = defineProps({
@@ -126,10 +127,14 @@ const sortedOvGames = computed(() => {
   return list;
 });
 
+// Ignore an older response even when its edit has already finished.
+let overlayGeneration = 0;
 async function loadOverlayStatus() {
+  if (ovBusy.value) return;
+  const generation = ++overlayGeneration;
   try {
     const r = await api('/api/overlay/status');
-    if (r?.ok && !ovBusy.value) ovStatus.value = r;
+    if (r?.ok && !ovBusy.value && generation === overlayGeneration) ovStatus.value = r;
   } catch {}
 }
 
@@ -145,6 +150,7 @@ function broadcastOverlay(r) {
 }
 
 async function toggleOverlayMain(forceVisible = null, mode = null) {
+  ++overlayGeneration;
   ovBusy.value = true;
   try {
     const body = {};
@@ -169,6 +175,7 @@ function updateOverlayCfg(patch) {
   return overlaySave;
 }
 async function saveOverlayCfg(patch) {
+  ++overlayGeneration;
   ovBusy.value = true;
   try {
     if(!ovStatus.value?.config)throw new Error('Refresh overlay status before editing.');
@@ -1230,7 +1237,7 @@ function openExternal(url) {
 }
 
 const missingWingetOcCount = computed(() =>
-  (data.value?.ocTools || []).filter(t => !t.installed && t.wingetId).length
+  (data.value?.ocTools || []).filter(t => !t.installed && t.wingetId && !['occt','cpuz'].includes(t.id)).length
 );
 
 const availableCategories = computed(() => {
@@ -1451,7 +1458,7 @@ onMounted(async () => {
 });
 
 function onExternalOverlaySync(e) {
-  if (e?.detail?.ok) ovStatus.value = e.detail;
+  if (e?.detail?.ok) { ++overlayGeneration; ovStatus.value = e.detail; }
 }
 
 function onLiveRefreshPerf() {
@@ -2124,7 +2131,7 @@ onUnmounted(() => {
           <div v-for="v in (data.vendorUpdaters || [])" :key="v.id" class="perf-tool-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong style="font-size:12px;color:var(--text-main);">{{ v.name }}</strong>
-              <span class="badge" :class="v.installed ? 'badge-emerald' : 'badge-amber'">{{ v.installed ? 'Ready' : 'Optional' }}</span>
+              <span class="badge" :class="v.installed ? 'badge-emerald' : 'badge-amber'">{{ v.installed ? 'Detected' : 'Optional' }}</span>
             </div>
             <div style="font-size:11px;color:var(--text-muted);min-height:26px;">{{ v.role }}</div>
             <div class="btn-row">
@@ -2487,7 +2494,7 @@ onUnmounted(() => {
             <div class="card-title" style="margin-bottom:2px;">
               <span>AMD Adrenalin Global Baseline Health Check</span>
               <span class="badge" :class="(data.adrenalin.warnCount || 0) > 0 ? 'badge-amber' : 'badge-emerald'" style="margin-left:6px;">
-                {{ (data.adrenalin.warnCount || 0) > 0 ? `${data.adrenalin.warnCount} Review` : 'All Optimal' }}
+                {{ (data.adrenalin.warnCount || 0) > 0 ? `${data.adrenalin.warnCount} Review` : 'No flagged settings' }}
               </span>
             </div>
             <div style="font-size:11.5px;color:var(--text-muted);">
@@ -2654,7 +2661,7 @@ onUnmounted(() => {
               <input type="checkbox" :checked="ovCfg.autoRecordGames" @change="updateOverlayCfg({ autoRecordGames: $event.target.checked })" />
               Auto-Record Games
             </label>
-            <label><input type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
+            <label><input id="ucc-pm-fallback" :ref="focusRecorderIfRequested" type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
             <label title="Controls the overlay warning and the latest game assessment. Leaves the driver and fan settings unchanged.">GPU hotspot warning (70–98 °C) <input class="select" type="number" min="70" max="98" :value="ovCfg.hotspotWarningC ?? 98" @change="updateOverlayCfg({hotspotWarningC:Math.round(Number($event.target.value)||98)})"></label>
             <label>Stutter floor (ms) <input class="select" type="number" min="8" max="250" :value="ovCfg.stutterFloorMs ?? 22" @change="updateOverlayCfg({stutterFloorMs:Number($event.target.value)})"></label>
             <label>Frame time multiplier <input class="select" type="number" min="1.1" max="10" step=".1" :value="ovCfg.stutterMultiplier ?? 2.2" @change="updateOverlayCfg({stutterMultiplier:Number($event.target.value)})"></label>
@@ -3324,7 +3331,7 @@ onUnmounted(() => {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong style="font-size:12.5px;color:var(--text-main);">{{ tool.name }}</strong>
               <span class="badge" :class="tool.installed ? 'badge-emerald' : 'badge-amber'">
-                {{ tool.installed ? 'Ready' : 'Not Found' }}
+                {{ tool.installed ? 'Detected' : 'Not Found' }}
               </span>
             </div>
             <div style="font-size:11.2px;color:var(--text-muted);min-height:28px;">{{ tool.role }}</div>

@@ -468,7 +468,7 @@ if ($dgpu) {
         }
     }
 
-    private static List<(string Id, string Name, string Role, string Url, string WingetId, string Source, string[] Paths)> GetOcToolDefs()
+    internal static List<(string Id, string Name, string Role, string Url, string WingetId, string Source, string[] Paths)> GetOcToolDefs()
     {
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
@@ -481,6 +481,8 @@ if ($dgpu) {
                 new[] { Path.Combine(pf86, @"MSI Afterburner\MSIAfterburner.exe") }),
             ("rtss", "RivaTuner (RTSS)", "Frame-Time Graph & VRR Caps", "https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/", "Guru3D.RTSS", "",
                 new[] { Path.Combine(pf86, @"RivaTuner Statistics Server\RTSS.exe") }),
+            ("trixx", "Sapphire TriXX", "Fan Health on compatible SAPPHIRE NITRO+ cards", "https://www.sapphiretech.com/en/software", "", "",
+                new[] { Path.Combine(pf86, @"Sapphire TRIXX\TRIXX.exe"), Path.Combine(pf, @"Sapphire TRIXX\TRIXX.exe"), Path.Combine(gt, @"HardwareTuning\TRIXX.exe"), Path.Combine(gt, @"tools\TriXX\TRIXX.exe") }),
             ("adrenalin", "AMD Adrenalin", "Radeon Driver & Tuning", "https://www.amd.com/en/support/download/drivers.html", "", "",
                 new[] { Path.Combine(pf, @"AMD\CNext\CNext\RadeonSoftware.exe") }),
             ("ryzenmaster", "AMD Ryzen Master", "Ryzen PBO / Curve Optimizer", "https://www.amd.com/en/products/software/ryzen-master.html", "", "",
@@ -490,11 +492,11 @@ if ($dgpu) {
             ("hwinfo", "HWiNFO64", "Sensors, VRM, RAM & WHEA Monitor", "https://www.hwinfo.com/download/", "REALiX.HWiNFO", "",
                 new[] { Path.Combine(pf, @"HWiNFO64\HWiNFO64.exe"), Path.Combine(gt, @"HWiNFO64\HWiNFO64.exe") }),
             ("occt", "OCCT", "CPU / GPU / RAM Stability Stress Test", "https://www.ocbase.com/", "OCBase.OCCT.Personal", "",
-                new[] { Path.Combine(pf, @"OCCT\OCCT.exe"), Path.Combine(local, @"Microsoft\WinGet\Links\OCCT.exe"), Path.Combine(local, @"Programs\OCCT\OCCT.exe"), Path.Combine(gt, @"OCCT\OCCT.exe") }),
+                new[] { Path.Combine(pf, @"OCCT\OCCT.exe"), Path.Combine(local, @"Microsoft\WinGet\Links\OCCT.exe"), Path.Combine(local, @"Programs\OCCT\OCCT.exe"), Path.Combine(gt, @"OCCT\OCCT.exe"), Path.Combine(gt, @"HardwareTuning\OCCT.exe") }),
             ("gpuz", "GPU-Z", "BIOS, ReBAR, Bus & Driver Check", "https://www.techpowerup.com/gpuz/", "TechPowerUp.GPU-Z", "",
                 new[] { Path.Combine(pf86, @"GPU-Z\GPU-Z.exe"), Path.Combine(gt, @"GPU-Z\GPU-Z.exe") }),
             ("cpuz", "CPU-Z", "CPU Clock, RAM Timings & EXPO/XMP", "https://www.cpuid.com/softwares/cpu-z.html", "CPUID.CPU-Z", "",
-                new[] { Path.Combine(pf, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz.exe") }),
+                new[] { Path.Combine(pf, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz.exe"), Path.Combine(pf86, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz_x64.exe"), Path.Combine(gt, @"HardwareTuning\cpuz_x64.exe") }),
             ("capframex", "CapFrameX", "1% / 0.1% Low Frame-Pacing Benchmarks", "https://www.capframex.com/", "CXWorld.CapFrameX", "",
                 new[] { Path.Combine(pf86, @"CapFrameX\CapFrameX.exe"), Path.Combine(pf, @"CapFrameX\CapFrameX.exe") })
         };
@@ -2733,7 +2735,7 @@ try {{
                 : (scope.Equals("all", StringComparison.OrdinalIgnoreCase) ? allDefs : GetOcToolDefs());
             foreach (var def in pool)
             {
-                if (string.IsNullOrEmpty(def.WingetId)) continue;
+                if (string.IsNullOrEmpty(def.WingetId) || HardwareCompanions.IsOptional(def.Id)) continue;
                 if (def.Paths.Any(File.Exists)) continue;
                 string srcArg = string.IsNullOrEmpty(def.Source) ? "" : $" --source {def.Source}";
                 targets.Add((def.Name, $"install --id {def.WingetId} -e{srcArg} --accept-source-agreements --accept-package-agreements --disable-interactivity"));
@@ -3615,6 +3617,8 @@ Remove-Item -LiteralPath '{escSelf}' -Force -ErrorAction SilentlyContinue
 
     public object LaunchOcTool(string id)
     {
+        if (string.Equals(id,"v-amd",StringComparison.OrdinalIgnoreCase))id="adrenalin";
+        if (HardwareCompanions.IsOptional(id))return HardwareCompanions.OpenPreferred(id);
         var all = GetOcToolDefs().Concat(GetVendorUpdaterDefs());
         foreach (var def in all)
         {

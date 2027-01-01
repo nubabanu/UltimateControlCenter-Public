@@ -6,6 +6,75 @@ namespace UltimateControlCenter.Tests;
 
 public sealed class GameLearningTests
 {
+    [Fact]
+    public void BenchmarkAndOrdinaryLaunchShareTheNormalizedReservation()
+    {
+        string target=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"),"UT2004.exe");
+        string alternate=Path.Combine(Path.GetDirectoryName(target)!,"temp","..","ut2004.exe");
+        using(var ordinary=GameStart.Reserve(GameStart.Target(target)))
+        {
+            Assert.NotNull(ordinary);
+            Assert.Null(CinemaAndSystemService.ReserveBenchmark(alternate));
+        }
+        using var benchmark=CinemaAndSystemService.ReserveBenchmark(alternate);
+        Assert.NotNull(benchmark);
+        Assert.Null(GameStart.Reserve(GameStart.Target(target)));
+        Assert.Null(CinemaAndSystemService.ReserveBenchmark("UT2004.exe"));
+    }
+
+    [Theory]
+    [InlineData(true,false,false,true,false)]
+    [InlineData(true,false,true,false,false)]
+    [InlineData(true,false,true,true,true)]
+    [InlineData(true,true,false,false,true)]
+    [InlineData(false,true,false,true,false)]
+    [InlineData(false,true,true,true,true)]
+    public void BenchmarkChecksTheSelectedHookAndRequiresAUsableFallbackWhenDisabled(
+        bool connected,bool hook,bool fallback,bool presentMon,bool expected)
+    {
+        string file=Path.Combine("System","UT2004.exe");
+        bool ready=GameMetricsOverlayService.BenchmarkRecorderAvailable(file,connected,fallback,
+            name=>{Assert.Equal("UT2004.exe",name);return hook;},
+            ()=>{Assert.True(fallback);return presentMon;});
+        Assert.Equal(expected,ready);
+    }
+
+    [Theory]
+    [InlineData("PresentMon.exe",true)]
+    [InlineData("presentmon-2.6.0-X64.EXE",true)]
+    [InlineData("PresentMon-2.6.0-x64-Setup.exe",false)]
+    [InlineData("PresentMonService.exe",false)]
+    [InlineData("PresentMonUI.exe",false)]
+    [InlineData("AMD PresentMon-x64.exe",false)]
+    [InlineData("PresentMon.exe.old",false)]
+    public void RecorderDiscoveryAcceptsOnlyCliFilenames(string name,bool expected) =>
+        Assert.Equal(expected,GameMetricsOverlayService.IsPresentMonCli(Path.Combine("tools","PresentMon",name)));
+
+    [Theory]
+    [InlineData("Stutter storm (12 spikes) — check background apps / cap")]
+    [InlineData("Cooling")]
+    public void CompactShortSlotPreservesWarningsAndFrameValuesAcrossLongTitles(string warning)
+    {
+        var s=new OverlayLiveSnapshot
+        {
+            IsGameActive=true,ActiveApp=new string('x',120),ActiveApi="DX12/DXGI",
+            LiveFps=120,Low1Fps=100,FrameMs=10,CaptureState="PresentMon",
+            ActiveAlert=warning=="Cooling"?warning+new string('!',113):warning
+        };
+        var text=OverlayHud.Mirror(s,new(){Mode="Compact"});
+        Assert.True(text.Length>255);
+        string slot=OverlayHud.ShortMirror(text);
+        Assert.True(slot.Length<=255);
+        Assert.Contains(s.ActiveAlert.Replace('—','-'),slot);
+        Assert.Contains("DX12/DXGI",slot);
+        Assert.Contains("120 FPS   1% 100   10.0 ms   PresentMon",slot);
+        Assert.All(slot.Split('\n'),line=>
+        {
+            Assert.StartsWith("<C=",line);
+            Assert.EndsWith("<C>",line);
+        });
+    }
+
     [Theory]
     [InlineData(1200, 1300, 55, 74, true, 1200)]
     [InlineData(1200, 1300, 55, null, false, 1200)]
@@ -124,13 +193,17 @@ public sealed class GameLearningTests
         string tv=GameLearning.Output(primary with {Panel="TV",WindowsId="DISPLAY2"});
         var runs=new[]{Run("A"),Run("B",true),Run("A"),Run("B",true)};
         foreach(var s in runs)s.OutputKey=tv;
-        string StatusFor(GameLearning.LiveDisplay? active)
+        string StatusFor(GameLearning.LiveDisplay? active,bool gameRunning=false)
         {
-            var (key,source)=GameLearning.DisplayFor("game",active,runs[0],10000);
+            var (key,source)=GameLearning.DisplayFor("game",active,runs[0],10000,gameRunning);
             return JsonSerializer.SerializeToElement(GameLearning.Build(runs,"installation","machine",key,98,source))
                 .GetProperty("status").GetString()!;
         }
         Assert.Equal("suggestion",StatusFor(new("game",tv,9900)));
+        Assert.Equal("suggestion",StatusFor(new("game",tv,9900),true));
+        Assert.Equal("incompatible",StatusFor(null,true));
+        Assert.Equal("incompatible",StatusFor(new("game",tv,1000),true));
+        Assert.Equal("incompatible",StatusFor(new("other",tv,9900),true));
         Assert.Equal("suggestion",StatusFor(null));
         Assert.Equal("suggestion",StatusFor(new("other",desk,9900)));
         Assert.Equal("suggestion",StatusFor(new("game",desk,1000)));

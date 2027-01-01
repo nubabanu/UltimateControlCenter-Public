@@ -1,16 +1,19 @@
 # Automatic restores require exactly one explicit Quiet or Tuned selection.
 # Set-GpuProfile.ps1 requests a new selection. Persist it only after readback.
+# A pending Stock request pauses restores separately from the verified selection.
 # -WhatIf previews a profile, -Defaults uses the driver table, -TestSet is manual.
 param(
     [switch]$WhatIf,
     [switch]$Defaults,
     [switch]$SelectProfile,
+    [switch]$FromAutomation,
     [switch]$IgnoreDriverMismatch,
     [ValidateSet('Auto', 'Validated', 'Quiet')][string]$Profile = 'Auto',
     [string[]]$TestSet
 )
 $ErrorActionPreference = 'Stop'
 $gt = Split-Path -Parent $MyInvocation.MyCommand.Path
+$pause = Join-Path $gt 'gpu-restore-paused.flag'
 $effProfile = if ($Defaults) { 'Stock' } elseif ($TestSet) { 'Manual' } else { $Profile }
 $flags = @{
     Stock = Join-Path $gt 'gpu-stock.flag'
@@ -60,6 +63,20 @@ try {
     if ($IgnoreDriverMismatch) { throw 'Driver checks cannot be skipped.' }
     if (($Defaults -and $TestSet) -or (($Defaults -or $TestSet) -and $Profile -ne 'Auto') -or
         ($SelectProfile -and ($TestSet -or $WhatIf -or $effProfile -eq 'Auto'))) { throw 'Conflicting GPU request.' }
+    # Guard the automatic path under the same mutex as selection and readback.
+    # Never clear a pending recovery on a preview, a manual test or an automatic switch.
+    if (-not $WhatIf -and (Test-Path -LiteralPath $pause) -and
+        ($FromAutomation -or (-not $SelectProfile -and -not $Defaults -and -not $TestSet))) {
+        throw 'GPU restore paused after a Stock request. Driver settings unverified. Select a profile manually to resume.'
+    }
+    if ($FromAutomation -and -not $Defaults -and -not $WhatIf) {
+        $choices = @($flags.Keys | Where-Object { Test-Path -LiteralPath $flags[$_] -PathType Leaf })
+        if ($choices.Count -ne 1 -or $choices[0] -eq 'Stock') { throw 'Automatic tuning requires a Quiet or Tuned selection.' }
+    }
+    if ($Defaults -and -not $WhatIf -and -not (Test-Path -LiteralPath $pause)) {
+        try { [IO.File]::Open($pause, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose() }
+        catch { throw 'Could not pause automatic restore. No GPU change attempted. Check local storage.' }
+    }
     if (-not $Defaults -and -not $TestSet -and -not $SelectProfile -and (-not $WhatIf -or $Profile -eq 'Auto')) {
         $choices = @($flags.Keys | Where-Object { Test-Path -LiteralPath $flags[$_] -PathType Leaf })
         if ($choices.Count -ne 1 -or $choices[0] -eq 'Stock') { throw 'GPU restore paused. Select exactly one tuning profile first.' }
@@ -204,7 +221,11 @@ public static class UccOd8Restore {
     $live = "max $($after[0]) MHz, min $($after[1]) MHz, $($after[37]) mV, VRAM $($after[8]) MHz, power limit $($after[9])%"
     if ($WhatIf) { Out-R $true $false "Preview only. $($ids.Count) differences for $effProfile." $diffs; exit 0 }
     if ($SelectProfile) {
-        try { Save-Selection; $selected = $true }
+        try {
+            Save-Selection
+            if (-not $FromAutomation) { [IO.File]::Delete($pause) }
+            $selected = $true
+        }
         catch { throw 'The GPU settings were verified but saving the restore policy failed. Check the selection flags.' }
     }
     Out-R $true $written "$effProfile settings verified against the driver ($($ids.Count) values written)." $diffs

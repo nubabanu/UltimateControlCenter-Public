@@ -15,6 +15,7 @@ $logDir = Join-Path $gt 'logs'; if (-not (Test-Path $logDir)) { New-Item -ItemTy
 $log = Join-Path $logDir 'tuning-check.log'
 $quietFlag = Join-Path $gt 'gpu-quiet.flag'
 $stockFlag = Join-Path $gt 'gpu-stock.flag'
+$pauseFlag = Join-Path $gt 'gpu-restore-paused.flag'
 $tunedFlag = Join-Path $gt 'gpu-tuned.flag'
 $balanced = '381b4222-f694-41f0-9685-ff5bb260df2e'
 $ok = @(); $warn = @(); $fixed = @()
@@ -23,6 +24,9 @@ $ok = @(); $warn = @(); $fixed = @()
 $gpuFailed = $false
 if (-not $RamOnly) {
     try {
+        if (Test-Path -LiteralPath $pauseFlag -ErrorAction Stop) {
+            throw 'Automatic GPU restore paused after a Stock request. Driver settings unverified. Select a profile manually to resume.'
+        }
         $choices = @($stockFlag, $quietFlag, $tunedFlag | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction Stop })
         if ($choices.Count -gt 1) { throw 'Conflicting GPU selections. Choose one profile to continue.' }
         if (-not $choices.Count) { $ok += 'GPU restore paused (no profile selected), active driver settings unverified' }

@@ -16,6 +16,17 @@ public static class CompanionSetupEndpoints
             return Results.Json(setup.GetCompanionsState(refresh));
         });
 
+        app.MapGet("/api/setup/hardware", async (GameMetricsOverlayService overlay, CancellationToken ct) =>
+            Results.Json(await HardwareCompanions.ScanAsync(overlay,ct)));
+
+        app.MapPost("/api/setup/hardware/open", async (HardwareCompanions.OpenRequest request, HttpContext context, CancellationToken ct) =>
+        {
+            var a=context.Connection.RemoteIpAddress;
+            if(a==null || !System.Net.IPAddress.IsLoopback(a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a))
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Json(await Task.Run(()=>HardwareCompanions.Open(request),ct));
+        });
+
         app.MapGet("/api/setup/evidence", async (CompanionSetupService setup, GameMetricsOverlayService overlay) =>
             Results.Json(await setup.ReadCompanionEvidenceAsync(overlay)));
 

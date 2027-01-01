@@ -128,7 +128,7 @@ public sealed partial class CompanionSetupService
         return bytes.Length == 4 && bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127;
     }
 
-    private static bool HasRunningExecutable(string? exe, ProcessTableSnapshot table)
+    internal static bool HasRunningExecutable(string? exe, ProcessTableSnapshot table)
     {
         if (string.IsNullOrWhiteSpace(exe) || !Path.IsPathFullyQualified(exe)
             || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return false;

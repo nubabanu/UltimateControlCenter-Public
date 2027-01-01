@@ -355,6 +355,7 @@ export async function api(path, body = undefined, request = undefined) {
   try {
     data = await resp.json();
   } catch (err) {
+    if (request?.signal?.aborted) throw err;
     if (!skipped) {
       logActivity('API Error', `${method} ${shortPath} -> ${resp.status} (invalid JSON)`, resp.statusText || err?.message || '', true);
       scheduleRefreshLogs(180);

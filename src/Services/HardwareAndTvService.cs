@@ -712,38 +712,86 @@ public sealed class HardwareAndTvService
             _ => "Unconfirmed"
         };
 
-    public string GetCurrentGpuProfile() => RequestedPreset(
+    internal static string RestorePausePath => Path.Combine(ProcessRunner.GameToolsDir,"gpu-restore-paused.flag");
+    internal static bool RestorePaused => Path.Exists(RestorePausePath);
+
+    public string GetCurrentGpuProfile() => RestorePaused ? "Unconfirmed" : RequestedPreset(
         File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag")),
         File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-quiet.flag")),
         File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-tuned.flag")));
 
     private static void SaveGpuPreference(string mode)
     {
+        // Commit the new preference before deleting the prior one. If cleanup
+        // fails, conflicting flags conservatively disable automatic restores.
+        AtomicJsonStore.WriteText(Path.Combine(ProcessRunner.GameToolsDir,"gpu-"+mode.ToLowerInvariant()+".flag"),"1");
         foreach (var name in new[] {"Stock","Quiet","Tuned"})
         {
             var flag=Path.Combine(ProcessRunner.GameToolsDir,"gpu-"+name.ToLowerInvariant()+".flag");
-            if(name==mode) AtomicJsonStore.WriteText(flag,"1");
-            else File.Delete(flag);
+            if(name!=mode) File.Delete(flag);
         }
+    }
+
+    internal static ExecResult SaveNvidiaPreference(string mode,int watts,string gpu,Action<string> save)
+    {
+        string applied=$"The NVIDIA driver applied the '{mode}' power limit ({watts} W) on {gpu}.";
+        try { save(mode); }
+        catch(Exception ex)
+        {
+            return new ExecResult(-1,"",$"{applied} The preference could not be saved. Check local storage. {ex.Message}",0);
+        }
+        return new ExecResult(0,applied,"",0);
     }
 
     internal static string TuningBlock(TuningHealth.Snapshot health,OverlayLiveSnapshot? live,long now)
     {
         if (health.Whea.Count>0 || health.UnexpectedShutdown.Count>0 || health.DisplayReset.Count>0)
             return "A hardware event, unexpected shutdown or display reset was logged in the last 24 hours. Review PC health before tuning.";
+        if (health.Whea.Count is null || health.UnexpectedShutdown.Count is null || health.DisplayReset.Count is null)
+            return "Windows System event history is unavailable. Check access to the System log before tuning.";
         if (live==null || live.SampledAtTick<=0 || now-live.SampledAtTick is <0 or >2500 || live.GpuTemp is not (>0 and <80)
             || live.GpuHotSpot>=90 || live.GpuMemTemp>=94 || live.WheaErrors>0)
             return "Fresh, cool GPU readings are required before tuning. Check the live sensors in Performance.";
         return "";
     }
 
+    private static readonly SemaphoreSlim GpuProfileGate = new(1,1);
+
     public async Task<ExecResult> SetGpuProfileAsync(string mode, bool fromAutomation = false, bool captureUndo = true)
     {
         // Mode: Tuned | Quiet | Stock
         if (mode is not ("Tuned" or "Quiet" or "Stock")) return new ExecResult(-1, "", "Unknown GPU preset.", 0);
+        if (PcProfileManager.LocalOnly) return new ExecResult(-1,"","GPU changes are disabled in isolated sessions.",0);
+        // A pending automatic request must not run after a manual override.
+        if (fromAutomation)
+        {
+            if (!await GpuProfileGate.WaitAsync(0))
+                return new ExecResult(-1,"","Another GPU request is in progress. Retry after it finishes.",0);
+        }
+        else await GpuProfileGate.WaitAsync();
+        try
+        {
+            if (fromAutomation && RestorePaused)
+                return new ExecResult(-1,"","Automatic GPU restore is paused after a Stock request. Select a profile manually to resume.",0);
+            string previous=GetCurrentGpuProfile();
+            if (fromAutomation && mode!="Stock" && previous is not ("Tuned" or "Quiet"))
+                return new ExecResult(-1,"","Automatic tuning requires an explicit Quiet or Tuned preference.",0);
+            var result=await ApplyGpuProfileAsync(mode,fromAutomation,captureUndo,previous);
+            if (result.Ok)
+            {
+                if (!fromAutomation) NativeAutomationWatchersService.NotifyManualGpuProfileSwitch(mode);
+                UnifiedChangeLedger.RecordChange("GPU Profile", "GPU profile preference", previous, mode,
+                    previous=="Quiet" ? "gpu_safe_quiet" : "");
+            }
+            return result;
+        }
+        finally { GpuProfileGate.Release(); }
+    }
+
+    private async Task<ExecResult> ApplyGpuProfileAsync(string mode,bool fromAutomation,bool captureUndo,string prevProfile)
+    {
         if (mode!="Stock")
         {
-            if (PcProfileManager.LocalOnly) return new ExecResult(-1,"","GPU changes are disabled in isolated sessions.",0);
             var health=await Task.Run(TuningHealth.Read);
             string block=TuningBlock(health,_gameOverlay?.GetLiveSnapshot(),Environment.TickCount64);
             if (block.Length!=0) return new ExecResult(-1,"",block,0);
@@ -752,13 +800,20 @@ public sealed class HardwareAndTvService
         {
             try { _undoSvc?.CapturePreSwitchSnapshot($"GPU Profile -> {mode}"); } catch { }
         }
-        if (!fromAutomation) NativeAutomationWatchersService.NotifyManualGpuProfileSwitch(mode);
-        string prevProfile = GetCurrentGpuProfile();
         FlightRecorder.RecordEvent("GPU", "SetGpuProfile", $"Switching GPU profile: {prevProfile} -> {mode}",
             string.Equals(mode, "Tuned", StringComparison.OrdinalIgnoreCase) ? "high-power" : "");
-        UnifiedChangeLedger.RecordChange("GPU Profile", "Active GPU Tuning Profile", prevProfile, mode,
-            string.Equals(prevProfile, "Quiet", StringComparison.OrdinalIgnoreCase) ? "gpu_safe_quiet" : "");
         string gpu = DetectPrimaryGpuName();
+        if (mode=="Stock" && !fromAutomation && (gpu.Contains("NVIDIA",StringComparison.OrdinalIgnoreCase) ||
+            gpu.Contains("6950 XT",StringComparison.OrdinalIgnoreCase)))
+        {
+            // Cover missing helper scripts, NVIDIA utility failures and timeouts
+            // before the driver helper has acquired its own lock.
+            try { AtomicJsonStore.WriteText(RestorePausePath,"1"); }
+            catch(Exception ex)
+            {
+                return new ExecResult(-1,"",$"Could not pause automatic restore. No GPU change attempted. {ex.Message}",0);
+            }
+        }
         if (gpu.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
         {
             // NVIDIA NVML / nvidia-smi power profile support
@@ -777,14 +832,18 @@ public sealed class HardwareAndTvService
                         var plRes = await _runner.RunProcessAsync("nvidia-smi", new[] { "-i", "0", "-pl", targetWatts.ToString() }, 5000);
                         if (plRes.ExitCode == 0)
                         {
-                            SaveGpuPreference(mode);
-                            return new ExecResult(0, $"Applied NVIDIA '{mode}' Power Limit ({targetWatts} W) on {gpu}!", "", 0);
+                            return SaveNvidiaPreference(mode,targetWatts,gpu,selected =>
+                            {
+                                SaveGpuPreference(selected);
+                                if (!fromAutomation) File.Delete(RestorePausePath);
+                            });
                         }
                         return new ExecResult(-1, "", $"The driver declined the {targetWatts} W request. Check the NVIDIA utility. No preference saved.", 0);
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { return new ExecResult(-1,"",$"The NVIDIA power limit request could not be verified. {ex.Message}",0); }
+            return new ExecResult(-1,"","Could not read one valid NVIDIA power limit range. No preference saved.",0);
         }
         if (!gpu.Contains("AMD", StringComparison.OrdinalIgnoreCase) && !gpu.Contains("Radeon", StringComparison.OrdinalIgnoreCase))
             return new ExecResult(-1, "", $"Direct hardware voltage/power profiles apply to AMD Radeon & NVIDIA GeForce GPUs (detected: {gpu}).", 0);
@@ -793,6 +852,8 @@ public sealed class HardwareAndTvService
         // On any other AMD Radeon GPU (RX 6600, RX 7800 XT, RX 9070 XT, Radeon 780M iGPU), persist preference flags safely without touching silicon voltages!
         if (!gpu.Contains("6950 XT", StringComparison.OrdinalIgnoreCase))
         {
+            if (fromAutomation || RestorePaused)
+                return new ExecResult(-1,"","This adapter requires the vendor utility. No GPU settings were verified.",0);
             SaveGpuPreference(mode);
             return new ExecResult(0, $"Saved '{mode}' preference for {gpu}. This adapter requires the vendor utility for actual driver changes.", "", 0);
         }
@@ -809,9 +870,11 @@ public sealed class HardwareAndTvService
             }
         }
 
+        var args = new List<string> { "-Mode", mode, "-NoWindow" };
+        if (fromAutomation) args.Add("-FromAutomation");
         var res = await _runner.RunPsScriptAsync(
             Path.Combine(ProcessRunner.GameToolsDir, "Set-GpuProfile.ps1"),
-            new[] { "-Mode", mode, "-NoWindow" },
+            args,
             20000, true, $"GPU Profile -> {mode}");
         _lastGpuFetch = DateTime.MinValue;
         return res;
