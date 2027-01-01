@@ -1,0 +1,278 @@
+using System.Text.Json;
+
+namespace UltimateControlCenter.Services;
+
+// The keys describe local observations. No device serial, process identifier, account,
+// file path or other PC's measurements are exported as a portable preference.
+internal static class GameLearning
+{
+    internal static string Key(params object?[] values) =>
+        AtomicJsonStore.ComputeSha256Hex(JsonSerializer.SerializeToUtf8Bytes(values))[..24];
+
+    internal static string Installation(string file)
+    {
+        if (!Path.IsPathFullyQualified(file) || UniversalPlatformResolver.ShouldSkipSleepingStorage(file)) return "";
+        var info = new FileInfo(file);
+        return info.Exists && info.Length > 0
+            ? Key(CinemaAndSystemService.AvKey("game",file),info.Length,info.LastWriteTimeUtc.Ticks) : "";
+    }
+
+    internal static string Hardware(HardwareTierProfile hw,HardwareAndTvService.AdapterState[] adapters)
+    {
+        if (string.IsNullOrWhiteSpace(hw.CpuName) || adapters.Length==0 ||
+            adapters.Any(a=>a.Code!=0 || string.IsNullOrWhiteSpace(a.Driver) || string.IsNullOrWhiteSpace(a.Name))) return "";
+        return Key(hw.CpuName,hw.CpuThreads,hw.GpuName,hw.VramGb,
+            adapters.OrderBy(a=>a.Name,StringComparer.Ordinal).ThenBy(a=>a.Driver,StringComparer.Ordinal).ToArray());
+    }
+
+    internal static string Output(AvScreen s) =>
+        s.Simulated || s.Refresh<=1 || s.Width<=0 || s.Height<=0 ||
+        string.IsNullOrWhiteSpace(s.Panel) && string.IsNullOrWhiteSpace(s.WindowsId)
+        ? "" : Key(s.Identity,s.ColorStamp,s.Refresh,s.WindowsId);
+
+    internal static string Goal(AvProfile profile) =>
+        profile.Session=="off" ? "quiet" : profile.Quality switch
+        { "quality"=>"detail", "high_fps"=>"latency", "balanced"=>"balanced", _=>"auto" };
+
+    internal static bool Known(string? value) => !string.IsNullOrWhiteSpace(value) && value!="Mixed";
+    internal static string Safety(GamePerfSession run,int warning)
+    {
+        if (run.WheaDelta>0) return "Hardware event recorded. Check Windows hardware events before testing again.";
+        return run.PeakGpuHotSpot>=Math.Clamp(warning,70,98)
+            ? "GPU hotspot warning. Pause testing and verify cooling before increasing load." : "";
+    }
+
+    internal static string Quality(GamePerfSession s,int warning)
+    {
+        string safety=Safety(s,warning);
+        if(safety.Length!=0)return safety;
+        if(s.Source!="live" || !Known(s.GameKey) || !Known(s.InstallKey) || !Known(s.HardwareKey) ||
+            !Known(s.OutputKey) || !Known(s.SettingsKey) || !Known(s.SessionKey) || !Known(s.WindowSize) ||
+            !Known(s.OutputMode) || s.CaptureBackend is not ("RTSS" or "PresentMon") || s.EvidenceReadings<3)
+            return "Missing or mixed installation, display, hardware, settings or recorder evidence.";
+        if(s.SampleSeconds<30 || s.Frames<1000 || s.DurationSec<=0 ||
+            s.SampleSeconds/s.DurationSec is <0.95 or >1.02 || s.AvgFps<=0 || s.Low1Fps<=0 || s.Low01Fps<=0 ||
+            s.P50Ms<=0 || s.P90Ms<=0 || s.P95Ms<=0 || s.P99Ms<=0 || s.P999Ms<=0)
+            return "Partial capture. Record at least 30 seconds and 1,000 frames with continuous foreground coverage.";
+        return "";
+    }
+
+    private static object Metrics(GamePerfSession s) => new
+    {
+        s.AvgFps,s.Low1Fps,s.Low01Fps,s.P50Ms,s.P90Ms,s.P95Ms,s.P99Ms,s.P999Ms,
+        s.Stutters,s.StuttersPerMin,s.StutterThresholdMs,s.StutterEvents,s.SampleSeconds,s.DurationSec,s.Frames,
+        coveragePct=s.DurationSec>0 ? Math.Round(100*s.SampleSeconds/s.DurationSec,1) : (double?)null,
+        s.PeakGpuHotSpot,s.PeakGpuTemp,s.PeakCpuTemp,s.WheaDelta,s.AvgGpuUtil,
+        eventScope="Up to the 32 longest spikes. Seconds are relative to the captured frame stream, excluding gaps."
+    };
+
+    private static object Row(GamePerfSession s,int warning)
+    {
+        string issue=Quality(s,warning);
+        string label=s.ReviewLabel??"";
+        return new
+        {
+            id=s.SessionId,s.Date,label,eligible=issue.Length==0,
+            reason=issue!="" ? issue : label switch
+            {
+                "ignore"=>"Excluded from comparison.",
+                "A" or "B"=>"Gameplay confirmed by your label.",
+                _=>"Scene unknown. Label only comparable gameplay. Ignore menus, loading screens and idle time."
+            },
+            goal=s.RecordedGoal,s.OutputMode,s.WindowSize,s.CaptureBackend,s.HardwareKey,s.InstallKey,s.OutputKey,
+            s.SettingsKey,s.SessionKey,s.Scheduling,s.Api,metrics=Metrics(s)
+        };
+    }
+
+    // Only the actual comparison variable (the settings) may differ between A and B.
+    internal static bool Comparable(GamePerfSession a, GamePerfSession b) =>
+        a.GameKey==b.GameKey && a.InstallKey==b.InstallKey && a.HardwareKey==b.HardwareKey &&
+        a.OutputKey==b.OutputKey && a.WindowSize==b.WindowSize && a.OutputMode==b.OutputMode &&
+        a.CaptureBackend==b.CaptureBackend && a.Api==b.Api &&
+        Math.Min(a.SampleSeconds,b.SampleSeconds)>=.8*Math.Max(a.SampleSeconds,b.SampleSeconds);
+
+    private static bool Beats(GamePerfSession candidate,GamePerfSession other) =>
+        candidate.Low1Fps>=other.Low1Fps*1.05 && candidate.Low01Fps>=other.Low01Fps*.98 &&
+        candidate.AvgFps>=other.AvgFps*.98 && candidate.P99Ms<=other.P99Ms*1.02 &&
+        candidate.StuttersPerMin<=other.StuttersPerMin+.5;
+
+    internal static object Build(GamePerfSession[] newestFirst,string install,string hardware,string output,int warning)
+    {
+        var latest=newestFirst.FirstOrDefault();
+        var rows=newestFirst.Select(s=>Row(s,warning)).ToArray();
+        var accepted=newestFirst.Where(s=>s.ReviewLabel is "A" or "B" && Quality(s,warning)=="").ToArray();
+        var a=accepted.FirstOrDefault(s=>s.ReviewLabel=="A");
+        var b=accepted.FirstOrDefault(s=>s.ReviewLabel=="B");
+        object? comparison=null;
+        object Result(string status,string reason,string nextCheck,string? suggestedGoal=null) => new
+        {
+            ok=true,status,reason,nextCheck,sessions=rows,baseline=a==null?null:Row(a,warning),comparison,suggestedGoal,
+            metrics=latest==null?null:Metrics(latest), current=new{installKey=install,hardwareKey=hardware,outputKey=output},
+            scope="Frame timing only. Labels confirm the same gameplay route. In-game graphics, audio and input latency are unverified.",
+            rule="Two runs per setting. Require at least 5% better 1% lows, no more than 2% regression in average FPS, 0.1% lows or P99, and at most 0.5 more stutters per minute."
+        };
+        if(latest==null)return Result("no-data","No matching recorded foreground session.","Record a repeatable gameplay scene.");
+        if(Safety(latest,warning) is {Length:>0} alert)return Result("blocked",alert,"Review hardware health before another run.");
+        if(a==null || b==null)
+            return Result(a==null?"needs-review":"baseline",Quality(latest,warning) is {Length:>0} issue ? issue :
+                "Automatic recording cannot distinguish gameplay from a menu.",
+                a==null?"Mark a gameplay sample A. Ignore non-gameplay samples.":"Change one setting, repeat the same route and mark B.");
+        if(!Comparable(a,b) || a.InstallKey!=install || a.HardwareKey!=hardware || a.OutputKey!=output)
+            return Result("incompatible","Build, hardware, output, window, recorder, API or duration differs.",
+                "Repeat A and B on this PC and display. Keep durations within 20%.");
+        bool sameSettings=a.SettingsKey==b.SettingsKey;
+        bool betterB=Beats(b,a), betterA=Beats(a,b);
+        string verdict=sameSettings?"Same recorded settings":betterB?"B improved frame pacing":betterA?"A improved frame pacing":"No clear winner";
+        comparison=new {aId=a.SessionId,bId=b.SessionId,fpsChange=Math.Round(b.AvgFps-a.AvgFps,2),
+            lowChange=Math.Round(b.Low1Fps-a.Low1Fps,2),low01Change=Math.Round(b.Low01Fps-a.Low01Fps,2),
+            p99ChangeMs=Math.Round(b.P99Ms-a.P99Ms,2),stuttersChange=Math.Round(b.StuttersPerMin-a.StuttersPerMin,2),verdict};
+        if(sameSettings || (!betterA && !betterB))
+            return Result("inconclusive",verdict,"Change one setting at a time and repeat the same scene.");
+        GamePerfSession[] Pair(GamePerfSession r)=>accepted.Where(s=>s.ReviewLabel==r.ReviewLabel &&
+            s.SettingsKey==r.SettingsKey && Comparable(s,r)).DistinctBy(s=>s.SessionKey).Take(2).ToArray();
+        var winners=Pair(betterB?b:a);
+        var others=Pair(betterB?a:b);
+        if(winners.Length<2 || others.Length<2 || !winners.All(w=>others.All(o=>Comparable(w,o) && Beats(w,o))))
+            return Result("comparison",verdict+". Repeatability not established.","Repeat the same route twice for each setting.");
+        if(a.RecordedGoal==b.RecordedGoal || winners[0].RecordedGoal is not ("auto" or "balanced" or "detail" or "latency" or "quiet"))
+            return Result("comparison",verdict,"The two settings do not identify different goals. Review the saved profiles.");
+        return Result("suggestion",verdict+" in both repeated comparisons.",
+            "Preview this goal. Keep your overrides and confirm picture quality before saving.",winners[0].RecordedGoal);
+    }
+}
+
+public sealed partial class GameMetricsOverlayService
+{
+    private sealed class LearningCapture
+    {
+        internal string Output="",Install="",Policy="",Goal="";
+        internal int Readings;
+        internal DateTime Start;
+    }
+    private LearningCapture _learningCapture=new();
+
+    private void ObserveLearning(string file,AvCapture.Context target)
+    {
+        var state=_learningCapture;
+        try
+        {
+            if(state.Readings>0 && state.Start!=target.ProcessStart){state.Install="Mixed";return;}
+            state.Start=target.ProcessStart;
+            var screen=target.Screen;
+            string output=GameLearning.Output(screen);
+            string installation=GameLearning.Installation(file);
+            var active=GameSessionOptimizer.Last;
+            var policy=active!=null && active.Pid==target.Pid && active.ImageStartUtc==target.ProcessStart &&
+                active.Key==_gameKey && active.Settings!=null ? active.Settings : CinemaAndSystemService.ActiveGameRules(file,screen);
+            if(output=="" || installation=="" || !policy.Valid()){state.Policy="Mixed";return;}
+            state.Output=MergeReading(state.Output,output);
+            state.Install=MergeReading(state.Install,installation);
+            state.Policy=MergeReading(state.Policy,GameLearning.Key(policy,_floorMs,_multiple));
+            state.Goal=MergeReading(state.Goal,GameLearning.Goal(policy));
+            state.Readings++;
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or
+            InvalidOperationException or JsonException or System.Runtime.InteropServices.COMException)
+        {state.Policy="Mixed";}
+    }
+
+    // A library view can request hundreds of rows. Never enumerate display modes,
+    // adapter drivers or the active panel separately for each recorded title.
+    private readonly Lock _learningProbeLock=new();
+    private long _nextLearningProbe;
+    private (string Hardware,string Output) _learningMachine;
+    private (string Hardware,string Output) LearningMachine()
+    {
+        lock(_learningProbeLock)
+        {
+            if(Environment.TickCount64<_nextLearningProbe)return _learningMachine;
+            _learningMachine=("","");
+            _nextLearningProbe=Environment.TickCount64+2500;
+            _learningMachine=(GameLearning.Hardware(_hwTv.GetHardwareTierProfile(),HardwareAndTvService.DisplayDrivers()),
+                GameLearning.Output(CinemaAndSystemService.ScreenNow()));
+            _nextLearningProbe=Environment.TickCount64+2500;
+            return _learningMachine;
+        }
+    }
+
+    private void StampLearning(GamePerfSession session)
+    {
+        var state=_learningCapture;
+        session.InstallKey=state.Install;
+        session.OutputKey=state.Output;
+        session.RecordedGoal=state.Goal;
+        session.EvidenceReadings=state.Readings;
+        if(!GameLearning.Known(state.Policy))return;
+        try
+        {
+            session.HardwareKey=LearningMachine().Hardware;
+            session.SettingsKey=GameLearning.Key(state.Policy,session.GpuProfile,session.UpscalerAndMods);
+            session.SessionKey=GameLearning.Key(session.GameKey,state.Install,session.HardwareKey,state.Output,
+                session.SettingsKey,session.CaptureBackend,session.WindowSize,session.SessionId,state.Start);
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or
+            ArgumentException or System.ComponentModel.Win32Exception){session.HardwareKey="";}
+    }
+
+    private void WriteStatsLocked() => AtomicJsonStore.WriteJson(_statsPath,
+        _stats.Values.OrderByDescending(v=>v.LastPlayed).ToList(),JsonOpts);
+
+    internal object Learning(string file)
+    {
+        var key=CinemaAndSystemService.AvKey("game",file);
+        GamePerfSession[] history;
+        int warning;
+        lock(_lock)
+        {
+            history=_stats.TryGetValue(Path.GetFileName(file),out var record)?
+                record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).Reverse().ToArray():[];
+            warning=_cfg.HotspotWarningC;
+        }
+        string install="",hardware="",output="";
+        if(history.Length>0)
+        {
+            try
+            {
+                install=GameLearning.Installation(file);
+                (hardware,output)=LearningMachine();
+            }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or
+                ArgumentException or System.ComponentModel.Win32Exception){output="";}
+        }
+        return GameLearning.Build(history,install,hardware,output,warning);
+    }
+
+    internal static object? SetReviewLabel(IEnumerable<GamePerfSession> sessions,string key,string id,string label,
+        int warning,Action persist)
+    {
+        if(label is not ("A" or "B" or "clear" or "ignore") || string.IsNullOrWhiteSpace(id))
+            return new {ok=false,reason="Choose a recorded session and A, B, ignore or clear."};
+        var matches=sessions.Where(s=>s.GameKey==key && s.SessionId==id && s.Frames>0).Take(2).ToArray();
+        if(matches.Length!=1)return new {ok=false,reason="Recording unavailable or ambiguous. Refresh and retry."};
+        var run=matches[0];
+        if(label is "A" or "B" && GameLearning.Quality(run,warning) is {Length:>0} issue)
+            return new {ok=false,reason=issue};
+        string before=run.ReviewLabel;
+        run.ReviewLabel=label=="clear"?"":label;
+        try {persist();}
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        {
+            run.ReviewLabel=before;
+            return new {ok=false,reason="Recording label could not be saved. Check storage and retry."};
+        }
+        return null;
+    }
+
+    internal object LabelRun(string file,string id,string label)
+    {
+        var key=CinemaAndSystemService.AvKey("game",file);
+        lock(_lock)
+        {
+            if(!_stats.TryGetValue(Path.GetFileName(file),out var record))
+                return new {ok=false,reason="No matching recording."};
+            var failure=SetReviewLabel(record.Sessions,key,id,label,_cfg.HotspotWarningC,WriteStatsLocked);
+            if(failure!=null)return failure;
+        }
+        return Learning(file);
+    }
+}

@@ -102,10 +102,10 @@ async function select(id,m='',d=''){
   selected.value=id;mode.value=m;device.value=d;r.value=null;p.value=null;
   await run();
 }
-function experience(){
+function experience(tab=0){
   if(!selected.value||changed.value||busy.value)return;
   open.value=false;
-  window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:props.kind,id:selected.value}}));
+  window.dispatchEvent(new CustomEvent('ucc-experience',{detail:{kind:props.kind,id:selected.value,tab}}));
 }
 function openTitle(id,name,file){
   if(busy.value||open.value||!id)return;
@@ -158,7 +158,8 @@ const frame=computed(()=>r.value?.evidence?.telemetry?.sparklineMs || []);
     <div v-if="open" class="av-shade" @keydown.esc.stop="close">
       <section role="dialog" aria-modal="true" class="av-window" :aria-label="tr('Picture & sound')">
         <header class="av-row">
-          <button class="btn" :disabled="busy||changed||!selected" @click="experience">Experience</button>
+          <button class="btn" :disabled="busy||changed||!selected" @click="experience()">Experience</button>
+          <button v-if="props.kind==='game'" class="btn btn-cyan" :disabled="busy||changed||!selected" @click="experience(5)">Benchmark lab</button>
           <strong>{{tr('Picture & sound')}}</strong>
           <span v-if="r">{{r.active.label}} · HDR {{r.active.hdr??'?'}}</span>
           <span class="stretch">{{audio||tr('No verified audio session')}}</span>

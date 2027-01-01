@@ -7,7 +7,7 @@ namespace UltimateControlCenter.Services;
 
 public sealed record ExperienceRequest(string Kind,string Id="",string Action="inspect",string Goal="auto",
     string Scope="title",string Revision="",AvProfile? Profile=null,int Seconds=15,int Wait=0,int MinFps=0,
-    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85);
+    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85,bool Confirmed=false);
 
 public sealed record ExperienceTitle(string Id,string Title,string File,JsonObject? Game=null);
 
@@ -149,7 +149,7 @@ public sealed partial class CinemaAndSystemService
         static object Error(string message)=>new {ok=false,message};
         if(r.Kind is not ("game" or "film" or "music" or "tv") || r.Scope is not ("library" or "title" or "output")
             || r.Goal is not ("auto" or "balanced" or "detail" or "latency" or "quiet" or "night" or "voice" or "clean")
-            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident"))
+            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start"))
             return Error("Unknown choice.");
         if(r.Action=="prepare" && r.Kind!="music")return Error("Choose a local music track.");
         if(r.Kind=="music" && r.Action=="inspect" && r.Id=="")
@@ -162,6 +162,8 @@ public sealed partial class CinemaAndSystemService
             return await MusicControlAsync(new("stop",r.SessionId));
         }
         var library=Library(r.Kind,games,series,music,ost).Where(x=>!string.IsNullOrEmpty(x.Id)).DistinctBy(x=>x.Id);
+        if(r.Action.StartsWith("benchmark-",StringComparison.Ordinal) && r.Kind!="game")return Error("Choose Games.");
+        if(r.Action=="benchmark-dashboard")return BenchmarkDashboard(library,metrics,ct);
         if(r.Action=="check-files")
         {
             if(r.Kind=="game")return Error("Use DLC & integrity for games.");
@@ -242,6 +244,8 @@ public sealed partial class CinemaAndSystemService
         string displayHealth=HardwareAndTvService.DisplayHealth(screen.Hz,drivers);
         bool fault=displayHealth!="ready";
         var incident=game==null?null:GameIncident.For(file);
+        if(r.Action is "benchmark-label" or "benchmark-review" or "benchmark-start")
+            return BenchmarkAction(r,title,library,metrics,!fault && !screen.Simulated,incident!=null,games,ct);
         if(r.Action=="review-incident")
         {
             if(incident==null || !GameSessionOptimizer.DisplayEligible(screen,true) || MatchingProcesses(file).Count!=0 ||

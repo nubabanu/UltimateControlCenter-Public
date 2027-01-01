@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import { api, TOKEN, openDlcModal, openUpdatesModal, quickAutoTuneAndLaunch, switchTab } from '../stores/appStore';
+import BenchmarkLab from './BenchmarkLab.vue';
 import AvDesk from './AvDesk.vue';
 import { jukebox, jukeboxStop, playExperienceTrack, refreshMusicOwner } from '../composables/useJukebox';
 import { askConfirm } from '../composables/useConfirm';
@@ -366,7 +367,7 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                   <b v-if="report.routed?.muted" class="warn">{{tr('Muted')}}</b>
                 </small>
               </div>
-              <nav class="row"><button v-for="(name,i) in panels" :key="i" :disabled="busy" class="btn" :aria-pressed="tab===i" @click="panel(i)">{{tr(name)}}</button></nav>
+              <nav class="row"><button v-for="(name,i) in (game?[...panels,'Benchmark lab']:panels)"  :key="i" :disabled="busy" class="btn" :aria-pressed="tab===i" @click="panel(i)">{{tr(name)}}</button></nav>
               <div :key="tab" class="ex-scroll">
                 <template v-if="tab===0">
                   <div class="row">
@@ -627,6 +628,8 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                     <button v-if="tool.installed" class="btn" :disabled="busy" @click="command('/api/setup/launch',{id:tool.id,folder:tool.running||tool.isCliOnly},tool.name+' · '+tr(tool.running||tool.isCliOnly?'Open folder':'Launch'))">{{tr(tool.running||tool.isCliOnly?'Open folder':'Launch')}}</button>
                   </div>
                 </template>
+                <BenchmarkLab v-if="game&&tab===5" :key="titleId" :query="query" :selected="titleId" :report="report" :goals="gameGoals" :locked="busy"
+                  :can-preview="scope==='title'&&!changes.length&&!report.fault&&!report.incident" @select="select($event,'title')" @preview="panel(0);suggest($event)" @tests="panel(1)" @settings="panel(0)" />
                 <template v-if="tab===4">
                   <h3>{{tr('Technical evidence')}}</h3>
                   <p>{{tr('This is a snapshot. Refresh after changing devices or launching a title. The recommended profile is a proposal.')}}</p>

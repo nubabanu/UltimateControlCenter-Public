@@ -15,12 +15,20 @@ internal sealed record GameRunReport(GamePerfSession Run, double? CoveragePct, i
             previous.SampleSeconds/previous.DurationSec is >=0.8 and <=1.05 &&
             s.OutputMode is not ("" or "Mixed") && s.OutputMode==previous.OutputMode && s.WindowSize is not ("" or "Mixed") && s.WindowSize==previous.WindowSize &&
             s.CaptureBackend==previous.CaptureBackend && s.GameKey!="" && s.GameKey==previous.GameKey;
+        if(compare && (s.SessionKey!="" || previous!.SessionKey!=""))
+            compare=s.ReviewLabel is "A" or "B" && previous!.ReviewLabel is "A" or "B" &&
+                s.ReviewLabel!=previous.ReviewLabel && GameLearning.Quality(s,hotspotWarningC)=="" &&
+                GameLearning.Quality(previous,hotspotWarningC)=="" && GameLearning.Comparable(s,previous);
         int? score=enough?(int)Math.Clamp(Math.Round(100*s.Low1Fps/s.AvgFps),0,100):null;
         (string label,string check)=s.WheaDelta>0
             ? ("Hardware event observed","Inspect Windows hardware events before tuning.")
             : s.PeakGpuHotSpot>=hotspotWarningC
             ? ("GPU hotspot warning","Pause testing and verify cooling, fan operation and temperatures in the graphics driver before increasing load.")
-            :!enough ? ("Partial sample","Repeat a foreground scene. Check the recorder and frame source before tuning.")
+            :!enough || s.SessionKey!="" && GameLearning.Quality(s,hotspotWarningC)!=""
+                ? ("Partial sample","Repeat a foreground scene. Check the recorder and frame source before tuning.")
+            :s.ReviewLabel=="ignore" ? ("Excluded sample","This recording is excluded from gameplay comparisons.")
+            :s.SessionKey!="" && s.ReviewLabel is not ("A" or "B")
+                ? ("Gameplay unconfirmed","Mark a repeatable gameplay route A or B. Ignore menus, loading screens and idle time.")
             : s.StuttersPerMin>2 || score<75
             ? ("Uneven frame times",s.AvgGpuUtil>=95
                 ?"Keep output resolution. Test quality upscaling or lower demanding effects and compare the same scene."
