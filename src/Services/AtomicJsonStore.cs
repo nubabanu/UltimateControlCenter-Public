@@ -76,8 +76,20 @@ public static class AtomicJsonStore
                 lock (publicationGate)
                 {
                     if (!isCurrent()) return false;
-                    if (rotate) File.Replace(tmpPath, fullPath, fullPath + ".prev");
-                    else File.Move(tmpPath, fullPath, overwrite: true);
+                    if (rotate)
+                    {
+                        try
+                        {
+                            File.Replace(tmpPath, fullPath, fullPath + ".prev");
+                            return true;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            // A locked backup need not block publication. Keep the generation
+                            // protected through the fallback and propagate any move failure.
+                        }
+                    }
+                    File.Move(tmpPath, fullPath, overwrite: true);
                     return true;
                 }
             }

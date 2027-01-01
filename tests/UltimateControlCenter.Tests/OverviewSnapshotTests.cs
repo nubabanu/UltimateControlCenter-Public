@@ -44,6 +44,41 @@ public sealed class OverviewSnapshotTests : IDisposable
     }
 
     [Fact]
+    public void LockedBackupDoesNotPreventPublishingACurrentSnapshot()
+    {
+        File.WriteAllText(Cache,"[2]");
+        File.WriteAllText(Cache+".prev","[1]");
+        using (File.Open(Cache+".prev",FileMode.Open,FileAccess.Read,FileShare.Read))
+        {
+            Assert.False(AtomicJsonStore.TryWriteSnapshot(Cache,"[3]",_gate,()=>false));
+            Assert.Equal("[2]",File.ReadAllText(Cache));
+            Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[4]",_gate,()=>true));
+            Assert.Equal("[4]",File.ReadAllText(Cache));
+            Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
+        }
+        Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[5]",_gate,()=>true));
+        Assert.Equal("[4]",File.ReadAllText(Cache+".prev"));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Theory]
+    [InlineData(FileShare.None)]
+    [InlineData(FileShare.Read)]
+    public void LockedCacheReportsFailureAndPreservesSavedFiles(FileShare share)
+    {
+        File.WriteAllText(Cache,"[2]");
+        File.WriteAllText(Cache+".prev","[1]");
+        using (File.Open(Cache,FileMode.Open,FileAccess.Read,share))
+        {
+            var error=Record.Exception(()=>AtomicJsonStore.TryWriteSnapshot(Cache,"[3]",_gate,()=>true));
+            Assert.True(error is IOException or UnauthorizedAccessException);
+        }
+        Assert.Equal("[2]",File.ReadAllText(Cache));
+        Assert.Equal("[1]",File.ReadAllText(Cache+".prev"));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
     public void OnlyCurrentValidDataReplacesTheCacheAndItsBackup()
     {
         Assert.True(AtomicJsonStore.TryWriteSnapshot(Cache,"[1]",_gate,()=>true));
