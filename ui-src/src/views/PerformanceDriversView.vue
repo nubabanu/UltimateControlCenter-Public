@@ -5,17 +5,20 @@ import BreezeIcon from '../components/BreezeIcon.vue';
 import { store, api, notify, switchTab } from '../stores/appStore';
 import { useViewPref } from '../utils/viewPrefs';
 
+const LiveResources = defineAsyncComponent(() => import('../components/LiveResources.vue'));
+const TuningHealthPanel = defineAsyncComponent(() => import('../components/TuningHealthPanel.vue'));
+const FirmwareEvidence = defineAsyncComponent(() => import('../components/FirmwareEvidence.vue'));
 const PerformanceBenchmarkLabPanel = defineAsyncComponent(() => import('../components/PerformanceBenchmarkLabPanel.vue'));
 const UniversalAutoOptimizerPanel = defineAsyncComponent(() => import('../components/UniversalAutoOptimizerPanel.vue'));
 const GamesBatchTweaksView = defineAsyncComponent(() => import('./GamesBatchTweaksView.vue'));
 const SteamParityModal = defineAsyncComponent(() => import('../components/SteamParityModal.vue'));
 
-// 5 Unified Performance Sub-Tabs: benchmarks | hardware | autoopt | batch | overlays
-const section = useViewPref('perfHub', 'section', 'benchmarks');
+// Preserve each user's last performance tab.
+const section = useViewPref('perfHub', 'section', 'live');
 
 watch(() => store.pendingNav, (nav) => {
   if (!nav || nav.tab !== 'tab-perf') return;
-  if (nav.subTab && ['benchmarks', 'hardware', 'autoopt', 'batch', 'overlays'].includes(nav.subTab)) {
+  if (nav.subTab && ['live', 'benchmarks', 'hardware', 'autoopt', 'batch', 'overlays'].includes(nav.subTab)) {
     section.value = nav.subTab;
   }
   store.pendingNav = null;
@@ -115,12 +118,15 @@ onMounted(syncOsdAndWatchers);
   <section class="view-pane">
     <div class="section-header">
       <div>
-        <h1 class="section-title">Unified Performance, Overclocking, Auto-Optimizer &amp; Before/After Benchmark Lab</h1>
+        <h1 class="section-title">Performance &amp; Benchmarks</h1>
         <p class="section-desc">
-          Every PC &amp; game performance engine in one unified cockpit — Before/After PresentMon 2.6 A/B Game Benchmarks (<code>Ctrl+Alt+Shift+B</code>), 15s Whole-PC Micro-Benchmark, Hardware-Adaptive OS/CPU/GPU Tuning, Bloat/VRAM Radar, HWiNFO64 Sensors, Auto-Optimizer &amp; Auto-Pilot, Batch High-FPS/Upscalers, and 60 FPS OSD/Recording (Drivers live in their own tab).
+          Inspect live processes, memory and temperatures. Compare two runs of a game or review hardware and tuning settings.
         </p>
       </div>
       <div class="btn-row" style="flex-wrap:wrap;">
+        <button class="btn btn-sm btn-teal" :class="section === 'live' ? 'tab-active' : 'tab-idle'" @click="section = 'live'">
+          <BreezeIcon name="activity" :size="13" /> Live monitor
+        </button>
         <button class="btn btn-sm btn-emerald" :class="section === 'benchmarks' ? 'tab-active' : 'tab-idle'" @click="section = 'benchmarks'">
           <BreezeIcon name="activity" :size="13" /> Before/After Benchmarks &amp; A/B Lab
         </button>
@@ -143,7 +149,12 @@ onMounted(syncOsdAndWatchers);
     </div>
 
     <!-- 1. BEFORE / AFTER BENCHMARKS & A/B PROOF LAB -->
-    <PerformanceBenchmarkLabPanel v-if="section === 'benchmarks'" />
+    <div v-if="section === 'live'">
+      <LiveResources @section="section=$event" />
+      <TuningHealthPanel />
+      <FirmwareEvidence />
+    </div>
+    <PerformanceBenchmarkLabPanel v-else-if="section === 'benchmarks'" />
 
     <!-- 2. PURE PERFORMANCE, GPU OC, BLOAT RADAR & HWINFO SENSORS (ZERO DRIVER CLUTTER) -->
     <PerformanceDriversPanel v-else-if="section === 'hardware'" view-mode="performance" />

@@ -28,9 +28,9 @@ public sealed class NativeGpuSnapshot
     public int? PcieLanes { get; set; }
 
     // Cross-vendor Windows PDH VRAM & Utilization (AMD / NVIDIA / Intel, zero admin!)
-    public double VramUsedGb { get; set; }
+    public double? VramUsedGb { get; set; }
     public double VramTotalGb { get; set; }
-    public double VramSharedMb { get; set; }
+    public double? VramSharedMb { get; set; }
     public double PdhGpu3dPct { get; set; }
 
     // v7.94 Deterministic DXGI Hybrid dGPU + iGPU Topology
@@ -161,7 +161,8 @@ public sealed class NativeGpuTelemetryReader : IDisposable
 
     private DateTime _lastPdhUtc = DateTime.MinValue;
     private DateTime _lastStealersUtc = DateTime.MinValue;
-    private double _cachedVramUsedGb, _cachedVramSharedMb, _cachedPdhGpu3d, _cachedIgpuUsedMb;
+    private double? _cachedVramUsedGb, _cachedVramSharedMb;
+    private double _cachedPdhGpu3d, _cachedIgpuUsedMb;
     private int _cachedIgpuOffloadedCount;
     private List<string> _cachedVramStealers = new();
     private List<string> _cachedRamStealers = new();
@@ -174,9 +175,12 @@ public sealed class NativeGpuTelemetryReader : IDisposable
             _vramTotalGb = DetectTotalVramGbFallback();
     }
 
-    public static List<(string Name, long DedicatedVramBytes, uint VendorId)> EnumerateAllAdapters()
+    public static List<(string Name, long DedicatedVramBytes, uint VendorId)> EnumerateAllAdapters() =>
+        EnumerateNamedAdapters().Select(d=>(d.Name,d.DedicatedVramBytes,d.VendorId)).ToList();
+
+    internal static List<(string Name, long DedicatedVramBytes, uint VendorId, string Luid)> EnumerateNamedAdapters()
     {
-        var list = new List<(string Name, long DedicatedVramBytes, uint VendorId)>();
+        var list = new List<(string Name, long DedicatedVramBytes, uint VendorId, string Luid)>();
         try
         {
             var iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
@@ -194,9 +198,9 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                             if ((d.Flags & 2u) != 0) continue;
                             string nm = (d.Description ?? "").Trim();
                             if (string.IsNullOrEmpty(nm) || nm.Contains("Basic Render", StringComparison.OrdinalIgnoreCase)) continue;
-                            string luid = $"{d.LuidHighPart:x8}_{d.LuidLowPart:x8}";
+                            string luid = $"luid_0x{d.LuidHighPart:x8}_0x{d.LuidLowPart:x8}";
                             if (!seenLuids.Add(luid)) continue;
-                            list.Add((nm, (long)d.DedicatedVideoMemory, d.VendorId));
+                            list.Add((nm, (long)d.DedicatedVideoMemory, d.VendorId, luid));
                         }
                     }
                     finally { try { Marshal.ReleaseComObject(adp); } catch { } }
@@ -301,16 +305,9 @@ public sealed class NativeGpuTelemetryReader : IDisposable
         try
         {
             if (ADL2_Main_Control_Create(AllocKeep, 1, out _adlCtx) != 0 || _adlCtx == IntPtr.Zero) return;
-            if (ADL2_Adapter_NumberOfAdapters_Get(_adlCtx, out int n) != 0) return;
-            for (int i = 0; i < n; i++)
-            {
-                if (ADL2_Adapter_Active_Get(_adlCtx, i, out int act) != 0 || act == 0) continue;
-                if (ADL2_Overdrive_Caps(_adlCtx, i, out int sup, out _, out int ver) != 0 || sup == 0 || ver < 7) continue;
-                _adlAdapter = i;
-                break;
-            }
+            _adlAdapter=GpuTuningReadback.SensorAdapter(_adlCtx,_primaryGpuName);
         }
-        catch { _adlCtx = IntPtr.Zero; _adlAdapter = -1; }
+        catch { _adlAdapter = -1; }
     }
 
     private static T? BindProc<T>(IntPtr mod, string name) where T : Delegate
@@ -334,10 +331,10 @@ public sealed class NativeGpuTelemetryReader : IDisposable
             var getCnt = BindProc<NvmlGetCountDel>(_nvmlMod, "nvmlDeviceGetCount_v2") ?? BindProc<NvmlGetCountDel>(_nvmlMod, "nvmlDeviceGetCount");
             var getHnd = BindProc<NvmlGetHandleDel>(_nvmlMod, "nvmlDeviceGetHandleByIndex_v2") ?? BindProc<NvmlGetHandleDel>(_nvmlMod, "nvmlDeviceGetHandleByIndex");
             if (init == null || getCnt == null || getHnd == null) return;
-            if (init() != 0 || getCnt(out uint cnt) != 0 || cnt == 0) return;
-            if (getHnd(0, out _nvmlDev) != 0 || _nvmlDev == IntPtr.Zero) return;
-
+            if (init() != 0) return;
             _nvmlShutdown = BindProc<NvmlShutdownDel>(_nvmlMod, "nvmlShutdown");
+            if (getCnt(out uint cnt) != 0 || cnt != 1) return;
+            if (getHnd(0, out _nvmlDev) != 0 || _nvmlDev == IntPtr.Zero) return;
             _nvmlGetTemp = BindProc<NvmlGetUIntArgDel>(_nvmlMod, "nvmlDeviceGetTemperature");
             _nvmlGetClock = BindProc<NvmlGetUIntArgDel>(_nvmlMod, "nvmlDeviceGetClockInfo");
             _nvmlGetPower = BindProc<NvmlGetUIntDel>(_nvmlMod, "nvmlDeviceGetPowerUsage");
@@ -349,7 +346,7 @@ public sealed class NativeGpuTelemetryReader : IDisposable
         catch { _nvmlDev = IntPtr.Zero; }
     }
 
-    public NativeGpuSnapshot Sample(string activeGameExe = "")
+    public NativeGpuSnapshot Sample(string activeGameExe = "",bool needRankings=true)
     {
         var snap = new NativeGpuSnapshot
         {
@@ -362,7 +359,7 @@ public sealed class NativeGpuTelemetryReader : IDisposable
         // 1) Direct AMD ADL2 OR NVIDIA NVML silicon readout (<0.1 ms, zero HWiNFO64 needed!)
         lock (_lock)
         {
-            EnsureAdl();
+            if (_gpuVendor == "AMD") EnsureAdl();
             if (_adlCtx != IntPtr.Zero && _adlAdapter >= 0)
             {
                 IntPtr m = Marshal.AllocHGlobal(2052);
@@ -398,7 +395,7 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                 catch { }
                 finally { Marshal.FreeHGlobal(m); }
             }
-            else
+            else if (_gpuVendor == "NVIDIA")
             {
                 EnsureNvml();
                 if (_nvmlDev != IntPtr.Zero)
@@ -418,7 +415,7 @@ public sealed class NativeGpuTelemetryReader : IDisposable
         }
 
         // 2) Background PDH VRAM + Top Stealers refresh every 3s (non-blocking, zero frame-time hitch!)
-        if ((DateTime.UtcNow - _lastStealersUtc).TotalSeconds >= 3.0 && !_stealerScanRunning)
+        if ((DateTime.UtcNow - _lastStealersUtc).TotalSeconds >= (needRankings ? 3.0 : 20.0) && !_stealerScanRunning)
         {
             _stealerScanRunning = true;
             _lastStealersUtc = DateTime.UtcNow;
@@ -443,6 +440,24 @@ public sealed class NativeGpuTelemetryReader : IDisposable
             snap.TopRamStealers = _cachedRamStealers.ToList();
         }
         return snap;
+    }
+
+    // A missing dGPU counter after a reset must never be replaced with iGPU memory.
+    // Preserve zero as a valid sample, and with no DXGI identity accept a single device only.
+    internal static long? AdapterBytes(IEnumerable<(string name, long val)> counters, string luid)
+    {
+        long? result=null;
+        string? matched=null;
+        foreach(var (name, value) in counters)
+        {
+            if(value<0 || string.IsNullOrEmpty(name))continue;
+            if(!string.IsNullOrEmpty(luid) && !name.Equals(luid,StringComparison.OrdinalIgnoreCase) &&
+                !name.StartsWith(luid+"_phys_",StringComparison.OrdinalIgnoreCase))continue;
+            if(matched!=null && !name.Equals(matched,StringComparison.OrdinalIgnoreCase))return null;
+            matched=name;
+            result=Math.Max(result??0,value);
+        }
+        return result;
     }
 
     private static List<(string name, long val)> ReadPdhLargeArray(IntPtr counter)
@@ -471,7 +486,8 @@ public sealed class NativeGpuTelemetryReader : IDisposable
 
     private void RefreshVramAndStealers(string gameStem)
     {
-        double dedGb = 0, sharedMb = 0, gpu3d = 0, igpuMb = 0;
+        double? dedGb = null, sharedMb = null;
+        double gpu3d = 0, igpuMb = 0;
         var vramStealers = new List<string>();
         var ramStealers = new List<string>();
 
@@ -496,11 +512,11 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                     var deds = ReadPdhLargeArray(cDed);
                     if (deds.Count > 0)
                     {
-                        var dgpuDeds = !string.IsNullOrEmpty(_primaryLuidToken)
-                            ? deds.Where(x => x.name.Contains(_primaryLuidToken, StringComparison.OrdinalIgnoreCase)).ToList()
-                            : deds;
-                        primaryDedBytes = (dgpuDeds.Count > 0 ? dgpuDeds : deds).Max(x => x.val);
-                        dedGb = Math.Round(primaryDedBytes / 1073741824.0, 2);
+                        if(AdapterBytes(deds,_primaryLuidToken) is long bytes)
+                        {
+                            primaryDedBytes=bytes;
+                            dedGb=Math.Round(bytes / 1073741824.0,2);
+                        }
 
                         if (!string.IsNullOrEmpty(_igpuLuidToken))
                         {
@@ -513,10 +529,8 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                     var shs = ReadPdhLargeArray(cSh);
                     if (shs.Count > 0)
                     {
-                        var dgpuShs = !string.IsNullOrEmpty(_primaryLuidToken)
-                            ? shs.Where(x => x.name.Contains(_primaryLuidToken, StringComparison.OrdinalIgnoreCase)).ToList()
-                            : shs;
-                        sharedMb = Math.Round((dgpuShs.Count > 0 ? dgpuShs : shs).Max(x => x.val) / 1048576.0, 0);
+                        if(AdapterBytes(shs,_primaryLuidToken) is long bytes)
+                            sharedMb=Math.Round(bytes / 1048576.0,0);
                     }
 
                     var procRows = ReadPdhLargeArray(hasLocalCounter ? cProc : cProcFallback);
@@ -593,34 +607,19 @@ public sealed class NativeGpuTelemetryReader : IDisposable
         }
         catch { }
 
-        // 2) Top 3 background RAM stealers (>= 200 MB, excludes OS core & active game!)
+        // Private resident pages avoid charging shared pages to every member
+        // of a browser group. Reuse the same cached table as the live monitor.
         try
         {
-            var allProcs = Process.GetProcesses();
-            try
-            {
-                ramStealers = allProcs
-                    .Where(p =>
-                    {
-                        try
-                        {
-                            if (CoreIgnoreProcs.Contains(p.ProcessName)) return false;
-                            if (!string.IsNullOrEmpty(gameStem) && p.ProcessName.Equals(gameStem, StringComparison.OrdinalIgnoreCase)) return false;
-                            return p.WorkingSet64 >= 200L * 1024 * 1024;
-                        }
-                        catch { return false; }
-                    })
-                    .GroupBy(p => p.ProcessName, StringComparer.OrdinalIgnoreCase)
-                    .Select(g => (Name: g.Key, Mb: g.Sum(p => { try { return p.WorkingSet64; } catch { return 0L; } }) / 1048576.0))
-                    .OrderByDescending(x => x.Mb)
-                    .Take(3)
-                    .Select(x => $"{ShortProc(x.Name)} {(x.Mb >= 1024 ? $"{(x.Mb / 1024.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}G" : $"{Math.Round(x.Mb)}M")}")
-                    .ToList();
-            }
-            finally
-            {
-                foreach (var p in allProcs) { try { p.Dispose(); } catch { } }
-            }
+            ramStealers=LiveProcessAccounting.Read().Processes
+                .Where(x=>x.PrivateResidentBytes is >0)
+                .GroupBy(x=>Path.GetFileNameWithoutExtension(x.Name),StringComparer.OrdinalIgnoreCase)
+                .Where(g=>!string.IsNullOrWhiteSpace(g.Key) && !CoreIgnoreProcs.Contains(g.Key)
+                    && !g.Key.Equals(gameStem,StringComparison.OrdinalIgnoreCase))
+                .Select(g=>(Name:g.Key,Mb:g.Sum(x=>x.PrivateResidentBytes??0L)/1048576d))
+                .Where(x=>x.Mb>=200).OrderByDescending(x=>x.Mb).Take(3)
+                .Select(x=>$"{ShortProc(x.Name)} {(x.Mb >= 1024 ? $"{(x.Mb / 1024.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}G" : $"{Math.Round(x.Mb)}M")}")
+                .ToList();
         }
         catch { }
 
@@ -656,9 +655,9 @@ public sealed class NativeGpuTelemetryReader : IDisposable
     public sealed record LiveGpuVramBreakdown(
         string PrimaryGpuName,
         string GpuVendor,
-        double VramUsedGb,
+        double? VramUsedGb,
         double VramTotalGb,
-        double VramSharedMb,
+        double? VramSharedMb,
         double TotalGpu3dPct,
         bool HasHybridIgpu,
         string IgpuName,
@@ -719,7 +718,8 @@ public sealed class NativeGpuTelemetryReader : IDisposable
 
         if (vramTotalGb <= 0) vramTotalGb = DetectTotalVramGbFallback();
 
-        double dedGb = 0, sharedMb = 0, total3d = 0;
+        double? dedGb = null, sharedMb = null;
+        double total3d = 0;
         var vramByPid = new Dictionary<int, double>();
         var gpu3dByPid = new Dictionary<int, double>();
 
@@ -742,20 +742,18 @@ public sealed class NativeGpuTelemetryReader : IDisposable
                     var deds = ReadPdhLargeArray(cDed);
                     if (deds.Count > 0)
                     {
-                        var dgpuDeds = !string.IsNullOrEmpty(primaryLuid)
-                            ? deds.Where(x => x.name.Contains(primaryLuid, StringComparison.OrdinalIgnoreCase)).ToList()
-                            : deds;
-                        primaryDedBytes = (dgpuDeds.Count > 0 ? dgpuDeds : deds).Max(x => x.val);
-                        dedGb = Math.Round(primaryDedBytes / 1073741824.0, 2);
+                        if(AdapterBytes(deds,primaryLuid) is long bytes)
+                        {
+                            primaryDedBytes=bytes;
+                            dedGb=Math.Round(bytes / 1073741824.0,2);
+                        }
                     }
 
                     var shs = ReadPdhLargeArray(cSh);
                     if (shs.Count > 0)
                     {
-                        var dgpuShs = !string.IsNullOrEmpty(primaryLuid)
-                            ? shs.Where(x => x.name.Contains(primaryLuid, StringComparison.OrdinalIgnoreCase)).ToList()
-                            : shs;
-                        sharedMb = Math.Round((dgpuShs.Count > 0 ? dgpuShs : shs).Max(x => x.val) / 1048576.0, 0);
+                        if(AdapterBytes(shs,primaryLuid) is long bytes)
+                            sharedMb=Math.Round(bytes / 1048576.0,0);
                     }
 
                     double maxValidMb = primaryDedBytes > 0 ? (primaryDedBytes / 1048576.0) * 1.15 : (vramTotalGb > 0 ? vramTotalGb * 1024.0 : 65536.0);

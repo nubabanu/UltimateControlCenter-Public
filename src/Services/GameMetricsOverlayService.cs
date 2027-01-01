@@ -204,6 +204,10 @@ public sealed class OverlayLiveSnapshot
     internal FrameReading Reading {get;set;}
     public string FrameSource {get;set;} = "";
     public long SampledAtTick { get; set; }
+    internal long NativeReadTick { get; set; }
+    internal NativeGpuSnapshot? NativeReading { get; set; }
+    internal NativeGpuSnapshot? PanelReading(long now) =>
+        NativeReadTick>0 && now-NativeReadTick is >=0 and <=3000 && NativeReading?.NativeDriverConnected==true ? NativeReading : null;
     // Time UCC read HWiNFO, not proof the upstream sensor updated its value.
     public long HwInfoReadAtTick { get; set; }
     public long MeasurementTick {get;set;}
@@ -268,6 +272,7 @@ public sealed class OverlayLiveSnapshot
     public bool AdlConnected { get; set; }
     public bool NvmlConnected { get; set; }
     public string GpuVendor { get; set; } = "";
+    public string PrimaryGpuName { get; set; } = "";
     public string TelemetryBackend { get; set; } = "Windows DXGI+PDH";
     public double? GpuMemClockMhz { get; set; }
     public double? GpuVoltageMv { get; set; }
@@ -277,7 +282,7 @@ public sealed class OverlayLiveSnapshot
     public int? PcieLanes { get; set; }
     public double VramUsedGb { get; set; }
     public double VramTotalGb { get; set; }
-    public double VramSharedMb { get; set; }
+    public double? VramSharedMb { get; set; }
     public bool HasHybridIgpu { get; set; }
     public string IgpuName { get; set; } = "";
     public double IgpuUsedMb { get; set; }
@@ -831,6 +836,14 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                 trackedGames = _stats.Values.Count(g=>IsGameExe(g.ExeName))
             };
         }
+    }
+
+    // A visible monitor renews this lease. No hardware poller is started at boot.
+    private long _panelDemandUntil;
+    internal OverlayLiveSnapshot SampleLivePanel()
+    {
+        Interlocked.Exchange(ref _panelDemandUntil,Environment.TickCount64+5500);
+        return GetLiveSnapshot();
     }
 
     public OverlayLiveSnapshot GetLiveSnapshot()
@@ -1494,7 +1507,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         return true;
     }
 
-    private static string? TryQueryProcessImagePathFast(int pid)
+    internal static string? TryQueryProcessImagePathFast(int pid)
     {
         if (pid <= 0) return null;
         IntPtr hProc = IntPtr.Zero;
@@ -2037,14 +2050,14 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                 if(isGame){_lastGameExe=activeExe;_lastGamePid=activePid;_backgroundCheck=0;}
                 var measurement=Trial.Observe(isGame?activePid:0,isRtssGame?"RTSS":"PresentMon",
                     Environment.TickCount64,rtss.begin,rtss.end,rtss.dwFrames,activeNewFrames);
-                bool shouldSampleHw = enabled || isGame;
+                bool shouldSampleHw = enabled || isGame || Environment.TickCount64 < Interlocked.Read(ref _panelDemandUntil);
 
                 if (shouldSampleHw && (_lastHwReadTick==0 || Environment.TickCount64-_lastHwReadTick>=900))
                 {
                     _lastHwReadTick=Environment.TickCount64;
                     RefreshHwCache();
                 }
-                if (shouldSampleHw && (DateTime.UtcNow - _lastDisplayCheckUtc).TotalSeconds >= 5)
+                if ((enabled || isGame) && (DateTime.UtcNow - _lastDisplayCheckUtc).TotalSeconds >= 5)
                 {
                     try
                     {
@@ -2062,15 +2075,16 @@ public sealed partial class GameMetricsOverlayService : IDisposable
 
                 var sysM = ReadWindowsSysMetrics();
                 long nativeReadTick=Environment.TickCount64;
-                var ng = _nativeGpu.Sample(isGame ? activeExe : "");
+                var ng = _nativeGpu.Sample(isGame ? activeExe : "", enabled || isGame);
                 if(Environment.TickCount64-_lastHwReadTick>2500)_hwCache=default;
 
-                double? gpuTempEff = ValidThermalReading(ng.GpuEdgeTemp) ? ng.GpuEdgeTemp : _hwCache.gpuT;
-                double? gpuHsEff = ValidThermalReading(ng.GpuHotSpotTemp) ? ng.GpuHotSpotTemp : _hwCache.gpuHs;
-                double? gpuMemEff = _hwCache.ok && _hwCache.gpuMem.HasValue ? _hwCache.gpuMem : ng.GpuMemTemp;
-                double? gpuPwrEff = _hwCache.ok && _hwCache.gpuPwr.HasValue ? _hwCache.gpuPwr : ng.GpuPowerW;
-                double? gpuClkEff = _hwCache.ok && _hwCache.gpuClk.HasValue ? _hwCache.gpuClk : ng.GpuCoreMhz;
-                double? gpuUtilEff = _hwCache.ok && _hwCache.gpuUtil.HasValue ? _hwCache.gpuUtil : ng.GpuUtilPct;
+                double? gpuTempEff = ValidThermalReading(ng.GpuEdgeTemp) ? ng.GpuEdgeTemp : ng.HasHybridIgpu ? null : _hwCache.gpuT;
+                double? gpuHsEff = ValidThermalReading(ng.GpuHotSpotTemp) ? ng.GpuHotSpotTemp : ng.HasHybridIgpu ? null : _hwCache.gpuHs;
+                bool singleBoard = !ng.HasHybridIgpu && _hwCache.ok;
+                double? gpuMemEff = ng.GpuMemTemp ?? (singleBoard ? _hwCache.gpuMem : null);
+                double? gpuPwrEff = ng.GpuPowerW ?? (singleBoard ? _hwCache.gpuPwr : null);
+                double? gpuClkEff = ng.GpuCoreMhz ?? (singleBoard ? _hwCache.gpuClk : null);
+                double? gpuUtilEff = ng.GpuUtilPct ?? (singleBoard ? _hwCache.gpuUtil : null);
                 double? cpuUtilEff = _hwCache.ok && _hwCache.cpuUtil.HasValue ? _hwCache.cpuUtil : (sysM.cpuPct > 0 ? sysM.cpuPct : null);
                 if (ThermalSampleObserved != null && ((gpuHsEff ?? 0) > 0 || (_hwCache.cpuT ?? 0) > 0))
                 {
@@ -2240,7 +2254,9 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                     DisplayLabel = _cachedDisplay,
                     Reading = measurement,
                     FrameSource = measurement.Source??"",
-                    HwInfoReadAtTick = _hwCache.ok ? _lastHwReadTick : 0,
+                    HwInfoReadAtTick = _hwCache.ok || _hwSourceCache=="registry_vsb_gadget" ? _lastHwReadTick : 0,
+                    NativeReadTick = nativeReadTick,
+                    NativeReading = ng,
                     SampledAtTick = FreshGpuTick(nativeReadTick, Environment.TickCount64, ng.GpuEdgeTemp,
                         ng.GpuHotSpotTemp, ng.AdlConnected || gpuHsEff.HasValue),
                     MeasurementTick = measurement.At,
@@ -2277,7 +2293,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                     GpuHotSpot = gpuHsEff,
                     GpuMemTemp = gpuMemEff,
                     GpuPower = gpuPwrEff,
-                    GpuPowerSource = !gpuPwrEff.HasValue ? "" : _hwCache.ok && _hwCache.gpuPwr.HasValue
+                    GpuPowerSource = !gpuPwrEff.HasValue ? "" : !ng.GpuPowerW.HasValue && singleBoard
                         ? "HWiNFO TGP" : ng.AdlConnected ? "AMD ASIC" : ng.NvmlConnected ? "NVIDIA NVML" : "",
                     GpuClock = gpuClkEff,
                     GpuUtil = gpuUtilEff,
@@ -2291,6 +2307,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                     AdlConnected = ng.AdlConnected,
                     NvmlConnected = ng.NvmlConnected,
                     GpuVendor = ng.GpuVendor,
+                    PrimaryGpuName = ng.PrimaryGpuName,
                     TelemetryBackend = usingPresentMon ? $"{ng.TelemetryBackend} + PresentMon ETW" : ng.TelemetryBackend,
                     GpuMemClockMhz = ng.GpuMemMhz,
                     GpuVoltageMv = ng.GpuVoltageMv,
@@ -2298,8 +2315,8 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                     GpuFanPct = ng.GpuFanPct,
                     PcieGen = ng.PcieGen,
                     PcieLanes = ng.PcieLanes,
-                    VramUsedGb = ng.VramUsedGb,
-                    VramTotalGb = ng.VramTotalGb,
+                    VramUsedGb = ng.VramUsedGb ?? 0,
+                    VramTotalGb = ng.VramUsedGb.HasValue ? ng.VramTotalGb : 0,
                     VramSharedMb = ng.VramSharedMb,
                     HasHybridIgpu = ng.HasHybridIgpu,
                     IgpuName = ng.IgpuName,
@@ -2464,7 +2481,13 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             _hwSourceCache = root.TryGetProperty("source", out var srcEl) ? (srcEl.GetString() ?? "") : "";
             _hwSm2ExpiredCache = root.TryGetProperty("sm2ExpiredOrDisabledWhileRunning", out var expEl) && expEl.ValueKind == JsonValueKind.True;
             bool ok = root.TryGetProperty("available", out var av) && av.GetBoolean();
-            if (!ok) { _hwCache = default; return; }
+            // Registry gadget values can outlive the sensor process. They remain visible
+            // in diagnostics, but never override live hardware or feed thermal decisions.
+            if (!ok || _hwSourceCache != "sm2_shared_memory" || _hwSm2ExpiredCache)
+            {
+                _hwCache = default;
+                return;
+            }
 
             double? FindH(string title)
             {
@@ -2510,7 +2533,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                 wheaD.HasValue ? (int)Math.Round(wheaD.Value) : null, true
             );
         }
-        catch { _hwCache = default; }
+        catch { _hwCache = default; _hwSourceCache=""; _hwSm2ExpiredCache=false; }
     }
 
     private (bool ok, int pid, string exeName, string api, double liveFps, double frameTimeMs, double low1, double low01, uint dwFrames, uint bufPos, uint begin, uint end, List<double> newFrameTimesMs) ReadRtssForeground()

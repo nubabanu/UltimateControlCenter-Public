@@ -101,6 +101,38 @@ internal static class GpuTuningReadback
         vendorId is 1002 or 0x1002 &&
         string.Equals(name?.Trim(), "AMD Radeon RX 6950 XT", StringComparison.OrdinalIgnoreCase);
 
+    // A motherboard GPU may be the first active AMD adapter even on a PC with
+    // an unrelated discrete GPU. Match the DXGI target before sampling ADL.
+    internal static int SensorAdapter(IntPtr context,string name)
+    {
+        if(string.IsNullOrWhiteSpace(name) || ADL2_Adapter_NumberOfAdapters_Get(context,out int n)!=0 ||
+            n is <1 or >64)return -1;
+        int size=Marshal.SizeOf<AdapterInfo>();
+        var adapters=new AdapterInfo[n];
+        for(int i=0;i<n;i++)adapters[i].Size=size;
+        if(ADL2_Adapter_AdapterInfo_Get(context,adapters,n*size)!=0)return -1;
+        var candidates=new List<(int Index,int Bus,int Device,int Function)>();
+        foreach(var a in adapters)
+        {
+            if(a.Present==0 || a.Vendor is not (1002 or 0x1002) || a.Index<0
+               || !string.Equals(a.Name?.Trim(),name.Trim(),StringComparison.OrdinalIgnoreCase))continue;
+            if(ADL2_Adapter_Active_Get(context,a.Index,out int active)!=0 || active==0)continue;
+            if(ADL2_Overdrive_Caps(context,a.Index,out int supported,out _,out int version)!=0
+                || supported==0 || version<7)continue;
+            candidates.Add((a.Index,a.Bus,a.Device,a.Function));
+        }
+        return SelectSensorIndex(candidates);
+    }
+
+    internal static int SelectSensorIndex(IReadOnlyList<(int Index,int Bus,int Device,int Function)> matches)
+    {
+        if(matches.Count==0)return -1;
+        var first=matches[0];
+        if(matches.Count>1 && (first.Bus<0 || matches.Any(x=>x.Bus!=first.Bus ||
+            x.Device!=first.Device || x.Function!=first.Function)))return -1;
+        return first.Index;
+    }
+
     private static GpuTuningSnapshot? Query()
     {
         if (ADL2_Main_Control_Create(Allocate, 1, out var context) != 0 || context == IntPtr.Zero) return null;

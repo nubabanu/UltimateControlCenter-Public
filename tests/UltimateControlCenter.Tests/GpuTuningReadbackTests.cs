@@ -5,6 +5,14 @@ namespace UltimateControlCenter.Tests;
 
 public sealed class GpuTuningReadbackTests
 {
+    [Fact]
+    public void AmbiguousSensorMappingsAreNeverSelectedByIndex()
+    {
+        Assert.Equal(-1,GpuTuningReadback.SelectSensorIndex([]));
+        Assert.Equal(5,GpuTuningReadback.SelectSensorIndex([(5,6,0,0),(6,6,0,0)]));
+        Assert.Equal(-1,GpuTuningReadback.SelectSensorIndex([(0,2,0,0),(7,6,0,0)]));
+        Assert.Equal(-1,GpuTuningReadback.SelectSensorIndex([(0,-1,0,0),(3,-1,0,0)]));
+    }
     // Synthetic ADL tables. These tests never load the graphics driver.
     private static (int[] Init, int[] Current) Factory()
     {

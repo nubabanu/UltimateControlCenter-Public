@@ -4929,8 +4929,9 @@ try {{
             }
 
             // 6a) Live Idle VRAM Pressure
-            double vramPct = gpuProbe.VramTotalGb > 0 ? Math.Round(100.0 * gpuProbe.VramUsedGb / gpuProbe.VramTotalGb, 1) : 0;
-            if (gpuProbe.VramUsedGb >= 3.0 || vramPct >= 25.0)
+            double? vramPct = gpuProbe.VramTotalGb > 0 && gpuProbe.VramUsedGb is double used
+                ? Math.Round(100.0 * used / gpuProbe.VramTotalGb, 1) : null;
+            if (gpuProbe.VramUsedGb is double vramUsed && vramPct.HasValue && (vramUsed >= 3.0 || vramPct >= 25.0))
             {
                 var biggest = topVramList.FirstOrDefault();
                 string extra = biggest != null ? $" Top consumer: {biggest.name} ({biggest.vramMb:0} MB)." : "";
@@ -4938,9 +4939,9 @@ try {{
                     "vram_pressure",
                     "vram",
                     gpuProbe.VramUsedGb >= 5.0 || vramPct >= 40 ? "critical" : "warn",
-                    $"High Dedicated VRAM Held Before Gaming ({gpuProbe.VramUsedGb.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} / {gpuProbe.VramTotalGb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB • {vramPct:0}%)",
-                    $"Leaves only {Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb).ToString("0.1", System.Globalization.CultureInfo.InvariantCulture)} GB free for 4K Ultra textures/RT before PCIe thrashing.{extra}",
-                    "Reclaims multi-GB VRAM & eliminates texture-streaming stutter",
+                    $"High Dedicated VRAM Held Before Gaming ({vramUsed.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} / {gpuProbe.VramTotalGb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB • {vramPct:0}%)",
+                    $"Leaves only {Math.Max(0, gpuProbe.VramTotalGb - vramUsed).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB of unused dedicated video memory. Compare frame times before closing any apps.{extra}",
+                    "Check for memory pressure during gameplay",
                     gpuProbe.HasHybridIgpu ? "offloadBgVram" : "infoOnly",
                     "vram_offload",
                     needsAdmin: false,
@@ -5097,7 +5098,7 @@ try {{
 
             int effectiveRgbCount = rgbConflictIgnored && rgbStacks.Count >= 2 ? 1 : rgbStacks.Count;
             var (score, tier) = ComputeStutterReadinessScore(
-                gpuProbe.VramUsedGb, gpuProbe.VramTotalGb, ramUsedPct, memCompressionMb,
+                gpuProbe.VramUsedGb ?? 0, gpuProbe.VramUsedGb.HasValue ? gpuProbe.VramTotalGb : 0, ramUsedPct, memCompressionMb,
                 effectiveRgbCount, activeVpns.Count, activeActionableFindings,
                 mpoDisabled, gameDvrOff, vbsHvci);
 
@@ -5115,7 +5116,7 @@ try {{
                     vendor = gpuProbe.GpuVendor,
                     usedGb = gpuProbe.VramUsedGb,
                     totalGb = gpuProbe.VramTotalGb,
-                    freeGb = Math.Round(Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb), 2),
+                    freeGb = vramPct.HasValue ? Math.Round(Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb.GetValueOrDefault()), 2) : (double?)null,
                     usedPct = vramPct,
                     sharedMb = gpuProbe.VramSharedMb,
                     gpu3dPct = gpuProbe.TotalGpu3dPct,

@@ -239,6 +239,7 @@ const SKIPPED_API_LOG_PATHS = new Set([
   '/api/perf/driver-install-status',
   '/api/perf/job-status',
   '/api/perf/hwinfo-sensors',
+  '/api/experience/live-resources',
   '/api/overlay/status',
   '/api/watchers/status',
   '/api/music/universal/downloads',
@@ -326,7 +327,7 @@ export function logActivity(category, title, detail = '', isError = false) {
   );
 }
 
-export async function api(path, body = undefined) {
+export async function api(path, body = undefined, request = undefined) {
   const method = body !== undefined ? 'POST' : 'GET';
   const opts = {
     method,
@@ -336,12 +337,14 @@ export async function api(path, body = undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
+  if (request?.signal) opts.signal = request.signal;
   const skipped = shouldSkipApiLog(path);
   const shortPath = cleanApiPath(path);
   let resp;
   try {
     resp = await fetch(path, opts);
   } catch (err) {
+    if (request?.signal?.aborted) throw err;
     if (!skipped) {
       logActivity('API Error', `${method} ${shortPath} -> network error`, err?.message || String(err), true);
     }

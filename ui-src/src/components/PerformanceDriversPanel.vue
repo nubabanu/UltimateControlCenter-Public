@@ -7,6 +7,7 @@ import { askConfirm } from '../composables/useConfirm';
 import { uiLang as ramLanguage } from '../composables/useI18n';
 import BreezeIcon from './BreezeIcon.vue';
 import TuningHealthPanel from './TuningHealthPanel.vue';
+import FirmwareEvidence from './FirmwareEvidence.vue';
 const tuningHealth=ref(null);
 
 const props = defineProps({
@@ -1474,6 +1475,7 @@ onUnmounted(() => {
 
 <template>
   <div class="perf-panel">
+    <FirmwareEvidence v-if="props.viewMode!=='performance'" />
     <!-- Loading State -->
     <div v-if="loading && !data" class="card accent-copper" style="padding:26px;text-align:center;">
       <div class="card-title" style="justify-content:center;">Scanning ALL Drivers, Problem Devices, RAM, WHEA Events &amp; Shader Caches…</div>
@@ -1688,12 +1690,12 @@ onUnmounted(() => {
             <div class="hw-strip-tile" :style="{ borderLeft: radarData.vram.usedPct >= 35 ? '3px solid var(--rose)' : (radarData.vram.usedPct >= 20 ? '3px solid var(--amber)' : '3px solid var(--emerald)') }">
               <div class="hw-strip-head">
                 <span>Live dGPU VRAM</span>
-                <span class="badge" :class="radarData.vram.usedPct >= 35 ? 'badge-rose' : (radarData.vram.usedPct >= 20 ? 'badge-amber' : 'badge-emerald')">
-                  {{ radarData.vram.usedPct }}% • 3D {{ radarData.vram.gpu3dPct }}%
+                <span class="badge" :class="radarData.vram.usedPct==null ? '' : radarData.vram.usedPct >= 35 ? 'badge-rose' : (radarData.vram.usedPct >= 20 ? 'badge-amber' : 'badge-emerald')">
+                  {{ radarData.vram.usedPct==null ? '—' : radarData.vram.usedPct+'%' }} • 3D {{ radarData.vram.gpu3dPct }}%
                 </span>
               </div>
-              <div class="hw-strip-val">{{ radarData.vram.usedGb }} / {{ radarData.vram.totalGb }} GB</div>
-              <div class="hw-strip-sub">{{ radarData.vram.freeGb }} GB free on {{ radarData.vram.gpuName }}</div>
+              <div class="hw-strip-val">{{ radarData.vram.usedGb ?? '—' }} / {{ radarData.vram.totalGb || '—' }} GB</div>
+              <div class="hw-strip-sub">{{ radarData.vram.freeGb ?? '—' }} GB free on {{ radarData.vram.gpuName }}</div>
             </div>
 
             <div class="hw-strip-tile" :style="{ borderLeft: radarData.ram.usedPct >= 85 ? '3px solid var(--rose)' : (radarData.ram.usedPct >= 75 ? '3px solid var(--amber)' : '3px solid var(--emerald)') }">
@@ -2793,7 +2795,7 @@ onUnmounted(() => {
               {{ ovLive.vramTotalGb>0 ? ovLive.vramUsedGb?.toFixed(2)+' / '+ovLive.vramTotalGb.toFixed(1)+' GB' : '—' }}
             </div>
             <div class="hw-strip-sub">
-              VRAM {{ ovLive.gpuMemClockMhz != null ? `${ovLive.gpuMemClockMhz.toFixed(0)} MHz` : '—' }} • Shared {{ (ovLive.vramSharedMb ?? 0).toFixed(0) }} MB
+              VRAM {{ ovLive.gpuMemClockMhz != null ? `${ovLive.gpuMemClockMhz.toFixed(0)} MHz` : '—' }} • Shared {{ ovLive.vramSharedMb?.toFixed(0) ?? '—' }} MB
             </div>
           </div>
         </div>

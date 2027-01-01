@@ -1089,6 +1089,7 @@ builder.Services.AddSingleton<UniversalCleanupService>();
         "/api/perf/job-status",
         "/api/perf/hwinfo-sensors",
         "/api/benchmarks/game-capture/status",
+        "/api/experience/live-resources",
         "/api/overlay/status",
         "/api/watchers/status",
         "/api/music/universal/downloads",

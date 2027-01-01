@@ -16,6 +16,9 @@ public static class CompanionSetupEndpoints
             return Results.Json(setup.GetCompanionsState(refresh));
         });
 
+        app.MapGet("/api/setup/evidence", async (CompanionSetupService setup, GameMetricsOverlayService overlay) =>
+            Results.Json(await setup.ReadCompanionEvidenceAsync(overlay)));
+
         app.MapGet("/api/setup/status", (CompanionSetupService setup) =>
             Results.Json(setup.GetJobStatus()));
 

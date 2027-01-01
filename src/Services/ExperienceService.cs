@@ -19,10 +19,11 @@ public sealed partial class CinemaAndSystemService
     internal static AvProfile Recommend(string kind,string goal,AvProfile p,HardwareTierProfile hw,AvScreen screen,
         bool competitive,bool legacy,bool battery)
     {
+        if(kind!="game" && goal is "night" or "voice")return p with {Dynamics=goal};
         if(kind!="game")
             return p with {Picture="auto",Presentation="auto",Peak=0,Scaling="auto",Banding=goal=="clean"?"yes":"no",
                 InputCurve="auto",InputRange="auto",InputMatrix="auto",InputPrimaries="auto",
-                Contrast=0,Gamma=0,Saturation=0,Layout="auto-safe",Route="",Dynamics=goal is "night" or "voice"?goal:"original"};
+                Contrast=0,Gamma=0,Saturation=0,Layout="auto-safe",Route="",Dynamics="original"};
         // Resolve automatic settings at launch. A saved goal must survive switching
         // displays, moving between battery and AC, and adding a different game.
         bool budget=hw.VramGb is >0 and <6 || !hw.IsDiscreteGpu;
@@ -142,6 +143,49 @@ public sealed partial class CinemaAndSystemService
         }
     }
 
+    internal static async Task<object> LiveResourcesAsync(GameMetricsOverlayService metrics,CancellationToken ct)
+    {
+        return await Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var player=await ReadPlayerActivityAsync(ActiveProcessSnapshotService.Shared.GetSnapshot(250));
+            ct.ThrowIfCancellationRequested();
+            var processes=LiveProcessAccounting.Read();
+            var gpu=LiveGpuAccounting.Read();
+            var s=metrics.SampleLivePanel();
+            long tick=Environment.TickCount64;
+            // Panel readings are independent of trial eligibility. Keep valid edge readings
+            // when a driver has no hotspot sensor and never timestamp fallback registry values.
+            var live=s.PanelReading(tick);
+            static double? Temperature(double? c)=>GameMetricsOverlayService.ValidThermalReading(c)?c:null;
+            bool sensors=s.HwInfoConnected && !s.HwInfoSm2Expired && s.HwInfoSource=="sm2_shared_memory" && s.HwInfoReadAtTick>0 && tick-s.HwInfoReadAtTick is >=0 and <=5000;
+            bool frames=s.IsGameActive && s.MeasurementTick>0 && tick-s.MeasurementTick is >=0 and <=3000;
+            return new {ok=true,checkedUtc=DateTime.UtcNow,processes,gpu,player,telemetry=new
+            {
+                s.TelemetryBackend,s.GpuVendor,s.PrimaryGpuName,s.DisplayLabel,
+                GpuPowerSource=live?.GpuPowerW==null ? "" : live.AdlConnected ? "AMD ASIC" : "NVIDIA NVML",
+                s.RtssConnected,s.HwInfoConnected,s.HwInfoSource,s.HwInfoSm2Expired,s.AdlConnected,s.NvmlConnected,
+                native=live==null?null:new {GpuTemp=Temperature(live.GpuEdgeTemp),GpuHotSpot=Temperature(live.GpuHotSpotTemp),
+                    GpuMemTemp=Temperature(live.GpuMemTemp),live.GpuFanRpm,live.GpuFanPct,GpuPower=live.GpuPowerW,
+                    GpuUtil=live.GpuUtilPct,live.GpuVoltageMv,GpuClock=live.GpuCoreMhz,GpuMemClockMhz=live.GpuMemMhz,
+                    live.PcieGen,live.PcieLanes,live.VramTotalGb,live.VramUsedGb},
+                board=sensors?new {s.CpuTemp,s.CpuPpt,s.CpuFan1,s.CpuPump,s.CpuVcore,s.Rail12V,s.CpuVrmTemp,s.RamTemp,
+                    s.PptLimitPct,s.ThermalLimitPct,s.TdcLimitPct,s.EdcLimitPct,s.WheaErrors}:null,
+                game=frames?new
+                {
+                    LiveFps=s.LiveFps>0?s.LiveFps:(double?)null,
+                    FrameMs=s.FrameMs>0?s.FrameMs:(double?)null,
+                    AvgFps=s.SessionFrames>0 && s.AvgFps>0?s.AvgFps:(double?)null,
+                    Low1Fps=s.SessionFrames>0 && s.Low1Fps>0?s.Low1Fps:(double?)null,
+                    Low01Fps=s.SessionFrames>0 && s.Low01Fps>0?s.Low01Fps:(double?)null,
+                    P99Ms=s.SessionFrames>0 && s.P99Ms>0?s.P99Ms:(double?)null,
+                    Stutters=s.SessionFrames>0?s.Stutters:(int?)null,
+                    s.FrameSource
+                }:null
+            }};
+        },ct);
+    }
+
     public async Task<object> ExperienceAsync(ExperienceRequest r,GamesCoopAndOverlaysService games,HardwareAndTvService hw,
         TvSeriesService series,CollectionsAndMusicDlService music,MusicAndQobuzService ost,GameMetricsOverlayService metrics,
         InputTuningService input,UniversalGameUpdaterService updates,DlcAndIntegrityService dlc,CancellationToken ct,PerformanceDriversService? perf=null)
@@ -149,8 +193,13 @@ public sealed partial class CinemaAndSystemService
         static object Error(string message)=>new {ok=false,message};
         if(r.Kind is not ("game" or "film" or "music" or "tv") || r.Scope is not ("library" or "title" or "output")
             || r.Goal is not ("auto" or "balanced" or "detail" or "latency" or "quiet" or "night" or "voice" or "clean")
-            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start" or "tuning-health" or "memory-target"))
+            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start" or "tuning-health" or "memory-target" or "firmware-evidence"))
             return Error("Unknown choice.");
+        if (r.Action=="firmware-evidence")
+        {
+            if(r.Kind!="game")return Error("Choose Games.");
+            return await Task.Run(()=>new {ok=true,evidence=FirmwareEvidence.Read()},ct);
+        }
         if(r.Action is "tuning-health" or "memory-target")
         {
             if(r.Kind!="game")return Error("Choose Games.");

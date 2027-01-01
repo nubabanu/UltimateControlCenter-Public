@@ -1,4 +1,5 @@
 <script setup>
+import PlaybackSignal from './PlaybackSignal.vue';
 import { translatePhrase as tr } from '../composables/useI18n';
 async function locateCompanion(){
   checkingCompanion.value=true;
@@ -24,6 +25,34 @@ const selectedToolIds = ref([]);
 const job = ref({ running: false, currentId: '', currentTool: '', completed: 0, total: 0, logs: [], results: [] });
 let pollTimer = null;
 let generation = 0;
+const inspection=ref(null), reading=ref(false), inspectionError=ref('');
+const statusFilter=ref('all'), toolQuery=ref('');
+let checkGeneration=0;
+const levels = {all:'All tools',signal:'UCC received data',running:'Running',related:'Related process',setup:'Setup evidence',
+  installed:'Installation only',missing:'Missing',attention:'Review setup',unchecked:'Unchecked'};
+const evidenceFor=item=>inspection.value?.observations?.[item.id];
+const levelFor=item=>evidenceFor(item)?.level||'unchecked';
+const matchesStatus=(item,key)=>key==='all'||(key==='attention'?item.installed&&!item.configured:levelFor(item)===key);
+const counts=computed(()=>Object.fromEntries(Object.keys(levels).map(key=>[key,(state.value?.items||[]).filter(t=>matchesStatus(t,key)).length])));
+const readTime=when=>when?new Date(when).toLocaleTimeString():'—';
+async function checkActivity() {
+  const requestId=++checkGeneration, inventoryId=generation;
+  reading.value=true;
+  inspectionError.value='';
+  try {
+    const data=await api('/api/setup/evidence');
+    if(requestId!==checkGeneration||inventoryId!==generation)return;
+    if(!data?.ok||!data.observations)throw new Error(data?.message||tr('Activity is unavailable.'));
+    inspection.value=data;
+  }catch(error){
+    if(requestId===checkGeneration&&inventoryId===generation){
+      inspection.value=null;
+      inspectionError.value=error.message||tr('Activity is unavailable.');
+      statusFilter.value='all';
+    }
+  }finally{if(requestId===checkGeneration)reading.value=false;}
+}
+
 const checkingApproval = ref(false);
 const wingetOK = computed(() => !loading.value && state.value?.scanStatus === 'ok');
 const canUpgrade = computed(() => wingetOK.value ? (state.value.items || []).filter(t => t.installed && t.updateAvailable &&
@@ -60,12 +89,15 @@ function startPolling() {
 async function loadState(forceRefresh = false) {
   const current = ++generation;
   loading.value = true;
+  inspection.value=null;
   try {
     const r = await api(forceRefresh ? '/api/setup/companions?refresh=1' : '/api/setup/companions');
     if (generation !== current) return;
     if (!r?.ok) throw new Error('Scan unavailable');
     if (r?.ok) {
       state.value = r;
+      inspection.value=null;
+      void checkActivity();
       if (r.job) {
         job.value = r.job;
         if (r.job.running) startPolling();
@@ -225,7 +257,10 @@ const grouped = computed(() => {
   const order = ['Core', 'Friends & Multiplayer', 'Gaming & Perf', 'Audio & Co-Op', 'Cinema & Music', 'Displays', 'AI & Smart Hub'];
   const map = new Map();
   for (const cat of order) map.set(cat, []);
+  const query=toolQuery.value.trim().toLowerCase();
   for (const it of items) {
+    if(!matchesStatus(it,statusFilter.value))continue;
+    if(query&&![it.id,it.name,it.category,it.description,evidenceFor(it)?.purpose].some(t=>t?.toLowerCase().includes(query)))continue;
     if (!map.has(it.category)) map.set(it.category, []);
     map.get(it.category).push(it);
   }
@@ -247,6 +282,7 @@ onMounted(() => {
   window.addEventListener('ucc-live-event', onLiveEventRefresh);
 });
 onUnmounted(() => {
+  checkGeneration++;generation++;
   stopPolling();
   window.removeEventListener('ucc-live-event', onLiveEventRefresh);
 });
@@ -313,7 +349,7 @@ onUnmounted(() => {
       </div>
     </div>
     <div class="card-sub">
-      Runs <code>winget.exe</code> directly with live in-app progress, automatically configures newly installed tools (<code>mpv</code> GPU-tier-matched shaders &amp; <code>mpv.conf</code>, <code>qBittorrent</code> WebUI + Zero-Seed, <code>Ludusavi</code> Save Vault, <code>RTSS</code> tray start, and <code>llama.cpp</code> multi-release Vulkan/CUDA downloads), refreshes <code>pc-profile.json</code> with zero restart, and shows live connection status on every tool.
+      {{ tr('Choose the tools your setup needs. Category totals count installations. Expand a tool to see its purpose and a practical check. Use Check activity for a local check, or Check Updates / Rescan to refresh the inventory.') }}
     </div>
 
     <!-- Configurable Hardware-Matched mpv Cinema Quality Tier Selector -->
@@ -387,6 +423,22 @@ onUnmounted(() => {
     </div>
 
     <div v-else class="setup-groups">
+      <div class="tool-activity">
+        <div class="tool-status">
+          <strong>{{tr('Activity at last check')}} · {{readTime(inspection?.checkedUtc)}}</strong>
+          <button class="btn btn-sm btn-cyan" :disabled="loading||reading" @click="checkActivity">{{tr(reading?'Checking…':'Check activity')}}</button>
+          <input v-model="toolQuery" type="search" :placeholder="tr('Find a companion')" :aria-label="tr('Find a companion')" />
+        </div>
+        <div class="tool-status">
+          <button v-for="(label,key) in levels" v-show="key==='all'||counts[key]>0||statusFilter===key" :key="key"
+            class="btn btn-sm" :class="statusFilter===key?'btn-teal':''" :aria-pressed="statusFilter===key"
+            @click="statusFilter=key">{{tr(label)}} · {{counts[key]}}</button>
+        </div>
+        <div class="setup-desc">{{tr('Installation and configuration were scanned at')}} {{readTime(inspection?.inventoryUtc)}}.
+          {{tr('Activity checks match executable paths, recent RTSS game frames, HWiNFO shared memory reads and mpv playback reports. They do not start tools. A running process does not prove a feature is working. Review setup can overlap other groups.')}}</div>
+        <div v-if="inspectionError" role="alert">{{inspectionError}}</div>
+        <button v-if="!grouped.length" class="btn btn-sm" @click="toolQuery='';statusFilter='all'">{{tr('No matches. Clear filters')}}</button>
+      </div>
       <div v-for="[cat, list] in grouped" :key="cat" class="setup-group">
         <div class="setup-group-title">
           <span>{{ cat }}</span>
@@ -411,15 +463,24 @@ onUnmounted(() => {
                 <div class="setup-name">
                   <span>{{ item.name }}</span>
                   <span v-if="item.installed && item.installedVersion && !item.updateAvailable" class="badge badge-cyan" style="font-size:9.8px;padding:1px 5px;">v{{ item.installedVersion.replace(/^v/i, '') }}</span>
-                  <span v-if="item.installed && item.isRunning" class="badge badge-amber">Open · skipped</span>
+                  <span v-if="evidenceFor(item)" class="badge" :class="levelFor(item)==='signal'?'badge-emerald':levelFor(item)==='running'?'badge-cyan':'badge-muted'">{{tr(levels[levelFor(item)])}}</span>
+                  <span v-if="item.installed && item.isRunning && item.updateAvailable" class="badge badge-amber">{{tr('Update skipped · possible open process')}}</span>
                   <span v-if="item.observedExeVersion && item.observedExeVersion !== item.installedVersion" class="badge badge-cyan">Executable · {{ item.observedExeVersion }}</span>
                   <span v-if="wingetOK && item.installed && item.updateAvailable" class="badge badge-gold" style="font-size:9.8px;padding:1px 6px;">
                     v{{ (item.installedVersion || '?').replace(/^v/i, '') }} → v{{ (item.availableVersion || 'New').replace(/^v/i, '') }}
                   </span>
-                  <span v-if="item.installed && item.configured" class="badge badge-emerald" style="font-size:10px;padding:1px 6px;">{{ item.configStatus || 'Installed' }}</span>
+                  <span v-if="item.installed && item.configured && item.configStatus && item.configStatus!=='Installed'" class="badge badge-cyan" style="font-size:10px;padding:1px 6px;">{{item.id==='mpv'&&inspection?.player?tr('Configuration and shader file found'):item.configStatus}}</span>
                   <span v-else-if="item.installed && !item.configured" class="badge badge-amber" style="font-size:10px;padding:1px 6px;">{{ item.configStatus || 'Needs Config' }}</span>
                 </div>
                 <div class="setup-desc">{{ item.description }}</div>
+                <details v-if="evidenceFor(item)" class="tool-details">
+                  <summary>{{tr('What UCC checked and how to verify')}}</summary>
+                  <div>{{tr(evidenceFor(item).purpose)}}</div>
+                  <div><strong>{{tr('Observed')}}</strong> · {{tr(evidenceFor(item).detail)}}</div>
+                  <PlaybackSignal v-if="item.id==='mpv'&&inspection?.player" :player="inspection.player" />
+                  <div><strong>{{tr('How to check')}}</strong> · {{tr(evidenceFor(item).check)}}</div>
+                  <div v-if="item.exePath" class="tool-path"><strong>{{tr('Detected path')}}</strong> · <code>{{item.exePath}}</code></div>
+                </details>
               </div>
             </div>
             <div class="setup-actions">
@@ -489,6 +550,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.tool-activity{display:grid;gap:8px;padding:12px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--surface-subtle)}
+.tool-status{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.tool-status input{margin-left:auto;min-width:0;max-width:100%;padding:5px 8px;font-size:12px;color:var(--text-main);border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-subtle)}
+.tool-status button[aria-pressed=true]{border-color:#57d3be}
+.tool-details{font-size:12px;line-height:1.55;margin-top:3px;white-space:normal;overflow-wrap:anywhere}
+.tool-details summary{cursor:pointer;color:var(--text-main)}
+.tool-details div{margin-top:5px}.tool-path code{user-select:text;white-space:normal}
+
 .job-panel {
   background: var(--surface-subtle);
   border: 1px solid var(--border);
@@ -557,7 +626,7 @@ onUnmounted(() => {
 }
 .setup-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 8px;
 }
 .setup-row {
@@ -570,6 +639,14 @@ onUnmounted(() => {
   border-radius: 8px;
   padding: 8px 10px;
 }
+.setup-row:has(.tool-details[open]) {
+  grid-column:1 / -1;
+  align-items:flex-start;
+  flex-wrap:wrap;
+  padding:12px;
+}
+.setup-row:has(.tool-details[open]) > div:first-child { flex:1 1 420px; }
+.setup-row:has(.tool-details[open]) .tool-details { max-width:110ch; }
 .setup-row.installed {
   border-color: rgba(39, 174, 96, 0.28);
 }
