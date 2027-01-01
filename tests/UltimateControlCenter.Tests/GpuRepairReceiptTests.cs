@@ -15,7 +15,7 @@ public sealed class GpuRepairReceiptTests
             string file=Path.Combine(dir,"GameUserSettings.ini");
             File.WriteAllText(file,"FullscreenMode=0\nFrameRateLimit=0\n");
             List<string> Repair(out bool prior) =>
-                SystemCrashAndSelfDoctorService.StabilizeUnrealDx12GameFilesCore("Test",null,dir,false,out prior);
+                SystemCrashAndSelfDoctorService.StabilizeUnrealDx12GameFilesCore("Test",null,dir,false,out prior,out _);
             Assert.NotEmpty(Repair(out bool original));
             Assert.False(original);
             Assert.False(GraphicsRepairReceipt.From(new {ok=true,deleted=1,skipped=1},true,true).Ok);
@@ -27,6 +27,38 @@ public sealed class GpuRepairReceiptTests
             Assert.Empty(Repair(out bool changed));
             Assert.False(changed);
             Assert.False(GraphicsRepairReceipt.From(new {ok=true,deleted=0,skipped=0},true,changed).Ok);
+        }
+        finally {root.Delete(true);}
+    }
+
+    [Fact]
+    public void LockedBackupsAndFailedWritesDoNotMaskIndependentRepairs()
+    {
+        var root=Directory.CreateTempSubdirectory("ucc-write-");
+        try
+        {
+            var dir=root.CreateSubdirectory("Saved/Config/Windows").FullName;
+            string settings=Path.Combine(dir,"GameUserSettings.ini");
+            string engine=Path.Combine(dir,"Engine.ini");
+            File.WriteAllText(settings,"FullscreenMode=0\n");
+            File.WriteAllText(engine,"r.Streaming.PoolSize=9000\n");
+            List<string> Repair(out bool prior,out bool failed) =>
+                SystemCrashAndSelfDoctorService.StabilizeUnrealDx12GameFilesCore("Test",null,dir,false,out prior,out failed);
+            using (File.Open(engine,FileMode.Open,FileAccess.Read,FileShare.Read))
+            {
+                Assert.Single(Repair(out _,out bool failed));
+                Assert.True(failed);
+                Assert.Empty(Repair(out bool prior,out failed));
+                Assert.True(prior);
+                Assert.True(failed);
+            }
+            using (File.Open(settings+".ucc_crash_fix_bak",FileMode.Open,FileAccess.Read,FileShare.None))
+            {
+                Assert.Single(Repair(out bool prior,out bool failed));
+                Assert.False(prior);
+                Assert.False(failed);
+                Assert.Contains("PoolSize=4096",File.ReadAllText(engine));
+            }
         }
         finally {root.Delete(true);}
     }

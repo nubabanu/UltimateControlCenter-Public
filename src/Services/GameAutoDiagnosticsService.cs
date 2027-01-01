@@ -540,7 +540,7 @@ public sealed class GameAutoDiagnosticsService
 
     internal static bool RecordPresetBackup(FixResult result,Dictionary<string,string> previous)
     {
-        // The preset returns partial only after SaveBackupIfMissing and the initial writes.
+        // A preset can report partial once the backup exists and a command has been attempted.
         if (!result.Ok && !result.Partial) return false;
         previous["osOptimizer"]="backup_saved";
         return true;

@@ -2341,18 +2341,15 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         }
         // A comparison applies only to this PC and the currently observed kit.
         if (memory.ReferenceMt.HasValue) return payload;
-        string tmp = _overviewCachePath + $".{Guid.NewGuid():N}.tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_overviewCachePath)!);
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(payload), new UTF8Encoding(false));
+            string json=JsonSerializer.Serialize(payload);
             lock (_lock)
             {
-                if (_overviewWork.IsCurrent(generation)) File.Move(tmp, _overviewCachePath, overwrite: true);
+                if (_overviewWork.IsCurrent(generation)) AtomicJsonStore.WriteText(_overviewCachePath,json);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        finally { try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
         return payload;
     }
 
@@ -2814,7 +2811,7 @@ try {{
             SavedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
         };
         Directory.CreateDirectory(Path.GetDirectoryName(_backupPath)!);
-        File.WriteAllText(_backupPath, JsonSerializer.Serialize(bk, UccJson.Indented), new UTF8Encoding(false));
+        AtomicJsonStore.WriteText(_backupPath, JsonSerializer.Serialize(bk, UccJson.Indented));
     }
 
     internal static bool PlanMatches(string requested, string current, int? exitCode)
@@ -2866,9 +2863,42 @@ try {{
             throw new InvalidOperationException($"Windows did not confirm {name}.");
     }
 
+    internal static object RestoreOptimizer(PerfOptimizerBackup backup,Action<string> setPlan,
+        Action<string,string,int> writeValue,Action removeBackup)
+    {
+        var pending=new List<string>();
+        int restored=0;
+        void Restore(string name,Action apply)
+        {
+            try { apply(); restored++; }
+            catch (Exception ex) { pending.Add($"{name} ({ex.Message})"); }
+        }
+        Restore("power plan",()=>setPlan(backup.PowerPlanGuid));
+        void RestoreValue(string key,string name,int value)
+        {
+            if (value>=0) Restore(name,()=>writeValue(key,name,value));
+        }
+        RestoreValue(@"Software\Microsoft\GameBar","AllowAutoGameMode",backup.AllowAutoGameMode);
+        RestoreValue(@"Software\Microsoft\GameBar","AutoGameModeEnabled",backup.AutoGameModeEnabled);
+        RestoreValue(@"Software\Microsoft\Windows\CurrentVersion\GameDVR","AppCaptureEnabled",backup.AppCaptureEnabled);
+        if (pending.Count==0)
+        {
+            try { removeBackup(); }
+            catch (Exception ex) { pending.Add($"backup removal ({ex.Message})"); }
+        }
+        if (pending.Count>0)
+            return new {ok=false,partial=restored>0,message=$"Backup retained. Check {string.Join(", ",pending)}."};
+        return new {ok=true,message=$"Restored the saved power plan selection and recorded Game Bar/capture values from {backup.SavedAt}. Other preset changes are outside this backup."};
+    }
+
+    internal static object OptimizationFailure(Exception ex,bool presetStarted) =>
+        new {ok=false,partial=presetStarted,message=$"Optimization failed: {ex.Message}"+
+            (presetStarted?" Some settings may have changed. Undo covers the saved power plan selection and three Game Bar/capture values only.":"")};
+
     public object ApplyOptimization(string action, JsonElement body)
     {
         lock (_lock) _cachedOverview = null;
+        bool presetStarted=false;
         try
         {
             switch (action)
@@ -2876,6 +2906,8 @@ try {{
                 case "applyOptimalPreset":
                     SaveBackupIfMissing();
                     var presetBp = UniversalPlatformResolver.BuildHardwareOptimalRigBlueprint();
+                    // Issuing a command can change Windows even when its subsequent readback fails.
+                    presetStarted=true;
                     string maxGuid = presetBp.IsDualCcdAsymmetricX3D
                         ? "381b4222-f694-41f0-9685-ff5bb260df2e"
                         : EnsureUltimatePlanGuid();
@@ -3025,14 +3057,7 @@ try {{
                         return new { ok = false, message = "No saved optimizer backup found yet." };
                     var bk = JsonSerializer.Deserialize<PerfOptimizerBackup>(File.ReadAllText(_backupPath));
                     if (bk == null) return new { ok = false, message = "Backup file unreadable." };
-                    if (string.IsNullOrWhiteSpace(bk.PowerPlanGuid))
-                        return new { ok = false, message = "The backup has no prior power plan. Review it before restoring." };
-                    SetPowerPlanGuid(bk.PowerPlanGuid);
-                    if (bk.AllowAutoGameMode >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AllowAutoGameMode", bk.AllowAutoGameMode);
-                    if (bk.AutoGameModeEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AutoGameModeEnabled", bk.AutoGameModeEnabled);
-                    if (bk.AppCaptureEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", bk.AppCaptureEnabled);
-                    File.Delete(_backupPath);
-                    return new { ok = true, message = $"Restored the saved power plan selection and recorded Game Bar/capture values from {bk.SavedAt}. Other preset changes are outside this backup." };
+                    return RestoreOptimizer(bk,SetPowerPlanGuid,WriteHkcuDword,()=>File.Delete(_backupPath));
                 }
 
                 default:
@@ -3041,7 +3066,7 @@ try {{
         }
         catch (Exception ex)
         {
-            return new { ok = false, message = $"Optimization failed: {ex.Message}" };
+            return OptimizationFailure(ex,presetStarted);
         }
     }
 

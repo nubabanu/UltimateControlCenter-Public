@@ -118,6 +118,45 @@ public sealed class GameDiagnosticReceiptTests
     }
 
     [Fact]
+    public void ReadbackFailureAfterThePowerRequestPreservesRecovery()
+    {
+        var error=new InvalidOperationException("Power plan unconfirmed");
+        var previous=new Dictionary<string,string>();
+        foreach (bool started in new[]{false,true})
+        {
+            var result=GameAutoDiagnosticsService.ConfirmAction(PerformanceDriversService.OptimizationFailure(error,started));
+            Assert.False(result.Ok);
+            Assert.Equal(started,result.Partial);
+            Assert.Equal(started,GameAutoDiagnosticsService.RecordPresetBackup(result,previous));
+            Assert.Equal(started,previous.ContainsKey("osOptimizer"));
+        }
+    }
+
+    [Fact]
+    public void RestoreAttemptsIndependentSettingsAndOnlyRemovesACompleteBackup()
+    {
+        var backup=new PerfOptimizerBackup{AllowAutoGameMode=1,AutoGameModeEnabled=0,AppCaptureEnabled=1};
+        var writes=new List<string>();
+        bool removed=false;
+        var result=GameAutoDiagnosticsService.ConfirmAction(PerformanceDriversService.RestoreOptimizer(backup,
+            _=>throw new InvalidOperationException("Plan missing"),(_,name,value)=>{
+                writes.Add(name);
+                if(name=="AutoGameModeEnabled")throw new IOException("Readback failed");
+            },()=>removed=true));
+        Assert.False(result.Ok);
+        Assert.True(result.Partial);
+        Assert.Contains("Plan missing",result.Message);
+        Assert.Contains("AutoGameModeEnabled",result.Message);
+        Assert.Equal(new[]{"AllowAutoGameMode","AutoGameModeEnabled","AppCaptureEnabled"},writes);
+        Assert.False(removed);
+        backup.PowerPlanGuid=Guid.NewGuid().ToString();
+        var retry=GameAutoDiagnosticsService.ConfirmAction(PerformanceDriversService.RestoreOptimizer(backup,
+            _=>{},(_,_,_)=>{},()=>removed=true));
+        Assert.True(retry.Ok);
+        Assert.True(removed);
+    }
+
+    [Fact]
     public void PartialPresetKeepsItsBackupForUndoWithoutClaimingSuccess()
     {
         var entry=new GameFixHistoryEntry{ActionType="applyOptimalOsPreset",Status="partial"};

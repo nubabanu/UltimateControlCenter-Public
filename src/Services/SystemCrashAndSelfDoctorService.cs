@@ -3286,9 +3286,9 @@ public sealed class SystemCrashAndSelfDoctorService
     }
 
     private GraphicsRepairReceipt FinishGraphicsStabilizer(string title, List<string> changes, string feature, string action,
-        bool priorVerified=false)
+        bool priorVerified=false,bool repairFailed=false)
     {
-        bool titleConfirmed = changes.Count > 0 || priorVerified;
+        bool titleConfirmed = !repairFailed && (changes.Count > 0 || priorVerified);
         var shaders = PcProfileManager.PortableIsolatedMode ? null : ClearShaders(out _,titleConfirmed);
         if (shaders?.Ok == true && changes.Count>0) changes.Add(shaders.Message);
         if (changes.Count > 0)
@@ -3298,6 +3298,7 @@ public sealed class SystemCrashAndSelfDoctorService
         }
         string message = changes.Count>0 ? $"{title}: {string.Join(" • ", changes)}" :
             priorVerified ? $"Verified the earlier configuration repair for {title}." : $"No game-specific changes confirmed for {title}.";
+        if (repairFailed) message+=" Some game files could not be repaired. Check access and retry.";
         if (shaders == null) return new(false, $"{message} Driver shader cleanup skipped in isolated mode.");
         if (!shaders.Ok) return new(false, $"{message} {shaders.Message}");
         if (changes.Count==0) message+=$" {shaders.Message}";
@@ -3460,9 +3461,10 @@ public sealed class SystemCrashAndSelfDoctorService
             title,
             gameRoot,
             configDir,
-            includeLocalAppData: !PcProfileManager.PortableIsolatedMode, out bool priorVerified);
+            includeLocalAppData: !PcProfileManager.PortableIsolatedMode, out bool priorVerified, out bool repairFailed);
 
-        var result = FinishGraphicsStabilizer(title, changes, "UE4/DX12 Crash Stabilizer", "StabilizeUeDx12Game", priorVerified);
+        var result = FinishGraphicsStabilizer(title, changes, "UE4/DX12 Crash Stabilizer", "StabilizeUeDx12Game",
+            priorVerified,repairFailed);
         return new { ok = result.Ok, gameTitle = title, changes, message = result.Message };
     }
 
@@ -3471,12 +3473,13 @@ public sealed class SystemCrashAndSelfDoctorService
         string? gameRoot,
         string? configDir,
         bool includeLocalAppData) =>
-        StabilizeUnrealDx12GameFilesCore(title,gameRoot,configDir,includeLocalAppData,out _);
+        StabilizeUnrealDx12GameFilesCore(title,gameRoot,configDir,includeLocalAppData,out _,out _);
 
     internal static List<string> StabilizeUnrealDx12GameFilesCore(
-        string title,string? gameRoot,string? configDir,bool includeLocalAppData,out bool priorVerified)
+        string title,string? gameRoot,string? configDir,bool includeLocalAppData,out bool priorVerified,out bool repairFailed)
     {
         priorVerified=false;
+        repairFailed=false;
         var changes = new List<string>();
 
         var candidateCfgDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3537,43 +3540,42 @@ public sealed class SystemCrashAndSelfDoctorService
             Regex.Replace(input, @"(?m)^r\.Streaming\.PoolSize=([5-9]\d{3}|\d{5,})\s*$", "r.Streaming.PoolSize=4096");
         static bool MatchesRepair(string backup,string current,Func<string,string> repair)
         {
-            string original=File.ReadAllText(backup);
-            return original!=current && repair(original)==current;
+            try
+            {
+                string original=File.ReadAllText(backup);
+                return original!=current && repair(original)==current;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+        }
+        bool RepairFile(string file,Func<string,string> repair,string description)
+        {
+            if (!File.Exists(file)) return false;
+            string raw=File.ReadAllText(file);
+            string next=repair(raw);
+            string backup=file+".ucc_crash_fix_bak";
+            if (next==raw) return MatchesRepair(backup,raw,repair);
+            if (!File.Exists(backup)) File.Copy(file,backup,overwrite:false);
+            File.WriteAllText(file,next,new UTF8Encoding(false));
+            if (File.ReadAllText(file)!=next) throw new IOException("Game settings could not be verified.");
+            changes.Add(description);
+            return false;
         }
         foreach (var cdir in candidateCfgDirs)
         {
             try
             {
-                string gus = Path.Combine(cdir, "GameUserSettings.ini");
-                if (File.Exists(gus))
-                {
-                    string bak = gus + ".ucc_crash_fix_bak";
-                    if (!File.Exists(bak)) File.Copy(gus, bak, overwrite: false);
-                    string raw = File.ReadAllText(gus);
-                    string next = RepairSettings(raw);
-                    if (next != raw)
-                    {
-                        File.WriteAllText(gus, next, new UTF8Encoding(false));
-                        changes.Add($"Borderless Fullscreen + {safeCap} FPS startup cap in {Path.GetFileName(cdir)}/GameUserSettings.ini");
-                    }
-                    else priorVerified |= MatchesRepair(bak,raw,RepairSettings);
-                }
-
-                string eng = Path.Combine(cdir, "Engine.ini");
-                if (File.Exists(eng))
-                {
-                    string bak = eng + ".ucc_crash_fix_bak";
-                    if (!File.Exists(bak)) File.Copy(eng, bak, overwrite: false);
-                    string raw = File.ReadAllText(eng);
-                    string next = RepairPool(raw);
-                    if (next != raw)
-                    {
-                        File.WriteAllText(eng, next, new UTF8Encoding(false));
-                        changes.Add("Right-sized r.Streaming.PoolSize=4096 MB (prevents startup D3D12 CreateCommittedResource exhaustion)");
-                    }
-                    else priorVerified |= MatchesRepair(bak,raw,RepairPool);
-                }
-
+                priorVerified |= RepairFile(Path.Combine(cdir,"GameUserSettings.ini"),RepairSettings,
+                    $"Borderless Fullscreen + {safeCap} FPS startup cap in {Path.GetFileName(cdir)}/GameUserSettings.ini");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { repairFailed=true; }
+            try
+            {
+                priorVerified |= RepairFile(Path.Combine(cdir,"Engine.ini"),RepairPool,
+                    "Right-sized r.Streaming.PoolSize=4096 MB (prevents startup D3D12 CreateCommittedResource exhaustion)");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { repairFailed=true; }
+            try
+            {
                 string? savedParent = Directory.GetParent(cdir)?.Parent?.FullName;
                 if (!string.IsNullOrEmpty(savedParent) && Directory.Exists(savedParent))
                 {
@@ -3581,12 +3583,12 @@ public sealed class SystemCrashAndSelfDoctorService
                     foreach (var pso in Directory.EnumerateFiles(savedParent, "*.ushaderprecache", SearchOption.AllDirectories)
                         .Concat(Directory.EnumerateFiles(savedParent, "*.upipelinecache", SearchOption.AllDirectories)))
                     {
-                        try { File.Delete(pso); deletedPso++; } catch { }
+                        try { File.Delete(pso); deletedPso++; } catch { repairFailed=true; }
                     }
                     if (deletedPso > 0) changes.Add($"Cleared {deletedPso} stale UE shader pipeline cache file(s)");
                 }
             }
-            catch { }
+            catch { repairFailed=true; }
         }
 
         try
@@ -3603,7 +3605,7 @@ public sealed class SystemCrashAndSelfDoctorService
                 }
             }
         }
-        catch { }
+        catch { repairFailed=true; }
 
         return changes;
     }
