@@ -46,6 +46,8 @@ public sealed class PerfJobStatus
 
 public sealed class PerformanceDriversService
 {
+    // Schema 3 supersedes the cached Anti-Lag and Reflex guidance from v11.0.0.
+    private const int OverviewSchema = 3;
     private readonly ProcessRunner _runner;
     private readonly HardwareAndTvService _hwTv;
     private readonly string _backupPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "perf-optimizer-backup.json");
@@ -211,7 +213,7 @@ if ($dgpu) {
                     && pre.TryGetProperty("drivers", out var preDrv)
                     && preDrv.TryGetProperty("schemaVersion", out var svEl)
                     && svEl.ValueKind == JsonValueKind.Number
-                    && svEl.GetInt32() >= 2)
+                    && svEl.TryGetInt32(out int schema) && schema == OverviewSchema)
                 {
                     _cachedOverview = pre;
                     _cacheUtc = File.GetLastWriteTimeUtc(_overviewCachePath);
@@ -2271,7 +2273,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
             stability = new { wheaCount14d = wheaEvents.Count, events = wheaEvents, healthy = wheaEvents.Count == 0 },
             drivers = new
             {
-                schemaVersion = 2,
+                schemaVersion = OverviewSchema,
                 total = drivers.Count,
                 coreCount,
                 thirdPartyCount,

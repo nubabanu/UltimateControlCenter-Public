@@ -1310,6 +1310,72 @@ public sealed class GamesCoopAndOverlaysService
         !string.IsNullOrWhiteSpace(overrides?.CustomSource) || !string.IsNullOrWhiteSpace(overrides?.LaunchArgs) ||
         !string.IsNullOrWhiteSpace(overrides?.WorkingDir);
 
+    // The aggregate library uses empty strings both for absent values and for read failures.
+    // Require a complete, readable localconfig before sending any additional Steam arguments.
+    internal static bool SteamOptionsClear(string config,string appId)
+    {
+        try
+        {
+            if (!uint.TryParse(appId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id==0 ||
+                id.ToString(CultureInfo.InvariantCulture)!=appId) return false;
+            using var stream=new FileStream(config,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+            if (stream.Length is 0 or >33554432) return false;
+            using var reader=new StreamReader(stream,new UTF8Encoding(false,true));
+            var stack=new Stack<string>();
+            string? section=null;
+            bool apps=false;
+            while (reader.ReadLine() is { } raw)
+            {
+                var line=raw.Trim();
+                if (line.Length==0) continue;
+                if (section!=null)
+                {
+                    if (line!="{" || stack.Count>=128) return false;
+                    if (section.Equals("apps",StringComparison.OrdinalIgnoreCase)) apps=true;
+                    stack.Push(section);
+                    section=null;
+                    continue;
+                }
+                if (line=="}") { if (!stack.TryPop(out _)) return false; continue; }
+                if (line[0]!='"' || line[^1]!='"') return false;
+                int end=line.IndexOf('"',1);
+                if (end<1) return false;
+                string key=line[1..end];
+                if (end==line.Length-1) { section=key; continue; }
+                var value=line.AsSpan(end+1).Trim();
+                if (value.Length<2 || value[0]!='"') return false;
+                if (key.Equals("LaunchOptions",StringComparison.OrdinalIgnoreCase) && stack.Contains(appId)
+                    && !value[1..^1].Trim().IsEmpty) return false;
+            }
+            return apps && section==null && stack.Count==0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException or System.Security.SecurityException) { return false; }
+    }
+
+    private static bool ActiveSteamOptionsClear(string appId)
+    {
+        string user=HydraAndSteamService.ActiveSteamUserId;
+        if(!uint.TryParse(user,NumberStyles.None,CultureInfo.InvariantCulture,out uint id) || id==0) return false;
+        return SteamOptionsClear(Path.Combine(HydraAndSteamService.SteamRoot,"userdata",user,"config","localconfig.vdf"),appId);
+    }
+
+    internal GameDisplayRecipe PreviewDisplay(JsonObject game,AvScreen screen,AvProfile profile)
+    {
+        var plan=GameDisplayLaunch.Preview(game,screen,profile);
+        if (!plan.Ready) return plan;
+        var appId=game["steamAppId"]?.ToString()??"";
+        var saved=_playniteParity?.FindOverride(game["id"]?.ToString()??"",game["playniteId"]?.ToString()??"",appId);
+        if (ExplicitLaunchSettings(saved,game["launchArgs"]?.ToString()??"",game["workingDir"]?.ToString()??""))
+            return plan.Keep("Existing launch overrides take priority.");
+        if (string.Equals(game["source"]?.ToString(),"Steam",StringComparison.OrdinalIgnoreCase) && !ActiveSteamOptionsClear(appId))
+            return plan.Keep("Steam launch options are set or could not be verified.");
+        return plan;
+    }
+
+    internal static bool UseDisplayPlan(string action,bool direct,string via) =>
+        action=="launch" && (direct || via=="Steam") || action=="launchCrt480" && direct;
+
     private (GameDisplayRecipe Plan,ProcessStartInfo? Steam) PlanDisplay(JsonObject? steamCard, string id, string appId,
         string target, GameOverrideRecord? overrides, string args, string requestedDir)
     {
@@ -1331,6 +1397,8 @@ public sealed class GamesCoopAndOverlaysService
             if (!_hydraSteam.GetSteamLibraryData(force:true).ByAppId.TryGetValue(appId,out var install) ||
                 !SteamDisplayEligible(card,id,appId,target,overrides,args,install))
                 return (plan.Keep("Steam installation changed or launch options are already set."),null);
+            if (!ActiveSteamOptionsClear(appId))
+                return (plan.Keep("Steam launch options are set or could not be verified."),null);
             string client=UniversalPlatformResolver.ResolveSteamExe(PcProfileManager.Current.SteamRoot);
             var request=File.Exists(client) ? SteamDisplayRequest(client,
                 DlcAndIntegrityService.VerifyAuthenticodeSignature(client),appId,plan.Arguments) : null;
@@ -1509,7 +1577,7 @@ public sealed class GamesCoopAndOverlaysService
 
                 GameDisplayRecipe? launchDisplay=null;
                 ProcessStartInfo? steamStart=null;
-                if (action=="launch" && (direct || via=="Steam"))
+                if (UseDisplayPlan(action,direct,via))
                 {
                     (launchDisplay,steamStart)=PlanDisplay(via=="Steam"?steamCard:null,gameId,steamAppId,
                         target,ov,customArgs,requestedDir);

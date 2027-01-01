@@ -607,7 +607,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         string FullExePath,
         string EqPreset,
         bool NeedsTunedGpu,
-        bool Needs16BitAudio,bool Competitive=false,bool Legacy=false,bool Protected=false);
+        bool Needs16BitAudio,bool Competitive=false,bool Legacy=false,bool Protected=false,bool SharedConflict=false);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
@@ -1104,7 +1104,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
                         bucket.Add(new PassiveGameEntry(stem, name, effPrefix, cleanFull, eq, needsTuned, needs16Bit,
                             GameSessionOptimizer.IsCompetitive(g),GameSessionOptimizer.IsLegacy(g),
                             g["steamDisplayProtected"]?.ToString().Equals("true",StringComparison.OrdinalIgnoreCase)==true ||
-                            GamesCoopAndOverlaysService.KeepSteamProfileDefaults(g)));
+                            GamesCoopAndOverlaysService.KeepSteamProfileDefaults(g),GameSessionOptimizer.SharedConflict(g)));
                         totalEntries++;
                     }
                 }
@@ -1479,23 +1479,8 @@ public sealed class NativeAutomationWatchersService : IDisposable
             }
         }
 
-        string pubSysDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "GameTools-System");
-        string adminScript = Path.Combine(pubSysDir, "Set-RtssCaps.ps1");
-        bool scriptHealthy = false;
-        if (File.Exists(adminScript))
-        {
-            try
-            {
-                string sTxt = File.ReadAllText(adminScript);
-                bool hasBrokenRootSysDir = Regex.IsMatch(sTxt, @"(?m)^\$SysDir\s*=\s*['""][A-Za-z]:\\GameTools-System['""]");
-                bool hasGlobalPrecisionAndUniversalHz = sTxt.Contains("StandardGlobalKnown", StringComparison.Ordinal)
-                                                     && sTxt.Contains("WantPassiveWait", StringComparison.Ordinal)
-                                                     && sTxt.Contains("Get-UniversalVrrCap", StringComparison.Ordinal)
-                                                     && sTxt.Contains("UNCAPPED_SAFE", StringComparison.Ordinal);
-                scriptHealthy = !hasBrokenRootSysDir && hasGlobalPrecisionAndUniversalHz;
-            }
-            catch { }
-        }
+        string adminScript = RtssTaskScript;
+        bool scriptHealthy = InstalledRtssScriptCurrent();
 
         bool taskOk = CheckRtssCapsTaskExists();
         if (!installed)
@@ -1687,63 +1672,95 @@ public sealed class NativeAutomationWatchersService : IDisposable
             });
     }
 
-    public static bool TryTriggerRtssCapsSyncTask(string mode = "auto", bool scheduleLiveHookReload = true)
-    {
-        if (!PcProfileManager.PortableIsolatedMode)
-            EnsureRtssCapsTableSeeded();
-        string argMode = IsRecognizedRtssModeToken(mode) ? mode : "auto";
-        // Old task revisions cannot independently validate the Windows fallback mode.
-        var effective = argMode == "auto" ? DetectActiveRtssDisplayToken() : argMode;
-        if (RequiresRtssTask(effective, false) && !HasRtssWriteHistory()) return false;
-        if (TrySyncUserWritableRtssProfilesDirect(argMode))
-            return true;
+    private static string RtssTaskScript => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "GameTools-System", "Set-RtssCaps.ps1");
 
-        bool started = false;
+    // A first run can stop at the physical display check, before LastAppliedV1 exists.
+    // Assess the installed script independently of profile ownership and reject old copies.
+    internal static bool MatchesRtssScript(string installed, string bundled) =>
+        bundled.Contains("if (-not (Test-RtssDisplayMode $chosen))", StringComparison.Ordinal) &&
+        bundled.Contains("LastAppliedV1", StringComparison.Ordinal) &&
+        installed.ReplaceLineEndings("\n").Equals(bundled.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+
+    private static bool InstalledRtssScriptCurrent()
+    {
         try
         {
-            if (CheckRtssCapsTaskExists())
-            {
-                // Prefer COM Schedule.Service so $(Arg0) receives the explicit mode ("FHD480" / "4K240" / "TV120")
-                try
-                {
-                    var schedType = Type.GetTypeFromProgID("Schedule.Service");
-                    if (schedType != null)
-                    {
-                        dynamic? svc = Activator.CreateInstance(schedType);
-                        if (svc != null)
-                        {
-                            svc.Connect();
-                            dynamic folder = svc.GetFolder("\\");
-                            dynamic task = folder.GetTask("GameTools-RtssCaps");
-                            task.Run(argMode);
-                            started = true;
-                        }
-                    }
-                }
-                catch { }
-
-                if (!started)
-                {
-                    using var r = Process.Start(new ProcessStartInfo("schtasks.exe", "/run /tn \"GameTools-RtssCaps\"")
-                    {
-                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-                    });
-                    r?.WaitForExit(2000);
-                    started = r?.ExitCode == 0;
-                }
-
-                if (started && scheduleLiveHookReload)
-                {
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(1100);
-                        ReloadRtssHooksProfilesLive();
-                    });
-                }
-            }
+            string bundled = Path.Combine(AppContext.BaseDirectory, "scripts", "Set-RtssCaps.ps1");
+            return File.Exists(RtssTaskScript) && File.Exists(bundled) &&
+                MatchesRtssScript(File.ReadAllText(RtssTaskScript), File.ReadAllText(bundled));
         }
-        catch { }
-        return started;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return false; }
+    }
+
+    // Only the installed action accepts a verified mode. Running schtasks /run would
+    // lose Arg0 and would only tell us whether the task was submitted.
+    internal static bool MatchesRtssAction(string executable, string arguments, string script)
+    {
+        string host = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        return executable.Equals(host, StringComparison.OrdinalIgnoreCase) &&
+            arguments.Equals($"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script}\" $(Arg0)",
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool? RtssTaskCompletion(string previousRun, string lastRun, int state, int result)
+    {
+        // TASK_STATE_READY means no queued or running instance. The last result alone
+        // could still be from a successful run on the previous display.
+        if (state != 3 || string.IsNullOrWhiteSpace(lastRun) || lastRun == previousRun) return null;
+        return result == 0;
+    }
+
+    private static readonly Lock RtssTaskLock = new();
+    private static bool RunRtssTaskAndWait(string mode)
+    {
+        if (!RtssTaskLock.TryEnter()) return false;
+        try
+        {
+            if (!InstalledRtssScriptCurrent()) return false;
+            var scheduler = Type.GetTypeFromProgID("Schedule.Service");
+            if (scheduler == null) return false;
+            dynamic? service = Activator.CreateInstance(scheduler);
+            if (service == null) return false;
+            service.Connect();
+            dynamic folder = service.GetFolder("\\");
+            const string taskName = "GameTools-RtssCaps";
+            dynamic task = folder.GetTask(taskName);
+            if ((int)task.State != 3) return false;
+            dynamic actions = task.Definition.Actions;
+            if ((int)actions.Count != 1) return false;
+            dynamic action = actions.Item(1);
+            if ((int)action.Type != 0 || !MatchesRtssAction((string)action.Path, (string)action.Arguments, RtssTaskScript)) return false;
+            string previous = Convert.ToString((object)task.LastRunTime, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+            if (task.Run(mode) == null) return false;
+            long deadline = Environment.TickCount64 + 10000;
+            do
+            {
+                Thread.Sleep(200);
+                dynamic current = folder.GetTask(taskName);
+                string last = Convert.ToString((object)current.LastRunTime, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                if (RtssTaskCompletion(previous, last, (int)current.State, (int)current.LastTaskResult) is bool success)
+                    return success;
+            }
+            while (Environment.TickCount64 < deadline);
+            return false;
+        }
+        catch (Exception) { return false; }
+        finally { RtssTaskLock.Exit(); }
+    }
+
+    public static bool TryTriggerRtssCapsSyncTask(string mode = "auto", bool scheduleLiveHookReload = true)
+    {
+        if (PcProfileManager.PortableIsolatedMode) return false;
+        EnsureRtssCapsTableSeeded();
+        string argMode = IsRecognizedRtssModeToken(mode) ? mode : "auto";
+        // TrySyncUserWritableRtssProfilesDirect already refuses managed limits and
+        // unconfirmed 64 Hz modes. Only the current protected script may handle those.
+        if (TrySyncUserWritableRtssProfilesDirect(argMode)) return true;
+        if (!RunRtssTaskAndWait(argMode)) return false;
+        if (scheduleLiveHookReload) ReloadRtssHooksProfilesLive();
+        return true;
     }
 
     private volatile bool _padLoopAlive;
@@ -3651,7 +3668,7 @@ Write-Output 'LEGACY_ENABLED'
                     if (reason == "" && pid != ForegroundPid()) reason = "focus-changed";
                     if (reason == "")
                     {
-                        lease.Update(pid,path,game!.GameName,game.Competitive,game.Legacy,true);
+                        lease.Update(pid,path,game!.GameName,game.Competitive,game.Legacy,true,game.SharedConflict);
                         _sessionCheck = new(DateTime.UtcNow,pid,game.GameName,lease.Reason,lease.Strategy,lease.ActualPriority);
                     }
                     else
@@ -4104,7 +4121,6 @@ Write-Output 'LEGACY_ENABLED'
                         if (!string.IsNullOrEmpty(effTok) && !string.Equals(effTok, _lastSyncedRtssDisplayMode, StringComparison.OrdinalIgnoreCase))
                         {
                             string prevTok = _lastSyncedRtssDisplayMode;
-                            _lastSyncedRtssDisplayMode = effTok;
                             if (IsRecognizedRtssModeToken(effTok))
                             {
                                 bool shouldSync = _rtssPolicyPending || !string.IsNullOrEmpty(prevTok);
@@ -4122,22 +4138,24 @@ Write-Output 'LEGACY_ENABLED'
                                         ct.ThrowIfCancellationRequested();
                                         _sessionLease?.Release();
                                         UniversalPlatformResolver.SetHighPrecisionMultimediaTimer(false);
-                                        managed = HasRtssWriteHistory();
+                                        managed = RequiresRtssTask(effTok, HasRtssWriteHistory()) ||
+                                            (InstalledRtssScriptCurrent() && CheckRtssCapsTaskExists());
                                         synced=!File.Exists(SessionCapRecovery.Journal) &&
                                             (managed
-                                                ? TryTriggerRtssCapsSyncTask(effTok, scheduleLiveHookReload:false)
+                                                ? RunRtssTaskAndWait(effTok)
                                                 : TrySyncUserWritableRtssProfilesDirect(effTok,includeExclusions:false));
                                     }
                                     _rtssPolicyPending = !synced;
+                                    _lastSyncedRtssDisplayMode = synced ? effTok : "";
                                     if (!synced)
                                     {
-                                        _lastSyncedRtssDisplayMode = "";
                                         _rtssRetryAt = Environment.TickCount64 + 60000;
                                     }
                                     _runner.Log("RTSS VRR Sync",synced
-                                        ? $"Requested {effTok} via {(managed ? "protected RTSS task" : "local profiles")}. Verify actual limits in the RTSS status."
-                                        : $"Skipped {effTok}. Check cap recovery or use Setup → Repair & Sync for protected RTSS profiles. Retrying in one minute.");
+                                        ? $"Completed {effTok} via {(managed ? "protected RTSS task" : "local profiles")}. Verify actual limits in the RTSS status."
+                                        : $"Could not confirm {effTok}. Check cap recovery or use Setup → Repair & Sync for protected RTSS profiles. Retrying in one minute.");
                                 }
+                                else _lastSyncedRtssDisplayMode = effTok;
                             }
                         }
                     }

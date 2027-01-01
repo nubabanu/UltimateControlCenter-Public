@@ -7,6 +7,32 @@ namespace UltimateControlCenter.Tests;
 
 public sealed class SteamUnityDisplayTests
 {
+    [Fact]
+    public void VerifySteamOptionsAreAbsentRatherThanUnreadable()
+    {
+        var path=Path.GetTempFileName();
+        try
+        {
+            string vdf="\"apps\"\n{\n\"123\"\n{\n\"LaunchOptions\" \"-screen-width 1280\"\n}\n}";
+            File.WriteAllText(path,vdf);
+            Assert.False(SteamOptionsClear(path,"123"));
+            Assert.True(SteamOptionsClear(path,"456"));
+            using (File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None))
+                Assert.False(SteamOptionsClear(path,"456"));
+            File.WriteAllText(path,vdf[..^1]);
+            Assert.False(SteamOptionsClear(path,"456"));
+        }
+        finally { File.Delete(path); }
+        Assert.False(SteamOptionsClear(path,"456"));
+    }
+
+    [Fact]
+    public void DirectCrtHonorsDisplayChoiceAndVulkanPreservesItsArguments()
+    {
+        Assert.True(UseDisplayPlan("launchCrt480",true,"Direct"));
+        Assert.False(UseDisplayPlan("launchVulkan",true,"Direct"));
+        Assert.False(UseDisplayPlan("launchCrt480",false,"Steam"));
+    }
     private const string Root = @"C:\Games\Demo";
     private const string Target = Root + @"\Demo.exe";
     private const string Client = @"C:\Steam Client\steam.exe";

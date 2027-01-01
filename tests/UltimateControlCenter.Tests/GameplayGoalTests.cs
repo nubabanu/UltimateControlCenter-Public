@@ -3,6 +3,36 @@ using Xunit;
 namespace UltimateControlCenter.Tests;
 public sealed class GameplayGoalTests
 {
+    [Theory]
+    [InlineData(235,240,0,235)]
+    [InlineData(250,239.98,0,239)]
+    [InlineData(235,240,60,60)]
+    [InlineData(0,240,0,0)]
+    public void PreserveTargetUnlessLimitedByRefreshOrTiming(int target,double refresh,int limit,int expected) =>
+        Assert.Equal(expected,CinemaAndSystemService.FileTargetFps(target,refresh,limit));
+
+    [Fact]
+    public void SharedConflictsDeferAutomaticSchedulingToCatalog()
+    {
+        AvGamePlan Resolve(AvProfile p)=>GameSessionOptimizer.BuildForTarget(p,Screen,false,false,true,false,false,"Half-Life",true);
+        Assert.Equal("balanced",Resolve(new()).Strategy);
+        Assert.Equal("responsive",Resolve(new(){Session="responsive"}).Strategy);
+        Assert.Equal("responsive",Plan("Half-Life").Strategy);
+    }
+
+    [Fact]
+    public void SeparateManualPriorityChangesSurviveFocusSwitches()
+    {
+        var overrides=new GameSessionLease.PriorityOverrides();
+        var start=DateTime.UtcNow;
+        overrides.Remember((11,start));
+        overrides.Remember((12,start));
+        Assert.False(GameSessionLease.MayBoost("responsive",System.Diagnostics.ProcessPriorityClass.Normal,(11,start),overrides.Find(11)));
+        Assert.False(GameSessionLease.MayBoost("responsive",System.Diagnostics.ProcessPriorityClass.Normal,(12,start),overrides.Find(12)));
+        overrides.Prune((pid,_)=>pid==11);
+        Assert.Null(overrides.Find(12));
+        Assert.NotNull(overrides.Find(11));
+    }
     static readonly AvScreen Screen=new("Desk",240,800,true,3840,2160);
     static AvGamePlan Plan(string title,AvProfile? p=null,bool legacy=false,bool competitive=false) =>
         GameSessionOptimizer.Build(p??new(),Screen,competitive,true,true,false,legacy,title);

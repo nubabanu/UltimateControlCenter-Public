@@ -81,14 +81,22 @@ function fmtEta(sec) {
   return `${s}s`;
 }
 
+let refreshPending = false;
 async function refreshInventoryNonBlocking(force = false) {
-  if (inventoryInFlight) return;
+  if (inventoryInFlight) {
+    if (force) refreshPending = true;
+    return;
+  }
   inventoryInFlight = true;
   try {
     const uInv = await api(`/api/updates/inventory?channel=all${force ? '&refresh=1' : ''}`);
     if (uInv?.ok) updatesInventory.value = uInv;
   } catch {} finally {
     inventoryInFlight = false;
+    if (refreshPending) {
+      refreshPending = false;
+      await refreshInventoryNonBlocking(true);
+    }
   }
 }
 

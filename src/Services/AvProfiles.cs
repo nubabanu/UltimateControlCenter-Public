@@ -183,6 +183,10 @@ public sealed partial class CinemaAndSystemService
         return "Monitor";
     }
     public static AvScreen ScreenNow() => ResolveScreen(null);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="GetForegroundWindow")]
+    private static extern nint ActiveMonitorWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="GetWindowThreadProcessId")]
+    private static extern uint ActiveMonitorOwner(nint handle,out int pid);
     internal static AvScreen ProcessScreen(int pid)
     {
         if(pid>0)
@@ -191,6 +195,12 @@ public sealed partial class CinemaAndSystemService
             {
                 using var process=Process.GetProcessById(pid);
                 var hwnd=process.MainWindowHandle;
+                var foreground=ActiveMonitorWindow();
+                if(foreground!=0)
+                {
+                    ActiveMonitorOwner(foreground,out var owner);
+                    if(owner==pid)hwnd=foreground;
+                }
                 if(hwnd!=0)return ResolveScreen(System.Windows.Forms.Screen.FromHandle(hwnd).DeviceName);
             }
             catch(Exception ex) when(ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception){ }

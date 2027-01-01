@@ -92,6 +92,11 @@ public sealed partial class CinemaAndSystemService
     }
     public static int RenderPercent(string mode)=>mode switch{"quality"=>67,"balanced"=>58,"performance"=>50,"native"=>100,_=>0};
     public static int SuggestedCap(string mode)=>mode switch{"TV120"=>116,"FHD480"=>460,_=>230};
+    internal static int FileTargetFps(int target,double refresh,int timingLimit)
+    {
+        int fps=target>0 && double.IsFinite(refresh) && refresh is >=2 and <=1000?Math.Min(target,(int)Math.Floor(refresh)):0;
+        return timingLimit>0 ? Math.Min(fps>0?fps:GameSessionOptimizer.SuggestedCap(refresh),timingLimit) : fps;
+    }
     private static object? GamePlan(JsonObject game,AvScreen screen,AvProfile p,GameOptimizationEngineService tuning,string key,AvRequest request)
     {
         string exe=game["exe"]!.ToString();
@@ -100,8 +105,7 @@ public sealed partial class CinemaAndSystemService
         // Keep curated and imported profiles ahead of genre heuristics in Auto.
         string quality=p.Quality=="optimal" && intent.Goal!="balanced" &&
             !tuning.HasGameRecipe(name) ? intent.Goal : p.Quality;
-        int fps=p.TargetFps>0 ? Math.Min(p.TargetFps,GameSessionOptimizer.SuggestedCap(screen.Refresh)) : 0;
-        if(intent.TimingLimit>0) fps=Math.Min(fps>0?fps:GameSessionOptimizer.SuggestedCap(screen.Refresh),intent.TimingLimit);
+        int fps=FileTargetFps(p.TargetFps,screen.Refresh,intent.TimingLimit);
         var tune=new PerGameTuneRequest {
             GameId=key, GameName=name, GameDir=game["dir"]?.ToString()??Path.GetDirectoryName(exe)??"",
             ExeName=Path.GetFileName(exe), Engine=game["engine"]?.ToString()??"", DryRun=true, ZeroBlur=p.ZeroBlur,
@@ -254,13 +258,13 @@ public sealed partial class CinemaAndSystemService
         }
         var reading=GameSessionOptimizer.Last;
         var evidence=game==null?null:new {
-            launchDisplay=GameDisplayLaunch.Preview(game,selected,profile),
+            launchDisplay=games.PreviewDisplay(game,selected,profile),
             latencyOption=GameIntent.LatencyOption(HardwareAndTvService.DisplayDrivers()),
             unity,
             watcher=NativeAutomationWatchersService.SessionPolicyState(),
-            session=GameSessionOptimizer.Build(GameSessionOptimizer.CheckedProfile(profile,selected),selected,GameSessionOptimizer.IsCompetitive(game),GameSessionOptimizer.IsUnity(file),
+            session=GameSessionOptimizer.BuildForTarget(GameSessionOptimizer.CheckedProfile(profile,selected),selected,GameSessionOptimizer.IsCompetitive(game),GameSessionOptimizer.IsUnity(file),
                 GameSessionOptimizer.Allowed(game["name"]?.ToString()??"",file),game["avHookOverride"]?.GetValue<bool>()==false,
-                GameSessionOptimizer.IsLegacy(game),game["name"]?.ToString()??""),
+                GameSessionOptimizer.IsLegacy(game),game["name"]?.ToString()??"",GameSessionOptimizer.SharedConflict(game)),
             sessionReading=reading?.Key==titleKey?reading:null,
             exe=Path.GetFileName(file),engine=game["engine"],hdr=game["hdrStatus"],injections=game["avEvidence"],rtssHookOverride=game["avHookOverride"],
             rtssLimit=game["fpsCap"+selected.Mode],suggested=GameSessionOptimizer.SuggestedCap(selected.Refresh),customRtss=game["hasCustomRtss"],

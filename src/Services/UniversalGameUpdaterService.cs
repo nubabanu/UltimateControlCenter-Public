@@ -1657,11 +1657,9 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             _cachedInventoryUtc = DateTime.UtcNow;
             try
             {
-                string tmp = _inventoryDiskCachePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(resultPayload,UccJson.Web), new UTF8Encoding(false));
-                File.Move(tmp, _inventoryDiskCachePath, overwrite: true);
+                AtomicJsonStore.WriteJson(_inventoryDiskCachePath,resultPayload,UccJson.Web);
             }
-            catch { }
+            catch(Exception ex) { _runner.Log("Game Updater","Inventory cache write failed: "+ex.GetType().Name); }
         }
         return resultPayload;
     }
@@ -3791,10 +3789,11 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
 
                 if (idleScan && (DateTime.UtcNow - _lastIdleScanUtc).TotalHours >= intervalHrs)
                 {
-                    _lastIdleScanUtc = DateTime.UtcNow;
                     try
                     {
-                        await ScanLibraryUpdatesAsync("drmfree-and-gog", 80);
+                        var scan=JsonSerializer.SerializeToNode(await ScanLibraryUpdatesAsync("drmfree-and-gog", 80));
+                        if(scan?["ok"]?.GetValue<bool>()!=true)continue;
+                        _lastIdleScanUtc = DateTime.UtcNow;
                         lock (_lock)
                         {
                             _ledger.Automation ??= new();

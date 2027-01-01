@@ -21,6 +21,8 @@ public static class GameSessionOptimizer
         InspectFlag(item?["avLegacy"]) ?? (item?["api"]?.ToString()?.ToLowerInvariant() is "ddraw" or "d3d8" or "d3d9");
     internal static bool IsCompetitive(System.Text.Json.Nodes.JsonObject? item) =>
         InspectFlag(item?["avCompetitive"]) ?? (InspectFlag(item?["isEsports480"])==true);
+    internal static bool SharedConflict(System.Text.Json.Nodes.JsonObject? item) =>
+        InspectFlag(item?["avConflict"])==true;
     private static readonly Lock PolicyLock=new();
     private static DateTime _modified;
     private static UniversalAutoOptimizerConfig? _global;
@@ -63,12 +65,15 @@ public static class GameSessionOptimizer
         int safe=rounded switch{120=>116,240=>230,480=>460,_=>Math.Max(1,(int)Math.Floor(refresh*.96))};
         return Math.Min((int)Math.Floor(refresh),safe);
     }
-    public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy,string title="")
+    public static AvGamePlan Build(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy,string title="") =>
+        BuildForTarget(p,screen,competitive,unity,enabled,hookDisabled,legacy,title,false);
+    internal static AvGamePlan BuildForTarget(AvProfile p,AvScreen screen,bool competitive,bool unity,bool enabled,bool hookDisabled,bool legacy,string title,bool sharedConflict)
     {
         if(!p.Valid())throw new InvalidDataException("Invalid game session settings.");
         bool allow=enabled && p.Session!="off";
         var intent=GameIntent.Resolve(p,title,competitive,legacy,unity,screen);
-        bool speed=allow && (p.Session=="responsive" || p.Session=="auto" &&
+        bool arbitration=sharedConflict && !competitive && p.GameStyle=="auto" && p.Quality=="optimal" && p.Session=="auto";
+        bool speed=allow && !arbitration && (p.Session=="responsive" || p.Session=="auto" &&
             (intent.Goal=="high_fps" || p.Quality=="optimal" && intent.Style=="souls"));
         string strategy=!allow?"off":speed?"responsive":"balanced";
         double actual=screen.Refresh;
@@ -77,7 +82,7 @@ public static class GameSessionOptimizer
         string pacing=!allow?"off":hookDisabled?"hook-disabled":!p.PaceSession?"keep":legacy && p.TargetFps==0?"legacy-keep":target==0?"unknown-refresh":"existing-rtss";
         string args=allow && unity ? GameDisplayLaunch.Compose(GameDisplayLaunch.Unity,screen,p,legacy).Arguments : "";
         string reason=!enabled?"excluded-or-disabled":!allow?"manual-off":speed?intent.Style=="souls"?"response-and-pacing":competitive?"competitive":"high-fps":
-            legacy?"preserve-engine-timing":"steady-frame-times";
+            arbitration?"shared-profile-conflict":legacy?"preserve-engine-timing":"steady-frame-times";
         return new(screen.Mode,strategy,reason,target,pacing,speed?"AboveNormal if Normal":"keep",args,unity,allow?p.Gpu:"keep",allow){Intent=intent};
     }
     public static string AppendUnityOptions(string args,AvGamePlan plan)
@@ -194,7 +199,25 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
     internal string ActualPriority { get; private set; } = "";
     // An external reset to Normal is an explicit choice too. A cap retry or focus switch must
     // not reapply the boost to that instance. Include image start time to distinguish PID reuse.
-    private (int Pid,DateTime Start)? _priorityOverride;
+    internal sealed class PriorityOverrides
+    {
+        private readonly Dictionary<int,DateTime> _manual=new();
+        internal (int Pid,DateTime Start)? Find(int pid) => _manual.TryGetValue(pid,out var start)?(pid,start):null;
+        internal void Remember((int Pid,DateTime Start) image) => _manual[image.Pid]=image.Start;
+        internal void Prune(Func<int,DateTime,bool> stillRunning)
+        {
+            foreach(var pair in _manual)
+                if(!stillRunning(pair.Key,pair.Value))_manual.Remove(pair.Key);
+        }
+        internal static bool Running(int pid,DateTime start)
+        {
+            try { using var p=Process.GetProcessById(pid); return !p.HasExited && p.StartTime.ToUniversalTime()==start; }
+            catch(ArgumentException){return false;}
+            catch(InvalidOperationException){return false;}
+            catch(System.ComponentModel.Win32Exception){return true;} // Access denied does not imply exit.
+        }
+    }
+    private readonly PriorityOverrides _priorityOverrides=new();
     internal static bool MayBoost(string strategy, ProcessPriorityClass current, (int Pid,DateTime Start) image,
         (int Pid,DateTime Start)? manual) =>
         strategy=="responsive" && current==ProcessPriorityClass.Normal && image!=manual;
@@ -217,7 +240,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
         v=new Power{Version=1};
         return GetProcessInformation(p.Handle,Throttling,ref v,(uint)Marshal.SizeOf<Power>());
     }
-    internal void Update(int pid,string file,string name,bool competitive,bool legacy,bool allow)
+    internal void Update(int pid,string file,string name,bool competitive,bool legacy,bool allow,bool sharedConflict=false)
     {
         ActualPriority="";
         string stage="policy";
@@ -241,7 +264,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             stage="settings";
             var settings=GameSessionOptimizer.ProcessPolicy(GameSessionOptimizer.Settings(file,display),file,pid);
             var hook=GameMetricsOverlayService.ReadRtssProfileHookEnabled(Path.GetFileName(file));
-            var plan=GameSessionOptimizer.Build(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy,name);
+            var plan=GameSessionOptimizer.BuildForTarget(settings,display,competitive,GameSessionOptimizer.IsUnity(file),true,hook==false,legacy,name,sharedConflict);
             if(!plan.Allowed){Reason=GameSessionOptimizer.DisplayEligible(display)?plan.Reason:"display-not-ready";Release();return;}
             stage="verify";
             if(_process!=null && !_process.HasExited && _process.Id==pid && _file==file && _plan==plan && _screen==display && _settings==settings &&
@@ -255,7 +278,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                     bool priorityOk=ActualPriority==last.ActualPriority;
                     if (!priorityOk)
                     {
-                        _priorityOverride=(pid,last.ImageStartUtc);
+                        _priorityOverrides.Remember((pid,last.ImageStartUtc));
                         _priority=false;
                     }
                     bool capOk=_observed<=0 || GameCapProfiles.Active(file,pid,_observed);
@@ -290,7 +313,8 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                 }
             }
             stage="priority";
-            if(MayBoost(plan.Strategy,process.PriorityClass,image,_priorityOverride))
+            _priorityOverrides.Prune(PriorityOverrides.Running);
+            if(MayBoost(plan.Strategy,process.PriorityClass,image,_priorityOverrides.Find(pid)))
             {
                 process.PriorityClass=ProcessPriorityClass.AboveNormal;
                 _priority=true;
@@ -299,7 +323,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
                 if (priority!="AboveNormal")
                 {
                     _priority=false;
-                    _priorityOverride=image;
+                    _priorityOverrides.Remember(image);
                     priority="kept-external";
                 }
             }
@@ -370,7 +394,7 @@ internal sealed class GameSessionLease(ProcessRunner runner) : IDisposable
             {
                 p.Refresh();
                 if (p.PriorityClass==ProcessPriorityClass.AboveNormal) p.PriorityClass=ProcessPriorityClass.Normal;
-                else _priorityOverride=(p.Id,p.StartTime.ToUniversalTime());
+                else _priorityOverrides.Remember((p.Id,p.StartTime.ToUniversalTime()));
             }
         }
         catch{ok=false;}

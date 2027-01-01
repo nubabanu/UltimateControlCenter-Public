@@ -49,6 +49,34 @@ public class FrameHistoryAndUpdateTests
         Assert.True(GameMetricsOverlayService.IsGameExe("fury.exe"));
     }
     [Fact]
+    public void HighHotspotOverridesPacingEvenWhenCaptureIsPartial()
+    {
+        var s=new GamePerfSession{PeakGpuHotSpot=114,DurationSec=25,SampleSeconds=25,Low1Fps=108,AvgFps=120};
+        Assert.Equal("GPU hotspot warning",GameRunReport.Describe(s,null,150).Assessment);
+        s.PeakGpuHotSpot=85;
+        Assert.Equal("Steady sample",GameRunReport.Describe(s,null).Assessment);
+        s.SampleSeconds=2;
+        Assert.Equal("GPU hotspot warning",GameRunReport.Describe(s,null,85).Assessment);
+        s.PeakGpuHotSpot=0;
+        Assert.Equal("Partial sample",GameRunReport.Describe(s,null).Assessment);
+    }
+    [Fact]
+    public void KeepOneHudAndLabelAmdChipPower()
+    {
+        var s=new OverlayLiveSnapshot{Visible=true,AdlConnected=true,GpuTemp=98,GpuHotSpot=110,GpuPower=289,GpuPowerSource="AMD ASIC"};
+        var cfg=new GameOverlayConfig();
+        Assert.Equal("GPU Edge 98C  Hotspot 110C  Chip 289W",s.GpuSensorText());
+        Assert.True(s.ShowNative(cfg));
+        s.RtssMirrored=true;
+        Assert.False(s.ShowNative(cfg));
+        cfg.ShowBothOverlays=true;
+        Assert.True(s.ShowNative(cfg));
+        s.Visible=false;
+        Assert.False(s.ShowNative(cfg));
+        s.GpuPower=null;
+        Assert.DoesNotContain("W",s.GpuSensorText());
+    }
+    [Fact]
     public void FallbackRequiresForegroundAndPermission()
     {
         Assert.True(GameMetricsOverlayService.NeedsFallback(true,false,false,34));

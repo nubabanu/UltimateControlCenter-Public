@@ -403,6 +403,11 @@ const peak=computed(()=>report.value?.screen.hdr===true?tr('HDR'):report.value?.
                       <span>{{report.lastRun.run.avgFps}} FPS · 1% {{report.lastRun.run.low1Fps}} · 0.1% {{report.lastRun.run.low01Fps}} · {{report.lastRun.run.avgFrameMs}} ms · P99 {{report.lastRun.run.p99Ms}} ms</span>
                       <span>{{report.lastRun.run.stutters}} {{tr('stutters')}} &gt; {{report.lastRun.run.stutterThresholdMs}} ms · {{report.lastRun.run.captureBackend}} · {{report.lastRun.run.sampleSeconds}} / {{report.lastRun.run.durationSec}} s</span>
                       <span>{{tr('Display')}} {{report.lastRun.run.outputMode||'—'}} · {{tr('Window')}} {{report.lastRun.run.windowSize||'—'}} · {{tr('Priority')}} {{report.lastRun.run.scheduling||'—'}}</span>
+                      <span :style="report.lastRun.run.peakGpuHotSpot>=report.lastRun.hotspotWarningC ? { color:'var(--text-amber)' } : {}">
+                        {{tr('Peak GPU')}} {{report.lastRun.run.peakGpuTemp>0 ? report.lastRun.run.peakGpuTemp+' °C' : '—'}}
+                        · {{tr('Hotspot')}} {{report.lastRun.run.peakGpuHotSpot>0 ? report.lastRun.run.peakGpuHotSpot+' °C' : '—'}}
+                        · {{tr('Warning at')}} {{report.lastRun.hotspotWarningC}} °C
+                      </span>
                       <span v-if="report.lastRun.pacingScore!=null">{{tr('Pacing')}} {{report.lastRun.pacingScore}}/100 · {{tr('1% low divided by average FPS')}}</span>
                       <span v-if="report.lastRun.fpsChange!=null">{{tr('Change since previous capture on this output')}} · Δ {{report.lastRun.fpsChange}} FPS · Δ 1% {{report.lastRun.lowChange}} FPS</span>
                       <small>{{tr(report.lastRun.nextCheck)}}</small>

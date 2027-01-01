@@ -52,5 +52,17 @@ public sealed class CatalogClientTests : IDisposable
         Assert.Equal(("", false), HydraParityService.DetectPrimaryGameExecutable(root));
     }
 
+    [Theory]
+    [InlineData("backup")]
+    [InlineData("old")]
+    [InlineData("_backup")]
+    public void BackupWithToolCannotReplaceInstalledClient(string folder)
+    {
+        string installed=Add("hl.exe",8192);
+        Add(Path.Combine(folder,"hl.exe"),4096);
+        Add(Path.Combine(folder,"hlds.exe"));
+        Assert.Equal((installed,false),HydraParityService.DetectPrimaryGameExecutable(root));
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

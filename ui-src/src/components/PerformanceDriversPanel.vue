@@ -2594,7 +2594,11 @@ onUnmounted(() => {
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.3px;color:var(--text-main);">
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" :checked="ovCfg.rtssMirror" @change="updateOverlayCfg({ rtssMirror: $event.target.checked })" />
-              RTSS Fullscreen Mirror
+              Use RTSS in supported games
+            </label>
+            <label v-if="ovCfg.rtssMirror" title="With this off, UCC hides the desktop HUD while writing the active game’s RTSS overlay. Disable RTSS above if its own OSD is hidden.">
+              <input type="checkbox" :checked="!!ovCfg.showBothOverlays" @change="updateOverlayCfg({showBothOverlays:$event.target.checked})" />
+              Show both overlays
             </label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input type="checkbox" :checked="ovCfg.showSparkline" @change="updateOverlayCfg({ showSparkline: $event.target.checked })" />
@@ -2609,6 +2613,7 @@ onUnmounted(() => {
               Auto-Record Games
             </label>
             <label><input type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
+            <label title="Controls the overlay warning and the latest game assessment. Leaves the driver and fan settings unchanged.">GPU hotspot warning (70–98 °C) <input class="select" type="number" min="70" max="98" :value="ovCfg.hotspotWarningC ?? 98" @change="updateOverlayCfg({hotspotWarningC:Math.round(Number($event.target.value)||98)})"></label>
             <label>Stutter floor (ms) <input class="select" type="number" min="8" max="250" :value="ovCfg.stutterFloorMs ?? 22" @change="updateOverlayCfg({stutterFloorMs:Number($event.target.value)})"></label>
             <label>Frame time multiplier <input class="select" type="number" min="1.1" max="10" step=".1" :value="ovCfg.stutterMultiplier ?? 2.2" @change="updateOverlayCfg({stutterMultiplier:Number($event.target.value)})"></label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -2636,7 +2641,7 @@ onUnmounted(() => {
         <div class="ov-live-grid" style="margin-bottom:10px;">
           <div class="hw-strip-tile">
             <div class="hw-strip-head"><span>Active App</span><span class="badge" :class="ovLive.isGameActive ? 'badge-emerald' : 'badge-cyan'">{{ ovLive.activeApi || (ovLive.isGameActive ? '3D' : 'Desktop') }}</span></div>
-            <div class="hw-strip-val" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ ovLive.activeApp || 'Desktop' }}</div>
+            <div class="hw-strip-val" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ ovLive.activeApp || 'Desktop' }}{{ ovLive.backgroundGame ? ' · Background · '+ovLive.backgroundGame+' · FPS paused' : '' }}</div>
             <div class="hw-strip-sub">{{ ovLive.gpuProfile || data.gpu?.profile || 'GPU' }} • {{ ovLive.displayLabel || 'Display' }}</div>
           </div>
           <div class="hw-strip-tile">
@@ -2644,7 +2649,7 @@ onUnmounted(() => {
               <span>{{ ovLive.isGameActive ? 'Live FPS' : 'CPU &amp; GPU Load' }}</span>
               <span>{{ ovLive.isGameActive ? `${ovLive.sessionFrames || 0}f` : `WHEA ${ovLive.wheaErrors ?? 0}` }}</span>
             </div>
-            <div v-if="ovLive.isGameActive" class="hw-strip-val" style="color:var(--text-emerald);">{{ ovLive.liveFps || 0 }}</div>
+            <div v-if="ovLive.isGameActive" class="hw-strip-val" style="color:var(--text-emerald);">{{ ovLive.liveFps || '—' }}</div>
             <div v-else class="hw-strip-val" style="font-size:14px;color:var(--text-emerald);">
               CPU {{ (ovLive.sysCpuPct ?? 0).toFixed(0) }}% • GPU {{ ovLive.gpuUtil != null ? `${ovLive.gpuUtil.toFixed(0)}%` : '0%' }}
             </div>
@@ -2672,12 +2677,12 @@ onUnmounted(() => {
           <div class="hw-strip-tile">
             <div class="hw-strip-head"><span>Stutters</span><span class="badge" :class="(ovLive.stutters || 0) > 2 ? 'badge-rose' : 'badge-emerald'">{{ ovLive.stuttersPerMin || 0 }}/m</span></div>
             <div class="hw-strip-val">{{ ovLive.stutters || 0 }}</div>
-            <div class="hw-strip-sub">Spikes &gt; 2.2× avg frame ms</div>
+            <div class="hw-strip-sub">Stutter events this session</div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
-              <span>GPU / Hot Spot</span>
-              <span>{{ ovLive.gpuPower != null ? `${ovLive.gpuPower.toFixed(0)} W` : '—' }}</span>
+              <span>{{ ovLive.adlConnected ? 'GPU edge' : 'GPU temperature' }} / Hotspot</span>
+              <span title="AMD ASIC reports GPU chip power. Total board and wall power use different measurements.">{{ ovLive.gpuPowerSource || '' }} {{ ovLive.gpuPower != null ? `${ovLive.gpuPower.toFixed(0)} W` : '—' }}</span>
             </div>
             <div class="hw-strip-val" style="font-size:13.5px;">
               {{ ovLive.gpuTemp != null ? `${ovLive.gpuTemp.toFixed(0)}°C` : '—' }} /

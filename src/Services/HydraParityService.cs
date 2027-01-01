@@ -3781,7 +3781,18 @@ public sealed partial class HydraParityService : IDisposable
             };
             return companion != null && candidates.Contains(Path.Combine(Path.GetDirectoryName(f)!, companion));
         }).Take(2).ToList();
-        if (clients.Count == 1) return (clients[0], false);
+        if (clients.Count == 1)
+        {
+            // The installed client may have lost its tool while a deeper backup retained it.
+            // Resolve same-name clients by depth first. Leave ties to the normal ranking.
+            var nearest=nonHelperExes.Where(f=>Path.GetFileName(f).Equals(Path.GetFileName(clients[0]),StringComparison.OrdinalIgnoreCase))
+                .Select(f=>(File:f,Dirs:Path.GetRelativePath(folder,f).Split('\\','/').SkipLast(1).ToArray()))
+                .Where(x=>!x.Dirs.Any(d=>d.StartsWith('_') || d.Equals("backup",StringComparison.OrdinalIgnoreCase) ||
+                    d.Equals("backups",StringComparison.OrdinalIgnoreCase)))
+                .OrderBy(x=>x.Dirs.Length).Take(2).ToList();
+            if (nearest.Count==1 || nearest.Count==2 && nearest[0].Dirs.Length<nearest[1].Dirs.Length)
+                return (nearest[0].File,false);
+        }
 
         string folderLeaf = Path.GetFileName(folder.TrimEnd('\\', '/')) ?? "";
         // Convert Roman numerals II/III/IV -> 2/3/4 for stem matching (e.g. "Hades II" -> "hades2")
@@ -3802,7 +3813,8 @@ public sealed partial class HydraParityService : IDisposable
                 try { sz = new FileInfo(f).Length; } catch { }
                 string rel = f[folder.Length..].TrimStart('\\', '/');
                 int depth = rel.Count(c => c == '\\' || c == '/');
-                bool inUnderscoreBackupDir = rel.Split('\\', '/').SkipLast(1).Any(seg => seg.StartsWith("_", StringComparison.Ordinal));
+                bool inUnderscoreBackupDir = rel.Split('\\', '/').SkipLast(1).Any(seg => seg.StartsWith("_", StringComparison.Ordinal)
+                    || seg.Equals("backup",StringComparison.OrdinalIgnoreCase) || seg.Equals("backups",StringComparison.OrdinalIgnoreCase));
                 string stem = Path.GetFileNameWithoutExtension(f);
                 string stemNorm = NonLowerAlnumRunRx().Replace(stem.ToLowerInvariant(), "");
 
