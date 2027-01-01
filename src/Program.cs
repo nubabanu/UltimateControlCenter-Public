@@ -501,7 +501,7 @@ internal static class Program
                 return (snap.IsGameActive, snap.ActiveExe ?? "", snap.ActiveApp ?? "");
             },
             () => hwTv.GetCurrentGpuProfile(),
-            async mode => { await hwTv.SetGpuProfileAsync(mode, fromAutomation: true); },
+            mode => hwTv.SetGpuProfileAsync(mode, fromAutomation: true),
             audioMic.SetSessionCompatibility);
 
         string bootVer = SentryTelemetryAndUpdaterService.GetCurrentAppVersion();
@@ -1089,6 +1089,7 @@ builder.Services.AddSingleton<UniversalCleanupService>();
         "/api/perf/job-status",
         "/api/perf/hwinfo-sensors",
         "/api/benchmarks/game-capture/status",
+        "/api/experience/live-resources",
         "/api/overlay/status",
         "/api/watchers/status",
         "/api/music/universal/downloads",

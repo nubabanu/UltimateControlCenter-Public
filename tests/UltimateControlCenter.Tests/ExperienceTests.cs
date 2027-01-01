@@ -80,6 +80,15 @@ public sealed class ExperienceTests
         Assert.False((plan with {Dynamics="unknown"}).Valid());
         Assert.False((plan with {Captions="invalid"}).Valid());
     }
+    [Theory]
+    [InlineData("night")]
+    [InlineData("voice")]
+    public void AudioSuggestionsPreservePresentationAndRouting(string mode)
+    {
+        var p=new AvProfile {Presentation="software",Picture="sdr",Layout="stereo",Route="Headset",DelayMs=300};
+        var plan=CinemaAndSystemService.Recommend("film",mode,p,Hardware(60),new("desk",60,0,null),false,false,false);
+        Assert.Equal(p with {Dynamics=mode},plan);
+    }
     [Fact]
     public void UnknownDisplayPeakDoesNotInheritAnUnverifiedLuminance()
     {

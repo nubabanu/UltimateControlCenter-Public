@@ -5145,13 +5145,15 @@ end)
         };
     }
 
-    private static async Task<Dictionary<int, JsonElement>?> QueryMpvIpcPropertiesAsync(IReadOnlyList<string> properties, int timeoutMs = 450, string pipeName = "ucc-mpv")
+    private static async Task<Dictionary<int, JsonElement>?> QueryMpvIpcPropertiesAsync(IReadOnlyList<string> properties, int timeoutMs = 450, string pipeName = "ucc-mpv", IReadOnlyList<int>? eligiblePids = null)
     {
         try
         {
             using var cts = new CancellationTokenSource(timeoutMs);
             await using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await pipe.ConnectAsync(timeoutMs, cts.Token);
+            if(eligiblePids!=null && (!GetNamedPipeServerProcessId(pipe.SafePipeHandle,out uint pid)
+                || pid>int.MaxValue || !eligiblePids.Contains((int)pid)))return null;
 
             var sb = new StringBuilder();
             for (int i = 0; i < properties.Count; i++)
@@ -5353,8 +5355,9 @@ end)
             double volume = Math.Round(GetDbl(mpvMap, 6, 100), 1);
             double subDelay = Math.Round(GetDbl(mpvMap, 7, 0), 3);
             double audioDelay = Math.Round(GetDbl(mpvMap, 8, 0), 3);
-            long droppedFrames = GetLong(mpvMap, 9, -1);
-            if (droppedFrames < 0) droppedFrames = Math.Max(0, GetLong(mpvMap, 10, 0));
+            long measuredDrops = GetLong(mpvMap, 10, -1);
+            if (measuredDrops < 0) measuredDrops = GetLong(mpvMap, 9, -1);
+            long? droppedFrames = measuredDrops < 0 ? null : measuredDrops;
 
             var shaders = new List<string>();
             if (mpvMap.TryGetValue(11, out var shEl))
@@ -7121,7 +7124,7 @@ end)
             }
             case "tuningCheck":
             {
-                var res = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Check-Tuning.ps1"), null, 25000, true, "GPU OC + DDR5-5600 + Power Plan Check");
+                var res = await _runner.RunPsScriptAsync(Path.Combine(ProcessRunner.GameToolsDir, "Check-Tuning.ps1"), null, 25000, true, "GPU preference, memory rate and power plan check");
                 return new { ok = res.Ok, message = res.Combined };
             }
             case "applyNetAndJellyfinAdmin":

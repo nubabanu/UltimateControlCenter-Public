@@ -70,12 +70,21 @@ public static class LibraryAndModsEndpoints
                 return Results.Json(new {ok=false,message="Track identity changed. Refresh the album."});
             return Results.Json(await cinema.MusicIntentAsync(safe));
         });
+        app.MapPost("/api/experience/memory-sample", async (MemorySpotCheck.Request req, HttpContext context, CancellationToken ct) =>
+        {
+            var address=context.Connection.RemoteIpAddress;
+            if(address==null || !IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address))
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Json(await MemorySpotCheck.StartAsync(req,ct),UccJson.Web);
+        });
+        app.MapGet("/api/experience/live-resources", async (GameMetricsOverlayService metrics, CancellationToken ct) =>
+            Results.Json(await CinemaAndSystemService.LiveResourcesAsync(metrics, ct)));
         app.MapPost("/api/experience", async (ExperienceRequest req, CinemaAndSystemService cinemaSys,
             GamesCoopAndOverlaysService games, HardwareAndTvService hw, TvSeriesService series,
             CollectionsAndMusicDlService music, MusicAndQobuzService ost, GameMetricsOverlayService metrics,
-            InputTuningService input, UniversalGameUpdaterService updates, DlcAndIntegrityService dlc, CancellationToken ct) =>
+            InputTuningService input, UniversalGameUpdaterService updates, DlcAndIntegrityService dlc, PerformanceDriversService perf, CancellationToken ct) =>
         {
-            try { return Results.Json(await cinemaSys.ExperienceAsync(req,games,hw,series,music,ost,metrics,input,updates,dlc,ct)); }
+            try { return Results.Json(await cinemaSys.ExperienceAsync(req,games,hw,series,music,ost,metrics,input,updates,dlc,ct,perf)); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             { return Results.Json(new { ok=false, message="Inspection stopped", reason=ex.GetType().Name }); }
         });

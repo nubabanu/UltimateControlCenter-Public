@@ -768,9 +768,8 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
             if(!string.IsNullOrWhiteSpace(active.ActiveNames))dispMode=active.Mode;
         }
         catch { }
-        bool stock=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-stock.flag"));
-        bool quiet=File.Exists(Path.Combine(ProcessRunner.GameToolsDir,"gpu-quiet.flag"));
-        string gpuProf=stock==quiet?"":stock?"Stock":"Quiet";
+        string selected=_hwTv.GetCurrentGpuProfile();
+        string gpuProf=selected is "Stock" or "Quiet" ? selected : "";
 
         string primaryId = "", commsId = "", micId = "";
         try
@@ -866,12 +865,11 @@ public sealed class AudioAutomationAndRemoteService : IDisposable
         CapturePreSwitchSnapshot("Back to Desk Solo");
         await _hwTv.ToggleSystemFeatureAsync("switchDisplay", JsonDocument.Parse("{\"mode\":\"Desk\"}").RootElement);
         await _audio.SetAudioMatrixModeAsync("SoloHeadphone1");
-        await _hwTv.SetGpuProfileAsync("Tuned");
         if (_hdrGuard.LoadNitsConfig().AutoSyncOnDisplaySwitch)
             _hdrGuard.SyncPeakNitsForDisplay("Desk");
         string deskLbl = PcProfileManager.Current.DeskDisplayLabel;
-        _runner.Log("Back to Desk Solo", $"Restored {deskLbl} + Solo Primary Audio + Tuned GPU + HDR sync.");
-        return new { ok = true, message = $"Back to Desk Solo complete ({deskLbl} + Solo Primary Audio + Tuned GPU)!" };
+        _runner.Log("Back to Desk Solo", $"Restored {deskLbl} + Solo Primary Audio + HDR sync. GPU settings preserved.");
+        return new { ok = true, message = $"Back to Desk Solo complete ({deskLbl} + Solo Primary Audio). GPU settings preserved." };
     }
 
     // =========================================================================

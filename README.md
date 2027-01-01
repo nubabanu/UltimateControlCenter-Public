@@ -4,6 +4,10 @@
 
 UCC brings game libraries, media playback, display switching and audio controls into one Windows desktop app. Set up a desk or couch profile, choose the right display and audio output, and open a game or film. The interface supports English, German and Turkish.
 
+## New in v11.0.2
+
+Open **Performance & Benchmarks → Live monitor** to compare process activity, GPU usage and memory readings. In **Games → Benchmark lab**, review recording coverage, compare gameplay sessions and set a per-game HUD. Automatic tests require an eligible installation and confirmation. See the [v11.0.2 release notes](releases/v11.0.2.md) for recording requirements and recovery options.
+
 ## Experience in v11.0.0
 
 Open **Experience** in the top bar. Choose Games, Movies, TV Series or Music. Search by title or file, choose a scope and inspect the effective profile. A saved output profile takes precedence over a display profile, followed by title and library defaults. The output scope uses the active display mode and the Windows default audio endpoint.

@@ -1,44 +1,128 @@
 ﻿# Keeps the hardware tuning in place (task GameTools-TuningCheck: 3 min after log-on, every 30 min, 1 min after a display
 # driver reset = event 4101):
-#   GPU  - restores whichever profile the owner selected:
-#          * Validated Max OC (default: 1165 mV, 2650/2450 MHz, VRAM 2248 MHz, power +20 %, performance fan curve)
-#          * Quiet Efficiency (gpu-quiet.flag: 1110 mV, 2500/2300 MHz, VRAM 2248 MHz, power -8 %, quiet fan curve + zero-RPM)
-#          * Stock AMD defaults (gpu-stock.flag: restore paused)
-#   RAM  - 5600 MT/s (BIOS EXPO/XMP profile; lost after a BIOS update or a CMOS reset).
+#   GPU  - no automatic tuning without one explicit gpu-quiet.flag or gpu-tuned.flag.
+#          gpu-stock.flag pauses restore. It does not verify active driver settings.
+#   RAM  - compare against the highest observed speed on this PC and kit. No BIOS changes.
+#          -RamOnly skips GPU and power actions and shows the kit-specific filenames.
+#          Put a single integer MT/s target in ram-target-<kit>.txt beside this script.
+#          Remove the target to use history. Delete logs\ram-baseline-<kit>.txt to relearn.
+#          -ShowWarnings opts in to a brief popup once per incident. -Quiet suppresses it.
 #   Plan - the tuned "Ausbalanciert" power plan is active (no core parking, aggressive boost, EPP 25).
-param([switch]$Quiet)
+param([switch]$Quiet, [switch]$RamOnly, [switch]$ShowWarnings)
 $ErrorActionPreference = 'Continue'
 $gt = Split-Path -Parent $MyInvocation.MyCommand.Path
 $logDir = Join-Path $gt 'logs'; if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir | Out-Null }
 $log = Join-Path $logDir 'tuning-check.log'
 $quietFlag = Join-Path $gt 'gpu-quiet.flag'
 $stockFlag = Join-Path $gt 'gpu-stock.flag'
-$isQuietProfile = (Test-Path -LiteralPath $quietFlag)
-$profileXml = Join-Path $env:LOCALAPPDATA $(if ($isQuietProfile) { 'AMD\RadeonSoftware\tune-quiet-1055mV-2520-vram2360-power-8.xml' } else { 'AMD\RadeonSoftware\tune-final-1075mV-2718-vram2360-power20.xml' })
+$pauseFlag = Join-Path $gt 'gpu-restore-paused.flag'
+$tunedFlag = Join-Path $gt 'gpu-tuned.flag'
 $balanced = '381b4222-f694-41f0-9685-ff5bb260df2e'
 $ok = @(); $warn = @(); $fixed = @()
 
-# GPU
-$gr = $null; $graw = ''
-if (Test-Path -LiteralPath $stockFlag) { $ok += 'GPU on AMD defaults by the owner''s choice (gpu-stock.flag) - restore paused' }
-else {
-    $profArg = if ($isQuietProfile) { 'Quiet' } else { 'Validated' }
-    try { $graw = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $gt 'Restore-GpuTuning.ps1') -Profile $profArg | Select-Object -Last 1); $gr = $graw | ConvertFrom-Json } catch { }
+# GPU. The restore helper independently rechecks selection, hardware and driver.
+$gpuFailed = $false
+if (-not $RamOnly) {
+    try {
+        if (Test-Path -LiteralPath $pauseFlag -ErrorAction Stop) {
+            throw 'Automatic GPU restore paused after a Stock request. Driver settings unverified. Select a profile manually to resume.'
+        }
+        $choices = @($stockFlag, $quietFlag, $tunedFlag | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction Stop })
+        if ($choices.Count -gt 1) { throw 'Conflicting GPU selections. Choose one profile to continue.' }
+        if (-not $choices.Count) { $ok += 'GPU restore paused (no profile selected), active driver settings unverified' }
+        elseif ($choices[0] -eq $stockFlag) { $ok += 'GPU restore paused (gpu-stock.flag), active driver settings unverified' }
+        else {
+            $profileArg = if ($choices[0] -eq $quietFlag) { 'Quiet' } else { 'Validated' }
+            $tool = Join-Path $gt 'Restore-GpuTuning.ps1'
+            if (-not (Get-Command -Name $tool -CommandType ExternalScript -ErrorAction Stop).Parameters.ContainsKey('SelectProfile')) {
+                throw 'Update the GPU restore helper first.'
+            }
+            $raw = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tool -Profile $profileArg | Select-Object -Last 1
+            $code = $LASTEXITCODE
+            $reply = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($code -ne 0 -or $reply.ok -isnot [bool] -or -not $reply.ok -or $reply.profile -ne $profileArg -or -not $reply.readback) {
+                if ($reply.message -and -not $reply.ok) { throw $reply.message }
+                throw 'Unable to verify driver settings.'
+            }
+            if ($reply.changed) { $fixed += "GPU $($reply.message)" }
+            else { $ok += "GPU $($reply.message)" }
+        }
+    } catch {
+        $gpuFailed = $true
+        $warn += "GPU restore not verified. $($_.Exception.Message)"
+    }
 }
-if (Test-Path -LiteralPath $stockFlag) { }
-elseif ($gr -and $gr.ok -and -not $gr.changed) {
-    $ok += $(if ($isQuietProfile) { 'GPU tuning = Quiet Efficiency profile (2500/2300 MHz, 1110 mV, VRAM 2248, power -8 %, quiet fan curve)' } else { 'GPU tuning = validated Max OC profile (2650/2450 MHz, 1165 mV, VRAM 2248, power +20 %, fan curve)' })
-}
-elseif ($gr -and $gr.ok -and $gr.changed) { $fixed += "GPU tuning had been reset by AMD - $($gr.profile) profile written back ($(@($gr.diffs).Count) values, read back OK)" }
-elseif ($gr -and $gr.driverMismatch) { $warn += "GPU auto-restore paused: $($gr.message). Re-validate a profile for the current driver or switch to Stock (Set-GpuProfile.ps1 -Mode Stock)." }
-else { $warn += "GPU tuning could not be restored automatically: $(if ($gr) { $gr.message } else { $graw }). Fallback: AMD Software > Performance > Tuning > Import profile`n$profileXml" }
 
-# RAM
-$ram = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.ConfiguredClockSpeed })
-if ($ram.Count -and ($ram | Measure-Object -Minimum).Minimum -ge 5600) { $ok += "RAM $($ram[0]) MT/s" }
-elseif ($ram.Count) { $warn += "RAM runs at $(($ram | Measure-Object -Minimum).Minimum) MT/s instead of 5600 - the BIOS memory profile (EXPO/XMP) was reset (BIOS update or CMOS reset). Fix: BIOS > memory > EXPO/XMP profile 1 (5600), save, restart." }
+# Keep kit identity and locking consistent with TuningHealth. Do not record DIMM serials.
+function Get-RamKitId($Modules) {
+    [string[]]$keys = foreach ($module in $Modules) {
+        ($module.DeviceLocator, $module.Manufacturer, $module.PartNumber, $module.SerialNumber, $module.Capacity, $module.SMBIOSMemoryType |
+            ForEach-Object { ([string]$_).Trim().ToUpperInvariant() }) -join '|'
+    }
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $identity = ([string]$env:COMPUTERNAME).Trim().ToUpperInvariant() + "`n" + ($keys -join "`n")
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity)), 0, 8).Replace('-', '').ToLowerInvariant() }
+    finally { $hash.Dispose() }
+}
+function ConvertTo-RamRate([string]$Text) {
+    $value = $Text.Trim()
+    if ($value -match '^[0-9]{1,5}$' -and [int]$value -ge 1 -and [int]$value -le 65534) { [int]$value }
+}
+function Read-RamRateFile([string]$Path) {
+    if ([IO.FileInfo]::new($Path).Length -le 32) { ConvertTo-RamRate ([IO.File]::ReadAllText($Path)) }
+}
+
+try {
+    $modules = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop)
+    $rates = @($modules | ForEach-Object { ConvertTo-RamRate $_.ConfiguredClockSpeed })
+    if (-not $modules.Count -or $rates.Count -ne $modules.Count) {
+        $warn += 'RAM speed unavailable for one or more modules. History unchanged.'
+    } else {
+        $currentMt = [int]($rates | Measure-Object -Minimum).Minimum
+        $kitId = Get-RamKitId $modules
+        $baselineFile = Join-Path $logDir "ram-baseline-$kitId.txt"
+        $targetFile = Join-Path $gt "ram-target-$kitId.txt"
+        if ($RamOnly) { $ok += "RAM files: ram-target-$kitId.txt, logs\ram-baseline-$kitId.txt" }
+        $gate = [Threading.Mutex]::new($false, "Local\UCC_RamBaseline_$kitId")
+        $locked = $false
+        try {
+            try { $locked = $gate.WaitOne(1000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+            if (-not $locked) { throw 'RAM history busy' }
+            $baselineMt = $targetMt = $null
+            if ([IO.File]::Exists($targetFile)) {
+                $targetMt = Read-RamRateFile $targetFile
+                if (-not $targetMt) { $warn += "Ignored invalid ram-target-$kitId.txt. Use one integer in MT/s." }
+            }
+            $hasBaseline = [IO.File]::Exists($baselineFile)
+            if ($hasBaseline) { $baselineMt = Read-RamRateFile $baselineFile }
+            if ($hasBaseline -and -not $baselineMt) {
+                $warn += "Invalid RAM history. Remove logs\ram-baseline-$kitId.txt to relearn."
+            } elseif (-not $hasBaseline -or $currentMt -gt $baselineMt) {
+                $temp = Join-Path $logDir ([IO.Path]::GetRandomFileName())
+                try {
+                    [IO.File]::WriteAllText($temp, [string]$currentMt, [Text.Encoding]::ASCII)
+                    if ($hasBaseline) { [IO.File]::Replace($temp, $baselineFile, [NullString]::Value) }
+                    else { [IO.File]::Move($temp, $baselineFile) }
+                    $baselineMt = $currentMt
+                } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+            }
+        } finally {
+            if ($locked) { $gate.ReleaseMutex() }
+            $gate.Dispose()
+        }
+        $expectedMt = if ($targetMt) { $targetMt } else { $baselineMt }
+        $source = if ($targetMt) { 'local target' } else { 'observed baseline' }
+        if ($expectedMt -and $currentMt -lt $expectedMt) {
+            $warn += "RAM runs at $currentMt MT/s, below the $source of $expectedMt MT/s (kit $kitId). Verify the reading and your intended memory settings."
+        } elseif ($expectedMt) {
+            $ok += "RAM $currentMt MT/s ($source $expectedMt MT/s, kit $kitId)"
+        } else { $ok += "RAM $currentMt MT/s (no comparison available)" }
+    }
+} catch { $warn += 'RAM speed or local history unavailable. Check access and retry.' }
 
 # power plan - accept Ultimate Performance / High Performance (managed by UCC LockMaxPerformancePowerPlan) without fighting it
+if (-not $RamOnly) {
 $ultimate = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
 $high = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 $saver = 'a1841308-3541-4fab-bc81-f71556f20b4a'
@@ -65,13 +149,25 @@ $epp = Get-PlanValue '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-
 if ($park -eq 100 -and $boost -eq 2 -and $epp -eq 25) { $ok += 'power plan tuned (no core parking, aggressive boost, EPP 25)' }
 else { $warn += "power plan values changed: core parking min $park % (want 100), boost mode $boost (want 2), EPP $epp (want 25)" }
 }
+}
 
 $line = '{0}  OK: {1}{2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), ($ok -join '; '), $(if ($fixed) { ' | FIXED: ' + ($fixed -join '; ') }), $(if ($warn) { ' | WARN: ' + (($warn | ForEach-Object { ($_ -split "`n")[0] }) -join '; ') })
+if ($RamOnly) { $line; return }
 Add-Content -LiteralPath $log -Value $line -Encoding UTF8
 $line
-if ($warn -and -not $Quiet) {
-    $stateFile = Join-Path $logDir 'tuning-check.popup.txt'
-    $key = (Get-Date).ToString('yyyy-MM-dd') + ' ' + (($warn | ForEach-Object { ($_ -split "`n")[0] }) -join ' | ')
-    $last = ''; if (Test-Path -LiteralPath $stateFile) { $last = (Get-Content -LiteralPath $stateFile -Raw).Trim() }
-    if ($last -ne $key) { Set-Content -LiteralPath $stateFile -Value $key -Encoding UTF8; [void](New-Object -ComObject WScript.Shell).Popup(($warn -join "`n`n"), 0, 'Tuning check (GameTools)', 48) }
+$stateFile = Join-Path $logDir 'tuning-check.popup.txt'
+if (-not $warn) {
+    if (Test-Path -LiteralPath $stateFile) { Remove-Item -LiteralPath $stateFile -ErrorAction SilentlyContinue }
+} elseif ($ShowWarnings -and -not $Quiet) {
+    $key = ($warn | ForEach-Object { ($_ -split "`n")[0] } | Sort-Object -Unique) -join ' | '
+    $last = ''
+    if (Test-Path -LiteralPath $stateFile) { $last = "$(Get-Content -LiteralPath $stateFile -Raw -ErrorAction SilentlyContinue)".Trim() }
+    if ($last -ne $key) {
+        try {
+            [void](New-Object -ComObject WScript.Shell).Popup(($warn -join "`n`n"), 8, 'Tuning check (GameTools)', 48)
+            Set-Content -LiteralPath $stateFile -Value $key -Encoding UTF8
+        } catch { }
+    }
 }
+if ($gpuFailed) { exit 1 }
+exit 0

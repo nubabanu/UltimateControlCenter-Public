@@ -3815,7 +3815,7 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
     // =========================================================================
     public event Action<string>? UnifiedUpdateCompleted;
 
-    public async Task<object> RunUnifiedUpdateAllAsync(bool wakeStoreClients = true)
+    public async Task<object> RunUnifiedUpdateAllAsync(bool wakeStoreClients = false)
     {
         var actions = new List<string>();
 
@@ -3848,13 +3848,9 @@ public sealed partial class UniversalGameUpdaterService : IDisposable
             if (epic.Count == 0) actions.Add("Epic · no matching results. Check the launcher.");
             else
             {
-                if (wakeStoreClients)
-                    foreach (var row in epic)
-                    {
-                        var reply = JsonSerializer.SerializeToNode(_hydraParity.EnqueueLegendaryUpdate(row.AppName, row.Title));
-                        if (reply?["ok"]?.GetValue<bool>() == true) epicQueued++;
-                    }
-                actions.Add($"Epic · {epic.Count} offers · {epicQueued} queue requests accepted");
+                // Opening a launcher is separate from permission to write every game directory.
+                // Keep individual Epic requests on the explicit per-title path.
+                actions.Add($"Epic · {epic.Count} offers to review · no updates queued by this scan");
             }
         }
         catch { unavailable.Add("Epic"); }

@@ -224,7 +224,7 @@ public sealed class AiAssistantService : IDisposable
         ("manage_dedicated_server", "Multiplayer", true, "Starts or stops a self-hosted DRM-Free or local Dedicated Game Server (e.g. Factorio, Barotrauma, BeamNG/BeamMP, UT2004, Blobby Volley 2, Assetto Corsa, Counter-Strike: Source) and broadcasts the live join banner to Friends & Party.", "{\"action\":\"start|stop\",\"game\":\"Factorio\",\"port\":0,\"password\":\"\"}"),
         ("join_friend_game_lobby", "Multiplayer", true, "Joins the active Multiplayer Game Server or Direct-IP Lobby currently hosted in your Friends & Party Room.", "{}"),
         ("claim_official_free_dlcs", "Games", true, "Scans owned games (or a specific game title) for 100% official Free Steam/GOG DLCs and requests eligible free add-ons from Steam. Installation requires separate verification.", "{\"title\":\"\"}"),
-        ("update_all_games", "Games", true, "Runs the unified Multi-Launcher + Headless Epic Legendary + RenoDX HDR Shaders + DRM-Free & GOG upstream update runner.", "{}"),
+        ("update_all_games", "Games", true, "Check available store, standalone and HDR updates for review. Installation requires a separate per-title action.", "{}"),
         ("launch_media", "Library", true, "Launches an installed local game, opens a movie in SmartCinema, plays the next TV episode, or plays a local music track/album (requires Accept & Run).", "{\"domain\":\"game|film|tv|music\",\"title\":\"...\",\"startFromZero\":false}"),
         ("install_game", "Games", true, "Triggers 1-click store/Playnite installer for an owned uninstalled game (Steam/Playnite/GOG/Epic/Ubisoft).", "{\"title\":\"...\"}"),
         ("update_media_state", "Library", true, "Updates a movie, game, or TV show's status (in_progress/finished/unstarted), Watchlist flag, or Couple rating (love/like/dislike).", "{\"domain\":\"film|game|tv\",\"title\":\"...\",\"status\":\"in_progress|finished|unstarted\",\"watchlist\":false,\"rating\":\"\"}"),
@@ -6356,7 +6356,7 @@ public sealed class AiAssistantService : IDisposable
                     string mode = Str("mode", "Quiet");
                     if (mode is not ("Tuned" or "Quiet" or "Stock")) return (false, $"Invalid GPU mode: {mode}", null);
                     var r = await _hwTv.SetGpuProfileAsync(mode);
-                    return (r.Ok, r.Ok ? $"GPU profile switched to {mode}." : r.Combined, null);
+                    return (r.Ok, r.Combined, null);
                 }
                 case "switch_display":
                 {
@@ -6467,7 +6467,7 @@ public sealed class AiAssistantService : IDisposable
                 case "update_all_games":
                 {
                     if (_gameUpdater == null) return (false, "Game Updater service is unavailable.", null);
-                    var upObj = await _gameUpdater.RunUnifiedUpdateAllAsync(true);
+                    var upObj = await _gameUpdater.RunUnifiedUpdateAllAsync(wakeStoreClients: false);
                     using var ud = JsonDocument.Parse(JsonSerializer.Serialize(upObj, CamelOpts));
                     bool ok = !ud.RootElement.TryGetProperty("ok", out var o) || o.GetBoolean();
                     return (ok, GetStr(ud.RootElement, "message"), "tab-games");

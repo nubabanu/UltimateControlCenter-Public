@@ -7,7 +7,7 @@ namespace UltimateControlCenter.Services;
 
 public sealed record ExperienceRequest(string Kind,string Id="",string Action="inspect",string Goal="auto",
     string Scope="title",string Revision="",AvProfile? Profile=null,int Seconds=15,int Wait=0,int MinFps=0,
-    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85);
+    int MaxDrops=0,int MaxSyncMs=80,string Label="A",int Threshold=35,string? MatchFile=null,string SessionId="",double VolumePct=85,bool Confirmed=false,string KitId="",int? MemoryTargetMt=null);
 
 public sealed record ExperienceTitle(string Id,string Title,string File,JsonObject? Game=null);
 
@@ -19,10 +19,11 @@ public sealed partial class CinemaAndSystemService
     internal static AvProfile Recommend(string kind,string goal,AvProfile p,HardwareTierProfile hw,AvScreen screen,
         bool competitive,bool legacy,bool battery)
     {
+        if(kind!="game" && goal is "night" or "voice")return p with {Dynamics=goal};
         if(kind!="game")
             return p with {Picture="auto",Presentation="auto",Peak=0,Scaling="auto",Banding=goal=="clean"?"yes":"no",
                 InputCurve="auto",InputRange="auto",InputMatrix="auto",InputPrimaries="auto",
-                Contrast=0,Gamma=0,Saturation=0,Layout="auto-safe",Route="",Dynamics=goal is "night" or "voice"?goal:"original"};
+                Contrast=0,Gamma=0,Saturation=0,Layout="auto-safe",Route="",Dynamics="original"};
         // Resolve automatic settings at launch. A saved goal must survive switching
         // displays, moving between battery and AC, and adding a different game.
         bool budget=hw.VramGb is >0 and <6 || !hw.IsDiscreteGpu;
@@ -115,11 +116,11 @@ public sealed partial class CinemaAndSystemService
         return proc.Ok?JsonNode.Parse(proc.StdOut)?["streams"]?.AsArray().FirstOrDefault():null;
     }
     private IEnumerable<ExperienceTitle> Library(string kind,GamesCoopAndOverlaysService games,TvSeriesService series,
-        CollectionsAndMusicDlService music,MusicAndQobuzService ost)
+        CollectionsAndMusicDlService music,MusicAndQobuzService ost,bool passive=false)
     {
         if(kind=="game")
         {
-            foreach(var x in games.GetAllGames())
+            foreach(var x in passive?games.BenchmarkSnapshot():games.GetAllGames())
                 if(x["isInstalled"]?.GetValue<bool>()==true && x["exe"]?.ToString() is {Length:>0} file)
                     yield return new(x["id"]?.ToString()??"",x["name"]?.ToString()??"",file,x);
         }
@@ -142,15 +143,82 @@ public sealed partial class CinemaAndSystemService
         }
     }
 
+    internal static async Task<object> LiveResourcesAsync(GameMetricsOverlayService metrics,CancellationToken ct)
+    {
+        return await Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var player=await ReadPlayerActivityAsync(ActiveProcessSnapshotService.Shared.GetSnapshot(250));
+            ct.ThrowIfCancellationRequested();
+            var processes=LiveProcessAccounting.Read();
+            var gpu=LiveGpuAccounting.Read();
+            var s=metrics.SampleLivePanel();
+            long tick=Environment.TickCount64;
+            // Panel readings are independent of trial eligibility. Keep valid edge readings
+            // when a driver has no hotspot sensor and never timestamp fallback registry values.
+            var live=s.PanelReading(tick);
+            static double? Temperature(double? c)=>GameMetricsOverlayService.ValidThermalReading(c)?c:null;
+            bool sensors=s.HwInfoConnected && !s.HwInfoSm2Expired && s.HwInfoSource=="sm2_shared_memory" && s.HwInfoReadAtTick>0 && tick-s.HwInfoReadAtTick is >=0 and <=5000;
+            bool frames=s.IsGameActive && s.MeasurementTick>0 && tick-s.MeasurementTick is >=0 and <=3000;
+            return new {ok=true,checkedUtc=DateTime.UtcNow,processes,gpu,player,telemetry=new
+            {
+                s.TelemetryBackend,s.GpuVendor,s.PrimaryGpuName,s.DisplayLabel,
+                GpuPowerSource=live?.GpuPowerW==null ? "" : live.AdlConnected ? "AMD ASIC" : "NVIDIA NVML",
+                s.RtssConnected,s.HwInfoConnected,s.HwInfoSource,s.HwInfoSm2Expired,s.AdlConnected,s.NvmlConnected,
+                native=live==null?null:new {GpuTemp=Temperature(live.GpuEdgeTemp),GpuHotSpot=Temperature(live.GpuHotSpotTemp),
+                    GpuMemTemp=Temperature(live.GpuMemTemp),live.GpuFanRpm,live.GpuFanPct,GpuPower=live.GpuPowerW,
+                    GpuUtil=live.GpuUtilPct,live.GpuVoltageMv,GpuClock=live.GpuCoreMhz,GpuMemClockMhz=live.GpuMemMhz,
+                    live.PcieGen,live.PcieLanes,live.VramTotalGb,live.VramUsedGb},
+                board=sensors?new {s.CpuTemp,s.CpuPpt,s.CpuFan1,s.CpuPump,s.CpuVcore,s.Rail12V,s.CpuVrmTemp,s.RamTemp,
+                    s.PptLimitPct,s.ThermalLimitPct,s.TdcLimitPct,s.EdcLimitPct,s.WheaErrors}:null,
+                game=frames?new
+                {
+                    LiveFps=s.LiveFps>0?s.LiveFps:(double?)null,
+                    FrameMs=s.FrameMs>0?s.FrameMs:(double?)null,
+                    AvgFps=s.SessionFrames>0 && s.AvgFps>0?s.AvgFps:(double?)null,
+                    Low1Fps=s.SessionFrames>0 && s.Low1Fps>0?s.Low1Fps:(double?)null,
+                    Low01Fps=s.SessionFrames>0 && s.Low01Fps>0?s.Low01Fps:(double?)null,
+                    P99Ms=s.SessionFrames>0 && s.P99Ms>0?s.P99Ms:(double?)null,
+                    Stutters=s.SessionFrames>0?s.Stutters:(int?)null,
+                    s.FrameSource
+                }:null
+            }};
+        },ct);
+    }
+
     public async Task<object> ExperienceAsync(ExperienceRequest r,GamesCoopAndOverlaysService games,HardwareAndTvService hw,
         TvSeriesService series,CollectionsAndMusicDlService music,MusicAndQobuzService ost,GameMetricsOverlayService metrics,
-        InputTuningService input,UniversalGameUpdaterService updates,DlcAndIntegrityService dlc,CancellationToken ct)
+        InputTuningService input,UniversalGameUpdaterService updates,DlcAndIntegrityService dlc,CancellationToken ct,PerformanceDriversService? perf=null)
     {
         static object Error(string message)=>new {ok=false,message};
         if(r.Kind is not ("game" or "film" or "music" or "tv") || r.Scope is not ("library" or "title" or "output")
             || r.Goal is not ("auto" or "balanced" or "detail" or "latency" or "quiet" or "night" or "voice" or "clean")
-            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident"))
+            || r.Action is not ("catalog" or "prepare" or "inspect" or "save" or "undo" or "reset" or "capture" or "play" or "stop" or "update" or "tools" or "sample" or "flicker" or "companions" or "integration-scan" or "addons" or "check-files" or "align" or "review-incident" or "benchmark-dashboard" or "benchmark-label" or "benchmark-review" or "benchmark-start" or "tuning-health" or "memory-target" or "firmware-evidence"))
             return Error("Unknown choice.");
+        if (r.Action=="firmware-evidence")
+        {
+            if(r.Kind!="game")return Error("Choose Games.");
+            return await Task.Run(()=>new {ok=true,evidence=FirmwareEvidence.Read()},ct);
+        }
+        if(r.Action is "tuning-health" or "memory-target")
+        {
+            if(r.Kind!="game")return Error("Choose Games.");
+            if(r.Action=="memory-target" && (!r.Confirmed || string.IsNullOrWhiteSpace(r.KitId) || PcProfileManager.LocalOnly))
+                return Error("Confirm the comparison target on this PC first.");
+            return await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var memory = r.Action=="memory-target" ? TuningHealth.SetTarget(r.KitId,r.MemoryTargetMt) : TuningHealth.Read();
+                if (r.Action=="memory-target" && memory.Ok) perf?.InvalidateOverviewCache();
+                var live = metrics.GetLiveSnapshot();
+                bool fresh = live.SampledAtTick>0 && Environment.TickCount64-live.SampledAtTick is >=0 and <=2500;
+                var tuning = GpuTuningReadback.Read();
+                return new {ok=memory.Ok,message=memory.Message,memory,requested=hw.GetCurrentGpuProfile(),tuning,
+                    blocked=HardwareAndTvService.TuningBlock(memory,live,Environment.TickCount64),
+                    sampledUtc=DateTimeOffset.UtcNow, fresh, sensors=fresh ? new {live.GpuTemp,live.GpuHotSpot,live.GpuMemTemp,
+                        live.GpuFanRpm,live.GpuFanPct,live.GpuPower,live.GpuPowerSource,live.GpuUtil,live.GpuVoltageMv,live.TelemetryBackend} : null};
+            },ct);
+        }
         if(r.Action=="prepare" && r.Kind!="music")return Error("Choose a local music track.");
         if(r.Kind=="music" && r.Action=="inspect" && r.Id=="")
             return new {ok=true,trackPid=_currentMusic?.Launch.Pid??0,session=_currentMusic?.Snapshot()};
@@ -161,7 +229,9 @@ public sealed partial class CinemaAndSystemService
             if (_currentMusic?.Launch.Key!=r.Id)return Error("This title is no longer playing.");
             return await MusicControlAsync(new("stop",r.SessionId));
         }
-        var library=Library(r.Kind,games,series,music,ost).Where(x=>!string.IsNullOrEmpty(x.Id)).DistinctBy(x=>x.Id);
+        var library=Library(r.Kind,games,series,music,ost,r.Action is "benchmark-dashboard" or "benchmark-review").Where(x=>!string.IsNullOrEmpty(x.Id)).DistinctBy(x=>x.Id);
+        if(r.Action.StartsWith("benchmark-",StringComparison.Ordinal) && r.Kind!="game")return Error("Choose Games.");
+        if(r.Action=="benchmark-dashboard")return BenchmarkDashboard(library,metrics,ct);
         if(r.Action=="check-files")
         {
             if(r.Kind=="game")return Error("Use DLC & integrity for games.");
@@ -242,6 +312,8 @@ public sealed partial class CinemaAndSystemService
         string displayHealth=HardwareAndTvService.DisplayHealth(screen.Hz,drivers);
         bool fault=displayHealth!="ready";
         var incident=game==null?null:GameIncident.For(file);
+        if(r.Action is "benchmark-label" or "benchmark-review" or "benchmark-start")
+            return BenchmarkAction(r,title,library,metrics,!fault && !screen.Simulated,incident!=null,games,ct);
         if(r.Action=="review-incident")
         {
             if(incident==null || !GameSessionOptimizer.DisplayEligible(screen,true) || MatchingProcesses(file).Count!=0 ||

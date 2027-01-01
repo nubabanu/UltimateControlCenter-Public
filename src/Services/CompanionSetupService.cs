@@ -622,7 +622,7 @@ write-filename-in-watch-later-config=yes
                     FindInUninstallRegistry(@"(?i)^LGTV Companion", "LGTV Companion.exe"))),
 
             new("llamacpp", "llama.cpp Vulkan (Local AI)", "AI & Smart Hub",
-                "Local GPU AI runtime (Vulkan for AMD/Intel/NVIDIA) powering the AI Assistant & Fix Summarizer — 0 MB idle VRAM",
+                "Local model runtime for the AI Assistant and Fix Summarizer. GPU use depends on the selected backend.",
                 null, "github_zip", "ggml-org/llama.cpp", @"(?i)bin-win-vulkan-x64\.zip$", null, @"LocalAI\llama-vulkan",
                 "https://github.com/ggml-org/llama.cpp/releases", true,
                 () => FirstFile(
@@ -633,7 +633,7 @@ write-filename-in-watch-later-config=yes
                     Path.Combine(docs, @"LocalAI\llama-cuda\llama-server.exe"))),
 
             new("lemonade_server", "AMD Lemonade Server (High-Speed Local AI)", "AI & Smart Hub",
-                "AMD Lemonade OpenAI-compatible server with multi-slot parallel serving & 98.7% KV-cache reuse for Radeon/Ryzen AI (auto-falls back to llama.cpp)",
+                "Local inference server for compatible hardware. Confirm the selected backend and model in AI Assistant.",
                 null, "direct_installer", "lemonade-sdk/lemonade", @"(?i)lemonade.*server.*installer.*\.exe$", null, @"LocalAI\lemonade",
                 "https://lemonade-server.ai/", false,
                 () => FirstFile(
@@ -1033,21 +1033,21 @@ write-filename-in-watch-later-config=yes
                 bool hasConf = File.Exists(Path.Combine(mpvDir, "mpv.conf"));
                 bool hasFsrcnnx = File.Exists(Path.Combine(mpvDir, "shaders", "FSRCNNX_x2_16-0-4-1.glsl"));
                 return (hasConf && hasFsrcnnx)
-                    ? (true, "4K HDR Shaders Active ✓", "")
-                    : (false, "Needs 4K HDR Auto-Config", "mpv");
+                    ? (true, "Config and shader found · playback untested", "")
+                    : (false, "Optional shader setup unavailable", "mpv");
             }
             case "qbittorrent":
             {
                 var (webUi, noSeed) = DownloadsTrackerService.ReadQbitIniFlags();
                 return (webUi && noSeed)
-                    ? (true, "WebUI + Zero-Seed ✓", "")
+                    ? (true, "WebUI and share limits configured · connection untested", "")
                     : (false, "Needs WebUI + No-Seed", "qbittorrent");
             }
             case "rtss":
             {
                 bool running = ActiveProcessSnapshotService.IsProcessRunning("RTSS");
                 return running
-                    ? (true, "Running in Tray ✓", "")
+                    ? (true, "RTSS process detected · frame source checked separately", "")
                     : (false, "Not Running (Click Start)", "rtss");
             }
             case "eqapo":
@@ -1066,8 +1066,7 @@ write-filename-in-watch-later-config=yes
                     {
                         if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
                         if (ni.GetIPProperties().UnicastAddresses.Any(u =>
-                            u.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                            && u.Address.ToString().StartsWith("100.")))
+                            IsTailscaleAddress(ni.Name, ni.Description, u.Address)))
                         {
                             meshUp = true;
                             break;
@@ -1076,8 +1075,8 @@ write-filename-in-watch-later-config=yes
                 }
                 catch { }
                 return meshUp
-                    ? (true, "Mesh Connected ✓", "")
-                    : (false, "Sign In to Connect Friends", "tailscale");
+                    ? (true, "Tailscale interface up · peer access untested", "")
+                    : (false, "Check the Tailscale interface", "tailscale");
             }
             case "ludusavi":
             {
@@ -1089,21 +1088,20 @@ write-filename-in-watch-later-config=yes
                     try
                     {
                         string raw = File.ReadAllText(cfg);
-                        string normVault = canonicalVault.Replace("\\", "/");
-                        linked = raw.Contains(normVault, StringComparison.OrdinalIgnoreCase);
+                        linked = MatchesSaveVault(raw, canonicalVault);
                     }
-                    catch { }
+                    catch { linked = false; }
                 }
                 return linked
-                    ? (true, "Save Vault Linked ✓", "")
+                    ? (true, "Backup and restore paths match · restore untested", "")
                     : (false, "Link Save Vault", "ludusavi");
             }
             case "lemonade_server":
             {
                 var (alive, port) = ProbeLemonadeLoopbackPortFast();
                 return alive
-                    ? (true, $"Server Online (:{port}) ✓", "")
-                    : (true, "On-Demand Ready ✓", "");
+                    ? (true, $"Local port {port} listening · model untested", "")
+                    : (true, "Installed on demand · model untested", "");
             }
             case "whisper_cpp":
             {
@@ -1112,11 +1110,11 @@ write-filename-in-watch-later-config=yes
                               || File.Exists(Path.Combine(whisperRoot, @"Release\whisper-server.exe"))
                               || File.Exists(Path.Combine(whisperRoot, @"bin\whisper-server.exe"));
                 return hasServer
-                    ? (true, "Warm Daemon + CLI Ready ✓", "")
-                    : (true, "CLI Ready ✓", "");
+                    ? (true, "Server binary found · voice untested", "")
+                    : (true, "CLI found · voice untested", "");
             }
             default:
-                return (true, "Ready ✓", "");
+                return (true, "Installed", "");
         }
     }
 
@@ -1270,7 +1268,7 @@ write-filename-in-watch-later-config=yes
             case "rtss":
             {
                 if (ActiveProcessSnapshotService.IsProcessRunning("RTSS"))
-                    return new { ok = true, message = "RTSS is already running in tray and feeding live FPS!" };
+                    return new { ok = true, message = "RTSS is running. Check the frame source while a supported game is active." };
                 return LaunchCompanion("rtss");
             }
 
@@ -1303,7 +1301,7 @@ write-filename-in-watch-later-config=yes
                 else
                 {
                     string existingYaml = await File.ReadAllTextAsync(cfgPath);
-                    if (!existingYaml.Replace('\\', '/').Contains(safePath, StringComparison.OrdinalIgnoreCase))
+                    if (!MatchesSaveVault(existingYaml, safePath))
                         return new { ok = false, configPath = cfgPath, message = $"Existing Ludusavi settings kept. Check backup and restore paths in {cfgPath}." };
                 }
                 return new { ok = true, vaultPath = vaultDir, configPath = cfgPath, message = $"Linked canonical Ludusavi Save Vault at {vaultDir}!" };
@@ -1682,7 +1680,6 @@ write-filename-in-watch-later-config=yes
         if (p.PortableUsbMode || PcProfileManager.PortableIsolatedMode)
         {
             string portDir = Path.Combine(p.ResolveSystemStateDir(), "ludusavi-portable");
-            Directory.CreateDirectory(portDir);
             return Path.Combine(portDir, "config.yaml");
         }
         string appDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ludusavi");
@@ -2480,7 +2477,7 @@ if __name__ == '__main__':
             {
                 id = "fps_overlay", category = "Hardware & Overlay", title = "In-Game FPS, 1% Low & Stutter Analyzer (RTSS)",
                 status = "ready",
-                summary = "RivaTuner Statistics Server is running — live FPS, 1% Low, 0.1% Low & frame-time graph ready (Ctrl+Alt+O).",
+                summary = "RTSS detected. Check the active frame source in Live monitor while a supported game is running.",
                 whatDoesntWork = "", why = "", steps = Array.Empty<string>(),
                 fixAction = "", fixLabel = "", tab = "tab-perf"
             });
@@ -2555,7 +2552,7 @@ if __name__ == '__main__':
             {
                 id = "cinema_player", category = "Cinema & Media", title = "SmartCinema Neural 4K HDR Player (mpv)",
                 status = "ready",
-                summary = "mpv Player installed — 10-bit HDR passthrough, FSRCNNX Neural 4K upscaling & auto-resume active.",
+                summary = "mpv is installed. Confirm HDR output, upscaling and resume behavior during playback.",
                 whatDoesntWork = "", why = "", steps = Array.Empty<string>(),
                 fixAction = "", fixLabel = "", tab = "tab-cinema"
             });
@@ -2701,7 +2698,7 @@ if __name__ == '__main__':
             {
                 id = "qbittorrent", category = "Downloads", title = "qBittorrent Live Queue & Zero-Seed Auto-Remove",
                 status = "ready",
-                summary = "Installed with localhost WebUI (:8080) + GlobalMaxRatio=0 No-Seed protection active.",
+                summary = "WebUI and share limits found in settings. Check the live connection in Downloads.",
                 whatDoesntWork = "", why = "", steps = Array.Empty<string>(),
                 fixAction = "", fixLabel = "", tab = "tab-downloads"
             });

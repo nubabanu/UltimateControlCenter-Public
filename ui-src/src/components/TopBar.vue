@@ -315,7 +315,7 @@ async function undoLastSwitch() {
 
 async function panicDeskSolo() {
   const desk = store.dash?.profile?.deskDisplayLabel || 'Desk Display';
-  notify(`Returning to ${desk} + Solo Primary Headset + Tuned GPU...`);
+  notify(`Returning to ${desk} + Solo Primary Headset...`);
   const r = await api('/api/undo/desk-solo', {});
   notify(r.message, !r.ok);
   refreshAll();
@@ -518,7 +518,7 @@ function onTopbarPointerDown(e) {
           @click="navigateToFeature({ tab: 'tab-perf', subTab: 'overlays' })"
           title="Unified Overlays &amp; Capture — GPU Game Recording (Ctrl+Alt+R), Clip Replay (Ctrl+Alt+B) &amp; Pinned In-Game Notes/Timer (Ctrl+Alt+N)"
         >Rec &amp; Notes</button>
-        <button v-if="isTopActionVisible('desk')" class="btn btn-sm btn-cyan" @click="panicDeskSolo" :title="`1-Click Back to Desk Solo (${store.dash?.profile?.deskDisplayLabel || 'Desk Display'} + Solo Headset + Tuned GPU)`">Desk</button>
+        <button v-if="isTopActionVisible('desk')" class="btn btn-sm btn-cyan" @click="panicDeskSolo" :title="`1-Click Back to Desk Solo (${store.dash?.profile?.deskDisplayLabel || 'Desk Display'} + Solo Headset, GPU settings preserved)`">Desk</button>
         <button v-if="isTopActionVisible('tv')" class="btn btn-sm btn-gold" @click="store.tvMode = !store.tvMode" :title="`Launch 10-Foot Controller Big-Picture Mode for ${store.dash?.profile?.tvDisplayLabel || 'TV Display'}`">TV</button>
         <button v-if="isTopActionVisible('display')" class="btn btn-sm btn-cyan" @click="sysToggle('switchDisplay', { mode: 'Toggle' })" :title="`Switch ${store.dash?.profile?.deskDisplayLabel || 'Desk Display'} <-> ${store.dash?.profile?.tvDisplayLabel || 'TV Display'} (Ctrl+Alt+T)`">Display</button>
       </template>

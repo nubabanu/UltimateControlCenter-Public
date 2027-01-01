@@ -1,83 +1,66 @@
 ﻿<#
 .SYNOPSIS
-    1-Click Post-BIOS Verification & GPU OC Auto-Restore for ASRock B650 Pro RS + 7600X + RX 6950 XT.
+    Inspect the firmware and hardware Windows reports after a restart.
+    This check does not change settings, select profiles or schedule a test.
 #>
 param([switch]$NoPause)
-$ErrorActionPreference = 'Continue'
-$gt = (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "GameTools")
+$ErrorActionPreference = 'Stop'
+$failed = $false
 
-Write-Host '======================================================================' -ForegroundColor Cyan
-Write-Host '  POST-BIOS HARDWARE, REBAR, RAM, iGPU UMA & RX 6950 XT OC VERIFIER' -ForegroundColor Cyan
-Write-Host '======================================================================' -ForegroundColor Cyan
-
-# 1. Check GPUs & iGPU UMA Size
-$gpus = @(Get-CimInstance Win32_VideoController)
-$dgpu = $gpus | Where-Object { $_.PNPDeviceID -match 'DEV_73A5' -or $_.Name -match '6950' } | Select-Object -First 1
-$igpu = $gpus | Where-Object { $_.PNPDeviceID -match 'DEV_164E' -or $_.Name -match 'AMD Radeon\(TM\) Graphics' } | Select-Object -First 1
-
-if ($dgpu -and $dgpu.Status -eq 'OK') {
-    Write-Host "[OK] GPU Detected       : $($dgpu.Name) (Driver $($dgpu.DriverVersion))" -ForegroundColor Green
-} else {
-    Write-Host '[!!] RX 6950 XT MISSING : Still not detected on PCIe bus! Check PCIe Gen4, PEG, power drain & slot seating.' -ForegroundColor Red
-}
-
-if ($igpu) {
-    $umaMB = [math]::Round(([double]$igpu.AdapterRAM) / 1MB, 0)
-    $col = if ($umaMB -ge 1900) { 'Green' } else { 'Yellow' }
-    $tag = if ($umaMB -ge 1900) { '[OK]' } else { '[WARN]' }
-    Write-Host "$tag 7600X iGPU (LSFG)  : Active, Dedicated UMA = $umaMB MB (Target: 2048 MB)" -ForegroundColor $col
-} else {
-    Write-Host '[WARN] 7600X iGPU       : Disabled! Enable iGPU (2G UMA) so Lossless Scaling can offload Frame Gen.' -ForegroundColor Yellow
-}
-
-# 2. Check RAM Speed & Voltage
-$dimms = @(Get-CimInstance Win32_PhysicalMemory)
-if ($dimms.Count -gt 0) {
-    $spd = $dimms[0].ConfiguredClockSpeed
-    $v   = $dimms[0].ConfiguredVoltage
-    $totalGB = [math]::Round((($dimms | Measure-Object Capacity -Sum).Sum) / 1GB, 0)
-    if ($spd -ge 5600) {
-        Write-Host "[OK] DDR5 Memory        : ${totalGB} GB @ ${spd} MT/s (${v} mV)" -ForegroundColor Green
-    } else {
-        Write-Host "[WARN] DDR5 Memory      : ${totalGB} GB @ ${spd} MT/s (Still at JEDEC! Enable XMP/EXPO 5600 in OC Tweaker)" -ForegroundColor Yellow
+function Read-UccInventory {
+    param([string]$ClassName, [string[]]$Fields, [scriptblock]$Describe)
+    try {
+        $items = @(Get-CimInstance -ClassName $ClassName -Property $Fields -OperationTimeoutSec 5 -ErrorAction Stop)
+        if (-not $items.Count) { throw 'No inventory rows were returned.' }
+        foreach ($row in $items) { & $Describe $row }
+    } catch {
+        $script:failed = $true
+        Write-Output "Unavailable - $ClassName"
     }
 }
 
-# 3. Check CPU Threads (confirm Gaming Mode trap didn't disable SMT!)
-$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-if ($cpu.NumberOfLogicalProcessors -eq 12) {
-    Write-Host "[OK] Ryzen 5 7600X      : $($cpu.NumberOfCores) Cores / $($cpu.NumberOfLogicalProcessors) Threads (SMT Active)" -ForegroundColor Green
-} else {
-    Write-Host "[!!] Ryzen 5 7600X      : Only $($cpu.NumberOfLogicalProcessors) Threads! Disable 'Gaming Mode' in OC Tweaker to restore 12 Threads!" -ForegroundColor Red
+function Format-UccReading {
+    param($Number,[string]$Unit)
+    if ($Number -gt 0 -and $Number -ne 65535) { return "$Number $Unit" }
+    return 'unknown'
 }
 
-# 4. Re-apply RX 6950 XT Validated Max OC + VRAM Fast Timing + Acoustic Fan Curve & Check PCIe Lanes
-if ($dgpu -and $dgpu.Status -eq 'OK') {
-    $restore = Join-Path $gt 'Restore-GpuTuning.ps1'
-    if (Test-Path -LiteralPath $restore) {
-        $resJson = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $restore
-        try {
-            $res = $resJson | ConvertFrom-Json
-            if ($res.ok) {
-                Write-Host "[OK] RX 6950 XT Tuning  : $($res.profile) OC + VRAM Fast Timing + Balanced Zero-RPM Curve Active ($($res.message))" -ForegroundColor Green
-            } else {
-                Write-Host "[WARN] RX 6950 XT Tuning: $($res.message)" -ForegroundColor Yellow
-            }
-        } catch {
-            Write-Host "[INFO] RX 6950 XT Tuning: $resJson"
-        }
+Write-Output 'UCC hardware inventory after restart - read only'
+Read-UccInventory Win32_BaseBoard Manufacturer,Product,Version {
+    param($b)
+    "Board - $($b.Manufacturer) $($b.Product) $($b.Version)"
+}
+Read-UccInventory Win32_BIOS Manufacturer,SMBIOSBIOSVersion,ReleaseDate {
+    param($b)
+    $date = if ($b.ReleaseDate) { ([datetime]$b.ReleaseDate).ToString('yyyy-MM-dd') } else { 'unknown date' }
+    "Firmware - $($b.Manufacturer) $($b.SMBIOSBIOSVersion) - $date"
+}
+Read-UccInventory Win32_Processor Name,NumberOfCores,NumberOfLogicalProcessors {
+    param($cpu)
+    "CPU - $($cpu.Name) - $($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) logical processors"
+}
+Read-UccInventory Win32_PhysicalMemory BankLabel,DeviceLocator,PartNumber,Capacity,ConfiguredClockSpeed,ConfiguredVoltage {
+    param($m)
+    $size = Format-UccReading ([math]::Round([double]$m.Capacity / 1GB,2)) 'GiB'
+    $rate = Format-UccReading $m.ConfiguredClockSpeed 'MT/s'
+    $voltage = Format-UccReading $m.ConfiguredVoltage 'mV'
+    "RAM - $($m.BankLabel) $($m.DeviceLocator) - $($m.PartNumber) - $size, $rate, $voltage"
+}
+Read-UccInventory Win32_VideoController Name,DriverVersion,ConfigManagerErrorCode,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate {
+    param($g)
+    $code = if ($null -eq $g.ConfigManagerErrorCode) { 'unknown' } else { $g.ConfigManagerErrorCode }
+    "GPU - $($g.Name) - driver $($g.DriverVersion) - device code $code"
+    if ($code -ne 0) { $script:failed = $true }
+    if ($g.CurrentHorizontalResolution -and $g.CurrentVerticalResolution) {
+        $rate = Format-UccReading $g.CurrentRefreshRate 'Hz'
+        "Output - $($g.CurrentHorizontalResolution) x $($g.CurrentVerticalResolution), $rate"
     }
 }
-
-# 5. Check Active Display Resolution & Refresh Rate
-foreach ($vc in $gpus) {
-    if ($vc.CurrentHorizontalResolution) {
-        Write-Host "[INFO] Active Display   : $($vc.CurrentHorizontalResolution)x$($vc.CurrentVerticalResolution) @ $($vc.CurrentRefreshRate) Hz (via $($vc.Name))" -ForegroundColor Cyan
-    }
-}
-
-Write-Host '======================================================================' -ForegroundColor Cyan
-if (-not $NoPause) {
-    Write-Host 'Press Enter to close...'
+Write-Output 'Windows inventory alone cannot verify a memory profile, stability, CPU boost policy, or chassis fan settings.'
+Write-Output 'Open Performance & Benchmarks > Live monitor for measurements and memory checks.'
+if (-not $NoPause -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    Write-Host 'Press Enter to close.'
     [void][Console]::ReadLine()
 }
+if ($failed) { exit 1 }
+exit 0

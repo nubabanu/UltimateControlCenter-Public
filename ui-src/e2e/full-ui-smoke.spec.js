@@ -388,6 +388,38 @@ test('Full Trilingual (TR & DE) localization covers Customization & Portability 
   await expect(page.locator('main.main-content')).toContainText('Bloatware, Actively Harmful Apps & Long-Unused Program Uninstaller');
 });
 
+test('Hardware refresh preserves OCCT edits and Undo, and the firmware shortcut opens its panel', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+      onboarding: { wizardCompletedV9: true }, app: { uiMode: 'cockpit', uiLang: 'en' }
+    }));
+  });
+  await page.route('**/api/setup/hardware', route => route.fulfill({
+    json: { ok: true, checkedUtc: new Date().toISOString(), boards: [],
+      tools: [{ id: 'occt', name: 'OCCT', compatibility: 'general', files: [] }] }
+  }));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Performance & Benchmarks' }).first().click();
+  const tools=page.locator('main.main-content details.hc:visible').first();
+  const card=tools.locator('[data-hardware="occt"]');
+  await tools.locator(':scope > summary').click();
+  await card.locator('.hc-box:not(.files) summary').click();
+  const minutes=card.getByRole('spinbutton');
+  await minutes.fill('30');
+  await card.getByRole('button',{name:'Save observation'}).click();
+  await expect(card.locator('.manual')).toContainText('30 min');
+  await minutes.fill('45');
+  const refreshed=page.waitForResponse('**/api/setup/hardware');
+  await tools.getByRole('button',{name:'Check again'}).click();
+  await refreshed;
+  await expect(tools.getByRole('button',{name:'Check again'})).toBeEnabled();
+  await expect(minutes).toHaveValue('45');
+  await card.getByRole('button',{name:'Undo',exact:true}).click();
+  await expect(card.locator('.manual')).toHaveCount(0);
+  await card.getByRole('button',{name:'Firmware and RAM checks'}).click();
+  await expect(page.locator('main.main-content details.fw[open]')).toBeVisible();
+});
+
 test('System Health checks files and supports reversible safe startup and settings snapshots', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({

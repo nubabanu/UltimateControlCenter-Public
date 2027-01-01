@@ -4,7 +4,12 @@ import { store, api, notify, loadDashboard, navigateToFeature } from '../stores/
 import { setViewPref } from '../utils/viewPrefs';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import { askConfirm } from '../composables/useConfirm';
+import { uiLang as ramLanguage } from '../composables/useI18n';
 import BreezeIcon from './BreezeIcon.vue';
+import TuningHealthPanel from './TuningHealthPanel.vue';
+import FirmwareEvidence from './FirmwareEvidence.vue';
+import { focusRecorderIfRequested } from '../utils/hardwareCompanions';
+const tuningHealth=ref(null);
 
 const props = defineProps({
   viewMode: { type: String, default: 'all' } // 'performance' | 'drivers' | 'all'
@@ -79,6 +84,38 @@ const ovCfg = computed(() => ovStatus.value?.config || {
   enableAlerts: true, alertSound: false, autoLaunchHwInfo: true, pollMs: 500
 });
 const ovLive = computed(() => ovStatus.value?.live || {});
+const hudSections = [
+  ['showDesktop','Show on desktop'], ['showPacing','Frame pacing'], ['showCpu','CPU'],
+  ['showGpu','GPU'], ['showMemory','RAM and VRAM'], ['showProcesses','Top memory users']
+];
+const hudColors = [['accentColor','Accent','#3DAEE9'],['textColor','Text','#EEF2F6'],
+  ['panelColor','Panel','#070A10'],['warningColor','Warning','#FFB341']];
+const hudNumbers = [
+  ['marginPx','Edge gap (px)',0,160,18],['warningFps','Warn below (FPS)',1,1000,60],
+  ['graphCeilingMs','Graph ceiling (ms)',5,250,50],['cpuWarningC','CPU alert (°C)',60,95,90],
+  ['stutterCountWarning','Spike alert count',1,60,6]
+];
+const hudLayoutKey = computed(()=>ovLive.value.hudGameKey || '');
+const hudMode = computed(()=>ovStatus.value?.effectiveMode || ovCfg.value.mode);
+const hudRoute = computed(() => {
+  const cfg = ovCfg.value, live = ovLive.value;
+  if (!cfg.enabled || hudMode.value === 'Off' || (!live.isGameActive && cfg.showDesktop === false)) return 'HUD hidden';
+  return cfg.rtssMirror && live.isGameActive && live.rtssMirrored ? 'RTSS text sent' : 'Native HUD';
+});
+function saveGameHud(mode) {
+  const gameModes={...ovCfg.value.gameModes};
+  if(!hudLayoutKey.value)return;
+  if(mode)gameModes[hudLayoutKey.value]=mode;
+  else delete gameModes[hudLayoutKey.value];
+  return updateOverlayCfg({gameModes});
+}
+const hudFrame = n=>Number.isFinite(n) && n>0?n:'—';
+const hudRecorded = computed(()=>ovLive.value.isGameActive && ovLive.value.sessionFrames>0);
+const hudStatus = computed(()=>{
+  const s=ovLive.value;
+  if (!s.isGameActive && s.backgroundGame) return 'FPS paused while '+s.backgroundGame+' is in the background';
+  return s.captureState || (s.isGameActive?'Waiting for frame data':'No foreground game');
+});
 
 const sortedOvGames = computed(() => {
   const list = [...(ovStats.value?.games || [])];
@@ -90,10 +127,14 @@ const sortedOvGames = computed(() => {
   return list;
 });
 
+// Ignore an older response even when its edit has already finished.
+let overlayGeneration = 0;
 async function loadOverlayStatus() {
+  if (ovBusy.value) return;
+  const generation = ++overlayGeneration;
   try {
     const r = await api('/api/overlay/status');
-    if (r?.ok) ovStatus.value = r;
+    if (r?.ok && !ovBusy.value && generation === overlayGeneration) ovStatus.value = r;
   } catch {}
 }
 
@@ -109,6 +150,7 @@ function broadcastOverlay(r) {
 }
 
 async function toggleOverlayMain(forceVisible = null, mode = null) {
+  ++overlayGeneration;
   ovBusy.value = true;
   try {
     const body = {};
@@ -127,15 +169,22 @@ async function toggleOverlayMain(forceVisible = null, mode = null) {
   }
 }
 
-async function updateOverlayCfg(patch) {
+let overlaySave=Promise.resolve();
+function updateOverlayCfg(patch) {
+  overlaySave=overlaySave.then(()=>saveOverlayCfg(patch));
+  return overlaySave;
+}
+async function saveOverlayCfg(patch) {
+  ++overlayGeneration;
   ovBusy.value = true;
   try {
+    if(!ovStatus.value?.config)throw new Error('Refresh overlay status before editing.');
     const next = { ...ovCfg.value, ...patch };
     const r = await api('/api/overlay/config', next);
     if (r?.ok) {
       ovStatus.value = r;
       broadcastOverlay(r);
-    }
+    } else notify(r?.message || 'Overlay settings could not be updated.',true);
   } catch (err) {
     notify(`Overlay setting update failed: ${err?.message || err}`, true);
   } finally {
@@ -222,34 +271,41 @@ async function resolveRgbConflictInline(strategy) {
   }
 }
 
+const presetScope = 'Changes may include the active power plan and device sleep settings, Game Mode, capture, startup delay, pointer acceleration and display refresh. Undo covers the saved power plan selection and three Game Bar/capture values only.';
 async function optimizeAllPendingPillars() {
+  if (!await askConfirm({title:'Review pending settings',message:presetScope+' This also requests administrator changes for kernel, storage and network settings and can stop competing RGB services. Review each section first if unsure.'})) return;
   busyAction.value = 'optimize-all-pending';
   try {
+    const run = async (path, body) => {
+      const result = await api(path, body);
+      if (result?.ok !== true || result.partial || result.pending || result.dryRun)
+        throw new Error(result?.message || 'Action was not confirmed. Check the audit before retrying.');
+    };
     if (!optUserAudit.value?.allActive) {
-      await api('/api/perf/optimize', { action: 'applyOptimalPreset' });
+      await run('/api/perf/optimize', { action: 'applyOptimalPreset' });
     }
     if (!optAdminAudit.value?.allActive) {
-      await api('/api/perf/optimize', { action: 'applyWholePcHardwareAdmin' });
+      await run('/api/perf/optimize', { action: 'applyWholePcHardwareAdmin' });
     }
     if (rgbHasActiveConflict.value) {
       const stacks = radarData.value?.rgbConflict?.activeStacks || [];
       const hasRazer = stacks.some(s => String(s).toLowerCase().includes('razer'));
-      await api('/api/perf/bloat-radar/resolve-rgb', { strategy: hasRazer ? 'keep_razer' : 'keep_primary' });
+      await run('/api/perf/bloat-radar/resolve-rgb', { strategy: hasRazer ? 'keep_razer' : 'keep_primary' });
     }
-    notify('Verified & applied all pending Whole-PC, Kernel/NIC/NVMe, and RGB optimizations!');
-    await Promise.all([loadOverview(true), loadBloatRadar(), loadGameStats()]);
+    notify('Requests accepted. Check the refreshed audit for active and pending settings.');
   } catch (err) {
     notify(`Auto-optimize error: ${err?.message || err}`, true);
   } finally {
+    await Promise.allSettled([loadOverview(true), loadBloatRadar(), loadGameStats()]);
     busyAction.value = '';
   }
 }
 
 function ovTierBadge(tier) {
-  if (tier === 'Problematic') return 'badge-rose';
+  if (tier === 'Problematic' || tier === 'Check hardware') return 'badge-rose';
   if (tier === 'Minor Dips') return 'badge-amber';
-  if (tier === 'Ready (Post-Fix)') return 'badge-cyan';
-  return 'badge-emerald';
+  if (tier === 'Smooth') return 'badge-emerald';
+  return 'badge-cyan';
 }
 
 const CLOSABLE_STEALER_APPS = new Set([
@@ -435,7 +491,7 @@ function fixSafetyBadge(safety) {
 function fixHistoryBadge(st) {
   if (st === 'improved') return 'badge-emerald';
   if (st === 'regressed') return 'badge-rose';
-  if (st === 'pending_verify') return 'badge-amber';
+  if (st === 'pending_verify' || st === 'partial') return 'badge-amber';
   if (st === 'reverted') return 'badge-cyan';
   return 'badge-cyan';
 }
@@ -444,6 +500,7 @@ function fixHistoryLabel(st) {
   if (st === 'improved') return 'IMPROVED';
   if (st === 'regressed') return 'REGRESSED';
   if (st === 'pending_verify') return 'PENDING VERIFY';
+  if (st === 'partial') return 'PARTIAL';
   if (st === 'reverted') return 'REVERTED';
   if (st === 'neutral') return 'NEUTRAL';
   return 'APPLIED';
@@ -945,11 +1002,14 @@ async function toggleStartupItem(item, enable) {
   }
 }
 
+let overviewGeneration=0;
 async function loadOverview(force = false) {
+  const generation=++overviewGeneration;
   if (force) refreshing.value = true;
   else loading.value = true;
   try {
     const r = await api(`/api/perf/overview${force ? '?refresh=1' : ''}`);
+    if(generation!==overviewGeneration)return;
     if (r?.ok) {
       data.value = r;
       store.perfBadgeCount = (r.drivers?.problemCount || 0) + (r.drivers?.outdatedCount || 0);
@@ -957,14 +1017,18 @@ async function loadOverview(force = false) {
       notify(r?.message || 'Failed to scan drivers and performance state.', true);
     }
   } catch (err) {
-    notify(`Perf & Drivers scan error: ${err?.message || err}`, true);
+    if(generation===overviewGeneration)notify(`Perf & Drivers scan error: ${err?.message || err}`, true);
   } finally {
-    loading.value = false;
-    refreshing.value = false;
+    if(generation===overviewGeneration){
+      loading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
 async function runOpt(action, payload = {}, label = '') {
+  if (action === 'applyOptimalPreset' && !await askConfirm({title:'Review PC settings',message:presetScope})) return;
+  if (action === 'undoOptimizer' && !await askConfirm({title:'Review restore',message:'Restore the saved power plan selection and Game Bar/capture values. Other changes, including monitor refresh, pointer and advanced power settings, will stay in place.'})) return;
   busyAction.value = action;
   adminCmdNotice.value = '';
   try {
@@ -982,10 +1046,26 @@ async function runOpt(action, payload = {}, label = '') {
 }
 
 async function setGpuProfile(mode) {
+  if(busyAction.value)return;
+  if(mode!=='Stock'){
+    busyAction.value = 'gpu-'+mode;
+    try {
+      const current=await api('/api/experience',{kind:'game',action:'tuning-health'});
+      if(!current?.ok || current.blocked){
+        notify(current?.blocked || current?.message || 'PC readings unavailable.',true);
+        return;
+      }
+      tuningHealth.value=current;
+    } catch (err) {
+      notify(err?.message || 'PC readings unavailable.',true);
+      return;
+    } finally {busyAction.value='';}
+  }
+  if(!await askConfirm({title:'GPU preference · '+mode,message:'Current driver limits · '+(tuningHealth.value?.tuning?.profile||'unverified')+'\nReview the saved preset and save any custom settings in your GPU utility before applying. This can change clocks, cooling and power. Continue?'}))return;
   busyAction.value = `gpu-${mode}`;
   try {
     const r = await api('/api/gpu/profile', { mode });
-    notify(r?.message || `GPU profile set to ${mode}.`, !r?.ok);
+    notify(r?.message || (r?.ok?'GPU preference recorded. Check this PC to verify driver limits.':'GPU change failed.'), !r?.ok);
     await Promise.all([loadDashboard(true), loadOverview(true), loadOverlayStatus()]);
   } finally {
     busyAction.value = '';
@@ -1186,7 +1266,7 @@ function openExternal(url) {
 }
 
 const missingWingetOcCount = computed(() =>
-  (data.value?.ocTools || []).filter(t => !t.installed && t.wingetId).length
+  (data.value?.ocTools || []).filter(t => !t.installed && t.wingetId && !['occt','cpuz'].includes(t.id)).length
 );
 
 const availableCategories = computed(() => {
@@ -1229,18 +1309,23 @@ const activePlanKey = computed(() => {
 });
 
 const ramSpeedSummary = computed(() => {
-  const mods = data.value?.ram?.modules || [];
-  if (!mods.length) return { cfg: 'Unknown', sub: 'No DIMMs detected', badge: 'Auto' };
-  const cfgNum = Math.min(...mods.map(m => m.configuredMhz || m.ratedMhz || 0).filter(Boolean));
-  const spdNum = Math.max(...mods.map(m => m.ratedMhz || 0).filter(Boolean));
-  const cfg = cfgNum ? `${cfgNum} MT/s` : 'Auto';
-  if (data.value?.ram?.expoLikelyOff) {
-    return { cfg, sub: `${mods.length} DIMM(s) • Rated ${spdNum} MT/s (below rated)`, badge: 'Check BIOS' };
-  }
-  if (cfgNum && spdNum && cfgNum > spdNum) {
-    return { cfg, sub: `${mods.length} DIMM(s) • JEDEC base ${spdNum} MT/s (EXPO/XMP on)`, badge: 'EXPO / XMP' };
-  }
-  return { cfg, sub: `${mods.length} DIMM(s) • Configured ${spdNum ? spdNum + ' MT/s' : 'Auto'}`, badge: 'Configured' };
+  const ram = data.value?.ram || {};
+  const lang = ramLanguage.value;
+  const text = lang === 'de'
+    ? { unknown: 'Unbekannt', missing: 'Kein Vergleich verfügbar', target: 'Lokales Ziel', prior: 'Bisheriges Maximum', below: 'Darunter', meets: 'Erreicht' }
+    : lang === 'tr'
+      ? { unknown: 'Bilinmiyor', missing: 'Karşılaştırma yok', target: 'Yerel hedef', prior: 'Önceki en yüksek değer', below: 'Altında', meets: 'Ulaşıldı' }
+      : { unknown: 'Unknown', missing: 'No comparison available', target: 'Local target', prior: 'Prior maximum', below: 'Below', meets: 'Met' };
+  const valid = value => Number.isInteger(value) && value > 0 && value < 65535;
+  const cfg = valid(ram.currentMt) ? `${ram.currentMt} MT/s` : '—';
+  const sub = valid(ram.referenceMt)
+    ? `${valid(ram.targetMt) ? text.target : text.prior} ${ram.referenceMt} MT/s`
+    : text.missing;
+  if (!valid(ram.currentMt) || !valid(ram.referenceMt) || typeof ram.belowReference !== 'boolean')
+    return { cfg, sub, badge: text.unknown, tone: 'badge-cyan', color: 'var(--sky)' };
+  return ram.belowReference
+    ? { cfg, sub, badge: text.below, tone: 'badge-amber', color: 'var(--amber)' }
+    : { cfg, sub, badge: text.meets, tone: 'badge-emerald', color: 'var(--emerald)' };
 });
 
 function setDriverScope(scope) {
@@ -1402,7 +1487,7 @@ onMounted(async () => {
 });
 
 function onExternalOverlaySync(e) {
-  if (e?.detail?.ok) ovStatus.value = e.detail;
+  if (e?.detail?.ok) { ++overlayGeneration; ovStatus.value = e.detail; }
 }
 
 function onLiveRefreshPerf() {
@@ -1426,9 +1511,10 @@ onUnmounted(() => {
 
 <template>
   <div class="perf-panel">
+    <FirmwareEvidence v-if="props.viewMode!=='performance'" />
     <!-- Loading State -->
     <div v-if="loading && !data" class="card accent-copper" style="padding:26px;text-align:center;">
-      <div class="card-title" style="justify-content:center;">Scanning ALL Drivers, Problem Devices, RAM EXPO/XMP, WHEA Events &amp; Shader Caches…</div>
+      <div class="card-title" style="justify-content:center;">Scanning ALL Drivers, Problem Devices, RAM, WHEA Events &amp; Shader Caches…</div>
       <div class="card-sub" style="margin-bottom:0;">Running read-only Windows CIM, Event Log, Registry &amp; tool detection probes.</div>
     </div>
 
@@ -1527,7 +1613,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Cross-Vendor Hardware Readiness Alerts (60Hz Trap, Mouse Accel, Laptop Battery, Arc ReBAR, RTX HAGS, JEDEC XMP/EXPO) -->
+      <!-- Cross-Vendor Hardware Readiness Alerts (60Hz Trap, Mouse Accel, Laptop Battery, Arc ReBAR, RTX HAGS, RAM) -->
       <div v-if="data.crossVendorChecks?.alerts?.length" class="card accent-amber" style="margin-bottom:13px;">
         <div class="card-title">
           <span>Hardware-Specific Optimization Alerts ({{ data.crossVendorChecks.alerts.length }} Actionable Check{{ data.crossVendorChecks.alerts.length === 1 ? '' : 's' }})</span>
@@ -1567,14 +1653,14 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="hw-strip-tile" :style="{ borderLeft: data.ram?.expoLikelyOff ? '3px solid var(--amber)' : '3px solid var(--emerald)' }">
+        <div class="hw-strip-tile" :style="{ borderLeft: '3px solid ' + ramSpeedSummary.color }">
           <div class="hw-strip-head">
-            <span>RAM &amp; EXPO/XMP</span>
-            <span class="badge" :class="data.ram?.expoLikelyOff ? 'badge-amber' : 'badge-emerald'">
+            <span>RAM</span>
+            <span class="badge" :class="ramSpeedSummary.tone">
               {{ ramSpeedSummary.badge }}
             </span>
           </div>
-          <div class="hw-strip-val">{{ data.ram?.totalGb || 0 }} GB @ {{ ramSpeedSummary.cfg }}</div>
+          <div class="hw-strip-val">{{ data.ram?.totalGb || '—' }} GB @ {{ ramSpeedSummary.cfg }}</div>
           <div class="hw-strip-sub">{{ ramSpeedSummary.sub }}</div>
         </div>
 
@@ -1640,23 +1726,23 @@ onUnmounted(() => {
             <div class="hw-strip-tile" :style="{ borderLeft: radarData.vram.usedPct >= 35 ? '3px solid var(--rose)' : (radarData.vram.usedPct >= 20 ? '3px solid var(--amber)' : '3px solid var(--emerald)') }">
               <div class="hw-strip-head">
                 <span>Live dGPU VRAM</span>
-                <span class="badge" :class="radarData.vram.usedPct >= 35 ? 'badge-rose' : (radarData.vram.usedPct >= 20 ? 'badge-amber' : 'badge-emerald')">
-                  {{ radarData.vram.usedPct }}% • 3D {{ radarData.vram.gpu3dPct }}%
+                <span class="badge" :class="radarData.vram.usedPct==null ? '' : radarData.vram.usedPct >= 35 ? 'badge-rose' : (radarData.vram.usedPct >= 20 ? 'badge-amber' : 'badge-emerald')">
+                  {{ radarData.vram.usedPct==null ? '—' : radarData.vram.usedPct+'%' }} • 3D {{ radarData.vram.gpu3dPct == null ? '—' : radarData.vram.gpu3dPct+'%' }}
                 </span>
               </div>
-              <div class="hw-strip-val">{{ radarData.vram.usedGb }} / {{ radarData.vram.totalGb }} GB</div>
-              <div class="hw-strip-sub">{{ radarData.vram.freeGb }} GB free on {{ radarData.vram.gpuName }}</div>
+              <div class="hw-strip-val">{{ radarData.vram.usedGb ?? '—' }} / {{ radarData.vram.totalGb || '—' }} GB</div>
+              <div class="hw-strip-sub">{{ radarData.vram.freeGb ?? '—' }} GB free on {{ radarData.vram.gpuName }}</div>
             </div>
 
             <div class="hw-strip-tile" :style="{ borderLeft: radarData.ram.usedPct >= 85 ? '3px solid var(--rose)' : (radarData.ram.usedPct >= 75 ? '3px solid var(--amber)' : '3px solid var(--emerald)') }">
               <div class="hw-strip-head">
                 <span>Live System RAM</span>
                 <span class="badge" :class="radarData.ram.usedPct >= 85 ? 'badge-rose' : (radarData.ram.usedPct >= 75 ? 'badge-amber' : 'badge-emerald')">
-                  {{ radarData.ram.usedPct }}% Used
+                  {{ radarData.ram.usedPct == null ? '—' : radarData.ram.usedPct+'% Used' }}
                 </span>
               </div>
-              <div class="hw-strip-val">{{ radarData.ram.usedGb }} / {{ radarData.ram.totalGb }} GB</div>
-              <div class="hw-strip-sub">{{ radarData.ram.freeGb }} GB free • Compression: {{ radarData.ram.memCompressionMb }} MB</div>
+              <div class="hw-strip-val">{{ radarData.ram.usedGb ?? '—' }} / {{ radarData.ram.totalGb || '—' }} GB</div>
+              <div class="hw-strip-sub">{{ radarData.ram.freeGb ?? '—' }} GB free · Compression {{ radarData.ram.memCompressionMb ?? '—' }} MB</div>
             </div>
 
             <div class="hw-strip-tile" :style="{ borderLeft: !rgbHasActiveConflict ? '3px solid var(--emerald)' : (radarData.rgbConflict.conflictCount >= 3 ? '3px solid var(--rose)' : '3px solid var(--amber)') }">
@@ -1718,8 +1804,8 @@ onUnmounted(() => {
                   :class="radarData.osFlags.maxPowerPlan ? 'btn-emerald' : 'btn-amber'"
                   style="padding:1px 6px;font-size:10.2px;"
                   :disabled="!!busyAction"
-                  title="Click to enforce hardware-optimal Power Plan"
-                  @click="runOpt('applyOptimalPreset', {}, 'Optimal Power Plan')"
+                  title="Select the Ultimate power plan when available, otherwise High performance"
+                  @click="runOpt('setPowerPlan', {mode:'ultimate'}, 'Power plan')"
                 >
                   {{ radarData.osFlags.maxPowerPlan ? '✓ Max Power' : '⚡ Set Max Power' }}
                 </button>
@@ -1814,7 +1900,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div v-if="!radarVisibleFindings.length" class="perf-hint-strip">
-              Zero active gaming-stutter bloat findings — your rig is tournament clean!
+              No matching background-process issues in this scan. Use Live monitor to check performance under load.
             </div>
           </div>
 
@@ -2074,7 +2160,7 @@ onUnmounted(() => {
           <div v-for="v in (data.vendorUpdaters || [])" :key="v.id" class="perf-tool-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong style="font-size:12px;color:var(--text-main);">{{ v.name }}</strong>
-              <span class="badge" :class="v.installed ? 'badge-emerald' : 'badge-amber'">{{ v.installed ? 'Ready' : 'Optional' }}</span>
+              <span class="badge" :class="v.installed ? 'badge-emerald' : 'badge-amber'">{{ v.installed ? 'Detected' : 'Optional' }}</span>
             </div>
             <div style="font-size:11px;color:var(--text-muted);min-height:26px;">{{ v.role }}</div>
             <div class="btn-row">
@@ -2347,22 +2433,23 @@ onUnmounted(() => {
                 Enable SAM/ReBAR (UEFI)
               </button>
               <span class="badge" :class="data.gpu?.isAmd ? 'badge-copper' : 'badge-cyan'">
-                {{ data.gpu?.isAmd ? `ADL2: ${data.gpu?.profile || 'Stock'}` : 'External Vendor Tuner' }}
+                {{ 'UCC preference · '+(data.gpu?.profile||'Unknown') }}
               </span>
             </div>
           </div>
           <div class="card-sub">
             {{ data.gpu?.isAmd
-              ? 'Direct AMD ADL2 silicon profiles plus detected OC/monitoring utilities and BIOS safety checks.'
+              ? 'Compare the saved preference with actual driver readings. Other adapters may support preferences only.'
               : 'Use MSI Afterburner or your vendor tuner for GPU OC/undervolt; CPU/RAM OC stays guided via BIOS & WHEA checks.' }}
           </div>
 
+          <TuningHealthPanel @changed="loadOverview(true)" @health="tuningHealth=$event" />
           <div v-if="data.gpu?.isAmd" class="btn-row" style="margin-bottom:12px;">
             <button class="btn btn-sm btn-copper" :disabled="!!busyAction" @click="setGpuProfile('Tuned')">
-              {{ store.dash?.profile?.isOwnerRig !== false ? '347W Max OC' : 'Tuned OC Profile' }}
+              Tuned preference
             </button>
             <button class="btn btn-sm btn-emerald" :disabled="!!busyAction" @click="setGpuProfile('Quiet')">
-              {{ store.dash?.profile?.isOwnerRig !== false ? '260W Quiet' : 'Quiet Efficiency' }}
+              Quiet preference
             </button>
             <button class="btn btn-sm btn-amber" :disabled="!!busyAction" @click="setGpuProfile('Stock')">AMD Stock</button>
           </div>
@@ -2436,7 +2523,7 @@ onUnmounted(() => {
             <div class="card-title" style="margin-bottom:2px;">
               <span>AMD Adrenalin Global Baseline Health Check</span>
               <span class="badge" :class="(data.adrenalin.warnCount || 0) > 0 ? 'badge-amber' : 'badge-emerald'" style="margin-left:6px;">
-                {{ (data.adrenalin.warnCount || 0) > 0 ? `${data.adrenalin.warnCount} Review` : 'All Optimal' }}
+                {{ (data.adrenalin.warnCount || 0) > 0 ? `${data.adrenalin.warnCount} Review` : 'No flagged settings' }}
               </span>
             </div>
             <div style="font-size:11.5px;color:var(--text-muted);">
@@ -2495,7 +2582,7 @@ onUnmounted(() => {
                 ADL2 Silicon Live
               </span>
               <span class="badge" :class="ovLive.rtssConnected ? 'badge-emerald' : 'badge-amber'" style="margin-left:5px;">
-                {{ ovLive.rtssConnected ? 'RTSS Live' : 'RTSS Off' }}
+                {{ ovLive.rtssConnected ? 'RTSS connected' : 'RTSS unavailable' }}
               </span>
               <span class="badge" :class="ovLive.hwInfoConnected ? 'badge-emerald' : 'badge-cyan'" style="margin-left:5px;" title="Optional: Open HWiNFO64 Shared Memory only when you also want CPU Tctl/Tdie &amp; +12V rail readings">
                 {{ ovLive.hwInfoConnected ? 'HWiNFO64 Live' : 'SM2 Optional' }}
@@ -2505,7 +2592,7 @@ onUnmounted(() => {
               </span>
             </div>
             <div style="font-size:11.4px;color:var(--text-muted);">
-              Adrenalin+ click-through OLED HUD toggled anywhere with <code>Ctrl+Alt+O</code> (cycle mode: <code>Ctrl+Alt+Shift+O</code>) • Direct GPU/VRAM/Stealers live 24/7 + RTSS fullscreen mirror.
+              Toggle the click-through HUD with <code>Ctrl+Alt+O</code>. Cycle the global layout with <code>Ctrl+Alt+Shift+O</code>. Frame measurements pause when the game loses focus.
             </div>
           </div>
           <div class="btn-row">
@@ -2517,15 +2604,6 @@ onUnmounted(() => {
             >
               <BreezeIcon :name="ovCfg.enabled ? 'check' : 'eye'" :size="13" />
               {{ ovCfg.enabled ? 'Overlay ON (Ctrl+Alt+O)' : 'Overlay OFF (Ctrl+Alt+O)' }}
-            </button>
-            <button
-              v-if="data.gpu?.isAmd && (ovLive.gpuProfile || data.gpu?.profile) !== 'Tuned'"
-              class="btn btn-sm btn-copper"
-              :disabled="!!busyAction"
-              @click="setGpuProfile('Tuned')"
-              :title="`Switch ${data.gpu?.name || 'AMD Radeon GPU'} from Quiet/Stock to Tuned Max OC Profile`"
-            >
-              <BreezeIcon name="zap" :size="13" /> Switch to Tuned OC
             </button>
             <button
               v-if="!ovLive.hwInfoConnected"
@@ -2612,7 +2690,7 @@ onUnmounted(() => {
               <input type="checkbox" :checked="ovCfg.autoRecordGames" @change="updateOverlayCfg({ autoRecordGames: $event.target.checked })" />
               Auto-Record Games
             </label>
-            <label><input type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
+            <label><input id="ucc-pm-fallback" :ref="focusRecorderIfRequested" type="checkbox" :checked="ovCfg.presentMonFallback !== false" @change="updateOverlayCfg({presentMonFallback:$event.target.checked})"> PresentMon fallback</label>
             <label title="Controls the overlay warning and the latest game assessment. Leaves the driver and fan settings unchanged.">GPU hotspot warning (70–98 °C) <input class="select" type="number" min="70" max="98" :value="ovCfg.hotspotWarningC ?? 98" @change="updateOverlayCfg({hotspotWarningC:Math.round(Number($event.target.value)||98)})"></label>
             <label>Stutter floor (ms) <input class="select" type="number" min="8" max="250" :value="ovCfg.stutterFloorMs ?? 22" @change="updateOverlayCfg({stutterFloorMs:Number($event.target.value)})"></label>
             <label>Frame time multiplier <input class="select" type="number" min="1.1" max="10" step=".1" :value="ovCfg.stutterMultiplier ?? 2.2" @change="updateOverlayCfg({stutterMultiplier:Number($event.target.value)})"></label>
@@ -2631,6 +2709,52 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div v-if="ovStatus?.settingsSaved===false" class="perf-admin-box" role="alert">Settings changed in memory. Saving failed. Check folder access before restarting.</div>
+        <details class="hud-editor">
+          <summary>HUD appearance and game layouts · {{ hudMode }} · {{ Object.keys(ovCfg.gameModes || {}).length }} game overrides</summary>
+          <fieldset :disabled="ovBusy || !ovStatus?.config">
+            <legend>Layout and visibility</legend>
+            <div class="hud-fields">
+              <label v-for="[key,label] in hudSections" :key="key">
+                <input type="checkbox" :checked="ovCfg[key]!==false" @change="updateOverlayCfg({[key]:$event.target.checked})"> {{label}}
+              </label>
+            </div>
+            <div class="hud-fields">
+              <label v-if="hudLayoutKey">
+                {{ ovLive.isGameActive?'Foreground game':'Last foreground game' }} · {{ovLive.hudGameName}}
+                <select class="select" :value="ovCfg.gameModes?.[hudLayoutKey] || ''" @change="saveGameHud($event.target.value)">
+                  <option value="">Use global layout</option>
+                  <option v-for="mode in ['Full','Compact','Minimal','Off']" :key="mode">{{mode}}</option>
+                </select>
+              </label>
+              <span v-else>Play a game, then return here to choose its layout.</span>
+            </div>
+            <p>Game layouts follow the executable path. Off hides the HUD for that game and leaves recording unchanged. The global overlay switch takes priority.</p>
+            <p>Full includes the graph and top processes. Compact keeps the main metrics. Minimal omits session averages and memory. Hardware rows require the sensor strip.</p>
+          </fieldset>
+          <fieldset :disabled="ovBusy || !ovStatus?.config">
+            <legend>Colours and warning thresholds</legend>
+            <div class="hud-fields">
+              <label v-for="[key,label,fallback] in hudColors" :key="key">
+                <input type="color" :value="ovCfg[key] || fallback" @change="updateOverlayCfg({[key]:$event.target.value})"> {{label}}
+              </label>
+              <button class="btn btn-sm" @click="updateOverlayCfg(Object.fromEntries(hudColors.map(([key,,value])=>[key,value])))">Reset colours</button>
+            </div>
+            <div class="hud-fields">
+              <label v-for="[key,label,min,max,fallback] in hudNumbers" :key="key">
+                {{label}} <input type="number" class="select" :min="min" :max="max" :value="ovCfg[key] ?? fallback"
+                  @change="updateOverlayCfg({[key]:Math.max(min,Math.min(max,Math.round(Number($event.target.value || fallback))))})">
+              </label>
+            </div>
+            <p>FPS below the chosen value changes colour. The spike alert counts recent frames above both the time floor and the average times the multiplier. Thermal alerts do not change fan or driver settings.</p>
+            <p>The native HUD follows the foreground game’s monitor. RTSS controls the position, size and background of mirrored text. A written RTSS slot cannot confirm visibility in game.</p>
+            <div class="hud-sample" :style="{background:ovCfg.panelColor || '#070A10',color:ovCfg.textColor || '#EEF2F6',borderColor:ovCfg.accentColor || '#3DAEE9'}">
+              <strong :style="{color:ovCfg.accentColor || '#3DAEE9'}">Colour preview</strong>
+              <span>{{hudStatus}}</span>
+              <span :style="{color:ovCfg.warningColor || '#FFB341'}">Warning</span>
+            </div>
+          </fieldset>
+        </details>
         <div v-if="ovLive.activeAlert" class="perf-admin-box" style="margin-top:0;margin-bottom:10px;" :style="ovLive.activeAlertLevel === 'critical' ? 'border-color:var(--crimson);background:var(--crimson-dim);' : ''">
           <strong style="font-size:11.6px;" :style="{ color: ovLive.activeAlertLevel === 'critical' ? 'var(--text-rose)' : 'var(--text-amber)' }">
             Live Alert: {{ ovLive.activeAlert }}
@@ -2641,43 +2765,44 @@ onUnmounted(() => {
         <div class="ov-live-grid" style="margin-bottom:10px;">
           <div class="hw-strip-tile">
             <div class="hw-strip-head"><span>Active App</span><span class="badge" :class="ovLive.isGameActive ? 'badge-emerald' : 'badge-cyan'">{{ ovLive.activeApi || (ovLive.isGameActive ? '3D' : 'Desktop') }}</span></div>
-            <div class="hw-strip-val" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ ovLive.activeApp || 'Desktop' }}{{ ovLive.backgroundGame ? ' · Background · '+ovLive.backgroundGame+' · FPS paused' : '' }}</div>
-            <div class="hw-strip-sub">{{ ovLive.gpuProfile || data.gpu?.profile || 'GPU' }} • {{ ovLive.displayLabel || 'Display' }}</div>
+            <div class="hw-strip-val" style="font-size:13.5px;overflow-wrap:anywhere;">{{ ovLive.isGameActive ? ovLive.activeApp : (ovLive.backgroundGame || 'Desktop') }}</div>
+            <div class="hw-strip-sub">{{hudStatus}}</div>
+            <div class="hw-strip-sub">{{ hudRoute }} · {{ovLive.displayLabel || 'Display'}}</div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
               <span>{{ ovLive.isGameActive ? 'Live FPS' : 'CPU &amp; GPU Load' }}</span>
-              <span>{{ ovLive.isGameActive ? `${ovLive.sessionFrames || 0}f` : `WHEA ${ovLive.wheaErrors ?? 0}` }}</span>
+              <span>{{ ovLive.isGameActive ? `${ovLive.sessionFrames || 0}f` : 'WHEA '+(ovLive.wheaErrors ?? '—') }}</span>
             </div>
-            <div v-if="ovLive.isGameActive" class="hw-strip-val" style="color:var(--text-emerald);">{{ ovLive.liveFps || '—' }}</div>
+            <div v-if="ovLive.isGameActive" class="hw-strip-val" :style="{color:ovLive.liveFps>0 && ovLive.liveFps<(ovCfg.warningFps ?? 60)?'var(--text-amber)':'var(--text-emerald)'}">{{ hudFrame(ovLive.liveFps) }}</div>
             <div v-else class="hw-strip-val" style="font-size:14px;color:var(--text-emerald);">
-              CPU {{ (ovLive.sysCpuPct ?? 0).toFixed(0) }}% • GPU {{ ovLive.gpuUtil != null ? `${ovLive.gpuUtil.toFixed(0)}%` : '0%' }}
+              CPU {{ ovLive.sysCpuPct?.toFixed(0) ?? '—' }}% • GPU {{ ovLive.gpuUtil != null ? `${ovLive.gpuUtil.toFixed(0)}%` : '—' }}
             </div>
             <div class="hw-strip-sub">
-              <template v-if="ovLive.isGameActive">AVG {{ ovLive.avgFps || 0 }} • Max {{ ovLive.maxFps || 0 }}</template>
-              <template v-else>{{ ovLive.rtssConnected ? 'RTSS Ready for 3D games' : 'RTSS Offline' }}</template>
+              <template v-if="hudRecorded">AVG {{ hudFrame(ovLive.avgFps) }} • Max {{ hudFrame(ovLive.maxFps) }}</template>
+              <template v-else>{{ovLive.isGameActive ? 'No recorded frames' : ovLive.rtssConnected ? 'RTSS connected' : 'RTSS offline'}}</template>
             </div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
               <span>{{ ovLive.isGameActive ? '1% / 0.1% Low' : 'System RAM' }}</span>
-              <span>{{ ovLive.isGameActive ? `Min ${ovLive.minFps || 0}` : `${(ovLive.sysRamPct ?? 0).toFixed(0)}%` }}</span>
+              <span>{{ ovLive.isGameActive ? 'Min '+hudFrame(ovLive.minFps) : `${(ovLive.sysRamPct ?? 0).toFixed(0)}%` }}</span>
             </div>
             <div v-if="ovLive.isGameActive" class="hw-strip-val" :style="{ color: (ovLive.avgFps > 0 && ovLive.low1Fps < ovLive.avgFps * 0.65) ? 'var(--text-amber)' : 'var(--text-main)' }">
-              {{ ovLive.low1Fps || 0 }} / {{ ovLive.low01Fps || 0 }}
+              {{ hudFrame(ovLive.low1Fps) }} / {{ hudFrame(ovLive.low01Fps) }}
             </div>
             <div v-else class="hw-strip-val" style="font-size:13.8px;">
-              {{ (ovLive.sysRamUsedGb ?? 0).toFixed(1) }} / {{ (ovLive.sysRamTotalGb || data.ram?.totalGb || 32).toFixed(1) }} GB
+              {{ ovLive.sysRamUsedGb?.toFixed(1) ?? '—' }} / {{ (ovLive.sysRamTotalGb || data.ram?.totalGb)?.toFixed(1) ?? '—' }} GB
             </div>
             <div class="hw-strip-sub">
-              <template v-if="ovLive.isGameActive">Frame {{ ovLive.frameMs || 0 }} ms • P99 {{ ovLive.p99Ms || 0 }} ms</template>
+              <template v-if="ovLive.isGameActive">Frame {{ hudFrame(ovLive.frameMs) }} ms • P99 {{ hudFrame(ovLive.p99Ms) }} ms</template>
               <template v-else>1% / 0.1% Lows activate in 3D</template>
             </div>
           </div>
           <div class="hw-strip-tile">
-            <div class="hw-strip-head"><span>Stutters</span><span class="badge" :class="(ovLive.stutters || 0) > 2 ? 'badge-rose' : 'badge-emerald'">{{ ovLive.stuttersPerMin || 0 }}/m</span></div>
-            <div class="hw-strip-val">{{ ovLive.stutters || 0 }}</div>
-            <div class="hw-strip-sub">Stutter events this session</div>
+            <div class="hw-strip-head"><span>Stutters</span><span v-if="hudRecorded" class="badge">{{ ovLive.stuttersPerMin }}/min</span></div>
+            <div class="hw-strip-val">{{ hudRecorded ? ovLive.stutters : '—' }}</div>
+            <div class="hw-strip-sub">{{hudRecorded ? 'Captured over '+ovLive.measuredSeconds+' s' : 'No recorded frames'}}</div>
           </div>
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
@@ -2686,7 +2811,7 @@ onUnmounted(() => {
             </div>
             <div class="hw-strip-val" style="font-size:13.5px;">
               {{ ovLive.gpuTemp != null ? `${ovLive.gpuTemp.toFixed(0)}°C` : '—' }} /
-              <span :style="{ color: (ovLive.gpuHotSpot || 0) >= 95 ? 'var(--text-rose)' : 'var(--text-main)' }">
+              <span :style="{ color: (ovLive.gpuHotSpot || 0) >= (ovCfg.hotspotWarningC ?? 98) ? 'var(--text-rose)' : 'var(--text-main)' }">
                 {{ ovLive.gpuHotSpot != null ? `${ovLive.gpuHotSpot.toFixed(0)}°C` : '—' }}
               </span>
               <template v-if="ovLive.gpuMemTemp != null"> • Mem {{ ovLive.gpuMemTemp.toFixed(0) }}°</template>
@@ -2700,13 +2825,13 @@ onUnmounted(() => {
           <div class="hw-strip-tile">
             <div class="hw-strip-head">
               <span>Dedicated VRAM</span>
-              <span>{{ ovLive.pcieGen ? `PCIe ${ovLive.pcieGen}×${ovLive.pcieLanes || 16}` : 'PDH Live' }}</span>
+              <span>{{ ovLive.pcieGen && ovLive.pcieLanes ? 'PCIe '+ovLive.pcieGen+'×'+ovLive.pcieLanes : '—' }}</span>
             </div>
             <div class="hw-strip-val" style="font-size:13.8px;" :style="{ color: ovLive.vramTotalGb > 0 && (ovLive.vramUsedGb / ovLive.vramTotalGb) > 0.88 ? 'var(--text-amber)' : 'var(--text-cyan)' }">
-              {{ (ovLive.vramUsedGb ?? 0).toFixed(2) }} / {{ (ovLive.vramTotalGb || 16).toFixed(0) }} GB
+              {{ ovLive.vramTotalGb>0 ? ovLive.vramUsedGb?.toFixed(2)+' / '+ovLive.vramTotalGb.toFixed(1)+' GB' : '—' }}
             </div>
             <div class="hw-strip-sub">
-              VRAM {{ ovLive.gpuMemClockMhz != null ? `${ovLive.gpuMemClockMhz.toFixed(0)} MHz` : '—' }} • Shared {{ (ovLive.vramSharedMb ?? 0).toFixed(0) }} MB
+              VRAM {{ ovLive.gpuMemClockMhz != null ? `${ovLive.gpuMemClockMhz.toFixed(0)} MHz` : '—' }} • Shared {{ ovLive.vramSharedMb?.toFixed(0) ?? '—' }} MB
             </div>
           </div>
         </div>
@@ -3235,7 +3360,7 @@ onUnmounted(() => {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <strong style="font-size:12.5px;color:var(--text-main);">{{ tool.name }}</strong>
               <span class="badge" :class="tool.installed ? 'badge-emerald' : 'badge-amber'">
-                {{ tool.installed ? 'Ready' : 'Not Found' }}
+                {{ tool.installed ? 'Detected' : 'Not Found' }}
               </span>
             </div>
             <div style="font-size:11.2px;color:var(--text-muted);min-height:28px;">{{ tool.role }}</div>
@@ -3772,7 +3897,7 @@ onUnmounted(() => {
                     <td style="font-size:11px;color:var(--text-muted);">{{ h.verdictNote }}</td>
                     <td>
                       <button
-                        v-if="h.status !== 'reverted' && ['setGpuProfile', 'setRtssCap', 'applyOptimalOsPreset', 'applyIniTweak', 'offloadBgVram'].includes(h.actionType)"
+                        v-if="h.undoable !== false && h.status !== 'reverted' && ['setGpuProfile', 'setRtssCap', 'applyOptimalOsPreset', 'applyIniTweak', 'offloadBgVram'].includes(h.actionType)"
                         class="btn btn-sm btn-amber"
                         :disabled="diagModal.busyId === h.id"
                         @click="revertAutoFix(h)"
@@ -3793,6 +3918,16 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.hud-editor { margin: 0 0 12px; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; font-size: 12px; }
+.hud-editor summary { cursor: pointer; color: var(--text-cyan); font-weight: 650; }
+.hud-editor fieldset { border: 0; padding: 4px 0; margin: 12px 0 0; min-width: 0; }
+.hud-editor legend { font-weight: 650; }
+.hud-fields,.hud-sample { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 6px 0; }
+.hud-fields label { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.hud-fields input[type=number] { width: 76px; }
+.hud-fields input[type=color] { background: none; border: 0; width: 34px; cursor: pointer; }
+.hud-editor p { color: var(--text-muted); margin: 6px 0; line-height: 1.5; }
+.hud-sample { border: 1px solid; padding: 10px; border-radius: 5px; }
 .perf-panel {
   display: flex;
   flex-direction: column;

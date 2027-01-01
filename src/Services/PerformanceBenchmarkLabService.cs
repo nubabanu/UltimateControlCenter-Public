@@ -510,32 +510,59 @@ public sealed class PerformanceBenchmarkLabService
 
     public async Task<object> RevertRegressionTweakAsync(string? ledgerId, string? diagFixId)
     {
+        object? pending;
+        lock (_lock) pending = _latestRegressionAlert;
+        object result;
         if (!string.IsNullOrWhiteSpace(diagFixId))
         {
-            var r = await _autoDiag.RevertFixAsync(diagFixId);
-            lock (_lock) _latestRegressionAlert = null;
-            return r;
+            result = await _autoDiag.RevertFixAsync(diagFixId);
         }
-
-        var entry = !string.IsNullOrWhiteSpace(ledgerId)
-            ? UnifiedChangeLedger.FindById(ledgerId)
-            : UnifiedChangeLedger.GetEntries(10).FirstOrDefault(c => !c.Reverted);
-        if (entry == null)
-            return new { ok = false, message = "No active un-reverted tweak found in Unified Change Ledger." };
-
-        if (entry.Feature.Contains("GPU Profile", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(entry.BeforeValue))
+        else
         {
-            await _hwTv.SetGpuProfileAsync(entry.BeforeValue);
-            UnifiedChangeLedger.MarkReverted(entry.Id);
-            lock (_lock) _latestRegressionAlert = null;
-            return new { ok = true, message = $"Reverted GPU Profile back to '{entry.BeforeValue}'!" };
+            // A missing suspect must never default to a newer, unrelated change.
+            var entry = string.IsNullOrWhiteSpace(ledgerId) ? null : UnifiedChangeLedger.FindById(ledgerId);
+            result = await RevertLedgerEntryAsync(entry, _hwTv.GetCurrentGpuProfile,
+                (mode, expected) => _hwTv.SetGpuProfileAsync(mode, fromAutomation: false, captureUndo: false, expectedCurrent: expected),
+                () => _perf.ApplyOptimization("undoOptimizer", JsonSerializer.SerializeToElement(new { }, UccJson.Web)),
+                UnifiedChangeLedger.MarkReverted);
         }
 
-        using var emptyDoc = JsonDocument.Parse("{}");
-        var undoRes = _perf.ApplyOptimization("undoOptimizer", emptyDoc.RootElement);
-        UnifiedChangeLedger.MarkReverted(entry.Id);
-        lock (_lock) _latestRegressionAlert = null;
-        return new { ok = true, detail = undoRes, message = $"Reverted '{entry.Feature}: {entry.Target}' back to '{entry.BeforeValue}'!" };
+        // A newer alert may have arrived while Windows was applying the change.
+        if (GraphicsRepairReceipt.Completed(result))
+        {
+            lock (_lock)
+                if (ReferenceEquals(_latestRegressionAlert, pending)) _latestRegressionAlert = null;
+        }
+        return result;
+    }
+
+    internal static async Task<GraphicsRepairReceipt> RevertLedgerEntryAsync(ChangeLedgerEntry? entry,
+        Func<string> readProfile, Func<string, string, Task<ExecResult>> applyProfile,
+        Func<object> undoOptimizer, Action<string> markReverted)
+    {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || entry.Reverted)
+            return new(false, "No active change was identified for this regression.");
+
+        GraphicsRepairReceipt result;
+        if (string.Equals(entry.Feature, "GPU Profile", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!GraphicsRepairReceipt.KnownProfile(entry.BeforeValue) || !GraphicsRepairReceipt.KnownProfile(entry.AfterValue)
+                || entry.BeforeValue == entry.AfterValue)
+                return new(false, "The ledger has no confirmed GPU profile change to restore.");
+            if (readProfile() != entry.AfterValue)
+                return new(false, "The current GPU preference no longer matches this change. Review the current profile first.");
+
+            var applied = await applyProfile(entry.BeforeValue, entry.AfterValue);
+            result = GraphicsRepairReceipt.Profile(entry.BeforeValue, applied, readProfile());
+        }
+        else if (string.Equals(entry.RevertAction, "undoOptimizer", StringComparison.OrdinalIgnoreCase))
+        {
+            result = GraphicsRepairReceipt.From(undoOptimizer());
+        }
+        else return new(false, "This change has no supported automatic rollback. Review its original settings in the ledger.");
+
+        if (result.Ok) markReverted(entry.Id);
+        return result;
     }
 
     public object DismissRegressionAlert()

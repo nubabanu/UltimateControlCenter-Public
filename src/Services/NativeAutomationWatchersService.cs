@@ -292,8 +292,14 @@ public sealed class NativeAutomationWatchersService : IDisposable
     public static void NotifyManualGpuProfileSwitch(string mode)
     {
         var inst = _activeWatchersInstance;
-        if (inst == null) return;
         string m = (mode ?? "").Trim().ToLowerInvariant();
+        if (m is not ("quiet" or "stock" or "tuned")) return;
+        // The hardware service notifies us only after a successful manual
+        // selection, including an explicit choice to stay Tuned after a game.
+        try { File.Delete(PendingQuietPath); }
+        catch (Exception ex) { inst?._runner.Log("GPU profile", "Could not clear the pending Quiet restore.", ex.Message, true); }
+        if (inst == null) return;
+        inst._autoGpuBoostActive = false;
         if (m is not ("quiet" or "stock")) return;
         lock (inst._cfgLock)
         {
@@ -661,7 +667,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
     private Func<List<JsonObject>>? _libraryGamesProvider;
     private Func<(bool Is3dActive, string ActiveExe, string ActiveApp)>? _live3dOverlayDetector;
     private Func<string>? _getGpuProfileFn;
-    private Func<string, Task>? _setGpuProfileFn;
+    private Func<string, Task<ExecResult>>? _setGpuProfileFn;
     private Func<bool, string, bool>? _setAudioCompat16Fn;
     private UniversalPeripheralEngineService? _peripheralEngine;
     private Func<bool, string?, Task<object>>? _hidHideGameSwitchHandler;
@@ -1017,7 +1023,7 @@ public sealed class NativeAutomationWatchersService : IDisposable
         Func<List<JsonObject>> libraryGamesProvider,
         Func<(bool Is3dActive, string ActiveExe, string ActiveApp)> live3dOverlayDetector,
         Func<string> getGpuProfileFn,
-        Func<string, Task> setGpuProfileFn,
+        Func<string, Task<ExecResult>> setGpuProfileFn,
         Func<bool, string, bool> setAudioCompat16Fn,
         UniversalPeripheralEngineService? peripheralEngine = null)
     {
@@ -3697,6 +3703,16 @@ Write-Output 'LEGACY_ENABLED'
         }
     }
 
+    private static string PendingQuietPath => Path.Combine(ProcessRunner.GameToolsDir,"ControlCenter","gpu-auto-elevated.flag");
+
+    internal static async Task<ExecResult> RestoreQuietAsync(string marker, Func<string, Task<ExecResult>> setProfile)
+    {
+        if (!File.Exists(marker)) return new(-1,"","No Quiet restore is pending.",0);
+        var result=await setProfile("Quiet");
+        if (result.Ok) File.Delete(marker);
+        return result;
+    }
+
     private async Task RunEqCinemaLoopAsync(CancellationToken ct)
     {
         _eqLoopAlive = true;
@@ -3748,7 +3764,8 @@ Write-Output 'LEGACY_ENABLED'
         bool? lastHidHideAutoIsSim = null;
         DateTime lastPowerLockCheckUtc = DateTime.MinValue;
         string ccDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter");
-        string gpuElevFlag = Path.Combine(ccDir, "gpu-auto-elevated.flag");
+        string gpuElevFlag = PendingQuietPath;
+        long retryGpuAt = 0;
         string pwrElevFlag = Path.Combine(ccDir, "powerplan-auto-elevated.txt");
         bool compatibilityAttempted = false;
         DateTime retryRecoveryUtc = DateTime.MinValue;
@@ -3983,62 +4000,62 @@ Write-Output 'LEGACY_ENABLED'
 
                     // A3) Passive Per-Game GPU Silicon Auto-Boost OR Permanent 24/7 Max OC Tuned Lock
                     // Dense-LLM PSU Transient Guard ALWAYS takes priority over GPU boost to prevent >600W OCP shutdowns!
-                    if (_getGpuProfileFn != null && _setGpuProfileFn != null && !AiAssistantService.IsDenseLlmPowerGuardActive)
+                    if (_getGpuProfileFn != null && _setGpuProfileFn != null && !AiAssistantService.IsDenseLlmPowerGuardActive &&
+                        Environment.TickCount64 >= retryGpuAt)
                     {
-                        bool stockPaused = File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag"));
-                        if (cfg.LockGpuTuned24x7)
+                        bool stockPaused = HardwareAndTvService.RestorePaused || File.Exists(Path.Combine(ProcessRunner.GameToolsDir, "gpu-stock.flag"));
+                        if (stockPaused)
                         {
-                            if (File.Exists(gpuElevFlag)) { try { File.Delete(gpuElevFlag); } catch { } }
-                            _autoGpuBoostActive = true;
-                            if (!stockPaused && _getGpuProfileFn().Equals("Quiet", StringComparison.OrdinalIgnoreCase))
-                            {
-                                try
-                                {
-                                    await _setGpuProfileFn("Tuned");
-                                    _runner.Log("GPU Max OC Lock", "Re-enforced 24/7 Max OC Tuned GPU profile (power-saving Quiet blocked)");
-                                }
-                                catch { }
-                            }
+                            _autoGpuBoostActive = false;
                         }
-                        else if (cfg.AutoGpuProfilePerGame && !autoTuneOverrideActive)
+                        else if (cfg.LockGpuTuned24x7 || (cfg.AutoGpuProfilePerGame && !autoTuneOverrideActive))
                         {
-                            bool wantTunedNow = !stockPaused && (
-                                (matchedLibGame != null && matchedLibGame.NeedsTunedGpu)
-                                || (matchedLibGame == null && live3dConfirmed && !PassiveLightweightRx.IsMatch($"{live3d.ActiveApp} {live3d.ActiveExe}")));
-
-                            if (wantTunedNow)
+                            bool wantTunedNow = cfg.LockGpuTuned24x7 ||
+                                (matchedLibGame != null && matchedLibGame.NeedsTunedGpu) ||
+                                (matchedLibGame == null && live3dConfirmed && !PassiveLightweightRx.IsMatch($"{live3d.ActiveApp} {live3d.ActiveExe}"));
+                            try
                             {
-                                string curGpu = _getGpuProfileFn();
-                                if (curGpu.Equals("Quiet", StringComparison.OrdinalIgnoreCase))
+                                string current = _getGpuProfileFn();
+                                if (wantTunedNow && current.Equals("Quiet",StringComparison.OrdinalIgnoreCase))
                                 {
-                                    try
+                                    // Save the prior selection before changing the driver, including
+                                    // the interval between a successful write and a process exit.
+                                    if (!cfg.LockGpuTuned24x7 && !File.Exists(gpuElevFlag))
                                     {
                                         Directory.CreateDirectory(ccDir);
-                                        File.WriteAllText(gpuElevFlag, $"Auto-elevated Quiet -> Tuned at {DateTime.Now:s} for {activeGameLabel}", Encoding.UTF8);
-                                        await _setGpuProfileFn("Tuned");
-                                        _autoGpuBoostActive = true;
-                                        _runner.Log("Per-Game Auto-Pilot", $"Boosted GPU Quiet -> Tuned OC for {activeGameLabel}");
+                                        File.WriteAllText(gpuElevFlag, $"Restore Quiet after {activeGameLabel} ({DateTime.Now:s})", Encoding.UTF8);
                                     }
-                                    catch { }
-                                }
-                                else if (File.Exists(gpuElevFlag))
-                                {
-                                    _autoGpuBoostActive = true;
-                                }
-                            }
-                            else if (!anyGameActive && File.Exists(gpuElevFlag))
-                            {
-                                try
-                                {
-                                    File.Delete(gpuElevFlag);
-                                    _autoGpuBoostActive = false;
-                                    if (!stockPaused)
+                                    var result=await _setGpuProfileFn("Tuned");
+                                    _autoGpuBoostActive=result.Ok;
+                                    if (result.Ok)
+                                        _runner.Log("Per-Game Auto-Pilot", "Selected the Tuned GPU profile.");
+                                    else
                                     {
-                                        await _setGpuProfileFn("Quiet");
-                                        _runner.Log("Per-Game Auto-Pilot", "Restored GPU Quiet (0-RPM silent Desktop) after game exit");
+                                        retryGpuAt=Environment.TickCount64+30000;
+                                        _runner.Log("Per-Game Auto-Pilot","GPU tuning deferred.",result.Combined,true);
                                     }
                                 }
-                                catch { }
+                                else if (!wantTunedNow && !anyGameActive && File.Exists(gpuElevFlag))
+                                {
+                                    var result=await RestoreQuietAsync(gpuElevFlag,_setGpuProfileFn);
+                                    if (result.Ok)
+                                    {
+                                        _autoGpuBoostActive=false;
+                                        _runner.Log("Per-Game Auto-Pilot","Restored the Quiet GPU profile after game exit.");
+                                    }
+                                    else
+                                    {
+                                        retryGpuAt=Environment.TickCount64+30000;
+                                        _runner.Log("Per-Game Auto-Pilot","Quiet restore deferred. Will retry while idle.",result.Combined,true);
+                                    }
+                                }
+                                else if (current=="Tuned" && (cfg.LockGpuTuned24x7 || File.Exists(gpuElevFlag)))
+                                    _autoGpuBoostActive = true;
+                            }
+                            catch (Exception ex)
+                            {
+                                retryGpuAt=Environment.TickCount64+30000;
+                                _runner.Log("Per-Game Auto-Pilot","GPU profile request failed. Will retry.",ex.Message,true);
                             }
                         }
                     }

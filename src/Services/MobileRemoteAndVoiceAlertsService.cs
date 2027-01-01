@@ -77,7 +77,8 @@ public sealed record VoiceCommandResult(
     string Route,      // deterministic | ai_copilot | fallback
     string ActionTaken,
     string ReplyText,
-    bool SpokeAloud
+    bool SpokeAloud,
+    string? ServiceDetail = null
 );
 
 #endregion
@@ -644,6 +645,12 @@ public sealed class MobileRemoteAndVoiceAlertsService
     // =========================================================================
     // 2. HANDS-FREE COUCH VOICE COPILOT (TR/DE/EN DETERMINISTIC + AI + MULTILINGUAL TTS)
     // =========================================================================
+    internal static (bool Ok,string Reply,string Detail) VoiceReceipt(object? response,string accepted,string denied)
+    {
+        var result=OccasionsAndEncyclopediaService.StepReceipt(response,accepted,denied);
+        return (result.Ok,result.Ok?accepted:denied,result.Message);
+    }
+
     public async Task<VoiceCommandResult> ExecuteVoiceCommandAsync(string transcript, bool? speakReply = null, CancellationToken ct = default)
     {
         MobileRemoteAndVoiceConfig cfg;
@@ -655,12 +662,30 @@ public sealed class MobileRemoteAndVoiceAlertsService
         bool shouldSpeak = (speakReply ?? cfg.SpeakReplies) && cfg.TtsMode is not ("toast_only" or "silent") && cfg.TtsVolumePct > 0;
         string low = raw.ToLowerInvariant();
         string detectedLang = DetectTextLanguage(raw, cfg.VoiceLanguage);
+        string? detail = null;
         string actionTaken = "";
         string reply = "";
         string route = "deterministic";
         bool ok = true;
 
         string L(string en, string tr, string de) => detectedLang switch { "tr" => tr, "de" => de, _ => en };
+
+        async Task ChangeGpuAsync(string mode)
+        {
+            var result = _hwTv == null ? null : await _hwTv.SetGpuProfileAsync(mode);
+            (ok, reply, detail) = VoiceReceipt(result,
+                L("GPU preference saved.", "GPU tercihi kaydedildi.", "GPU-Einstellung gespeichert."),
+                L("GPU change unconfirmed.", "GPU değişikliği doğrulanamadı.", "GPU-Änderung nicht bestätigt."));
+            actionTaken = ok ? "gpu:" + mode : "none";
+        }
+
+        async Task RunSceneAsync(string id, string confirmation)
+        {
+            var result = _occasions == null ? null : await _occasions.ExecuteOccasionAsync(id);
+            (ok, reply, detail) = VoiceReceipt(result, confirmation,
+                L("Scene unconfirmed.", "Sahne doğrulanamadı.", "Szene nicht bestätigt."));
+            actionTaken = ok ? "scene:" + id : "none";
+        }
 
         try
         {
@@ -696,18 +721,15 @@ public sealed class MobileRemoteAndVoiceAlertsService
             }
             else if (Regex.IsMatch(low, @"\b(gpu quiet|quiet mode|silent gpu|low power|sessiz mod|gpu leise)\b"))
             {
-                if (_hwTv != null) await _hwTv.SetGpuProfileAsync("Quiet");
-                actionTaken = "gpu:Quiet"; reply = L("Switched GPU profile to Quiet Efficiency.", "Ekran kartı sessiz moda alındı.", "GPU-Profil auf Leise gestellt.");
+                await ChangeGpuAsync("Quiet");
             }
             else if (Regex.IsMatch(low, @"\b(gpu tuned|max oc|performance gpu|turbo gpu|performans modu|gpu leistung)\b"))
             {
-                if (_hwTv != null) await _hwTv.SetGpuProfileAsync("Tuned");
-                actionTaken = "gpu:Tuned"; reply = L("Switched GPU profile to Tuned Performance.", "Ekran kartı maksimum performans moduna alındı.", "GPU-Profil auf Leistung gestellt.");
+                await ChangeGpuAsync("Tuned");
             }
             else if (Regex.IsMatch(low, @"\b(gpu stock|default gpu|varsayılan gpu)\b"))
             {
-                if (_hwTv != null) await _hwTv.SetGpuProfileAsync("Stock");
-                actionTaken = "gpu:Stock"; reply = L("Switched GPU profile to Stock.", "Ekran kartı varsayılan moda alındı.", "GPU-Profil auf Standard gestellt.");
+                await ChangeGpuAsync("Stock");
             }
             else if (Regex.IsMatch(low, @"\b(toggle overlay|show fps|hide fps|performance overlay|fps göster|fps gizle|overlay umschalten)\b"))
             {
@@ -726,18 +748,15 @@ public sealed class MobileRemoteAndVoiceAlertsService
             }
             else if (Regex.IsMatch(low, @"\b(movie night|cinema mode|sinema modu|kinoabend)\b"))
             {
-                if (_occasions != null) await _occasions.ExecuteOccasionAsync("movie_night");
-                actionTaken = "scene:movie_night"; reply = L("Activated Movie Night scene.", "Sinema Gecesi sahnesi etkinleştirildi.", "Kinoabend-Szene aktiviert.");
+                await RunSceneAsync("movie_night", L("Activated Movie Night scene.", "Sinema Gecesi sahnesi etkinleştirildi.", "Kinoabend-Szene aktiviert."));
             }
             else if (Regex.IsMatch(low, @"\b(couch co-?op|split screen|eşli oyun modu)\b"))
             {
-                if (_occasions != null) await _occasions.ExecuteOccasionAsync("couch_coop");
-                actionTaken = "scene:couch_coop"; reply = L("Activated Couch Co-Op scene.", "Kanepe Eşli Oyun sahnesi etkinleştirildi.", "Couch-Koop-Szene aktiviert.");
+                await RunSceneAsync("couch_coop", L("Activated Couch Co-Op scene.", "Kanepe Eşli Oyun sahnesi etkinleştirildi.", "Couch-Koop-Szene aktiviert."));
             }
             else if (Regex.IsMatch(low, @"\b(desk solo|solo gaming|masa modu)\b"))
             {
-                if (_occasions != null) await _occasions.ExecuteOccasionAsync("desk_solo");
-                actionTaken = "scene:desk_solo"; reply = L("Activated Desk Solo scene.", "Masa Oyun sahnesi etkinleştirildi.", "Desk-Solo-Szene aktiviert.");
+                await RunSceneAsync("desk_solo", L("Activated Desk Solo scene.", "Masa Oyun sahnesi etkinleştirildi.", "Desk-Solo-Szene aktiviert."));
             }
             else if (_pcPilot != null && ClassifyVoiceIntent(raw, _pcPilot.IsEnabled, _pcPilot.ShouldPauseForGaming()) is var pilotIntent
                      && pilotIntent is "pilot_mission" or "pilot_blocked_gaming")
@@ -801,7 +820,7 @@ public sealed class MobileRemoteAndVoiceAlertsService
             spoke = await SpeakTextMultilingualAsync(reply, detectedLang);
         }
 
-        var result = new VoiceCommandResult(ok, raw, route, actionTaken, reply, spoke);
+        var result = new VoiceCommandResult(ok, raw, route, actionTaken, reply, spoke, detail);
         _voiceHistory.Enqueue(result);
         while (_voiceHistory.Count > 25) _voiceHistory.TryDequeue(out _);
         _runner.Log("Voice Copilot", $"[{route}] \"{raw}\" -> {actionTaken}");

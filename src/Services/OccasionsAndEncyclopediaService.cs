@@ -302,11 +302,14 @@ public sealed class OccasionsAndEncyclopediaService
         return await ExecuteOccasionPresetInternalAsync(clone);
     }
 
-    public async Task<object> ExecuteOccasionAsync(string occasionId)
+    public Task<object> ExecuteOccasionAsync(string occasionId) =>
+        ExecuteOccasionAsync(occasionId, fromAutomation: false);
+
+    internal async Task<object> ExecuteOccasionAsync(string occasionId, bool fromAutomation)
     {
         var occ = GetOccasions().FirstOrDefault(o => o.Id.Equals(occasionId, StringComparison.OrdinalIgnoreCase));
         if (occ == null) return new { ok = false, message = $"Occasion '{occasionId}' not found." };
-        return await ExecuteOccasionPresetInternalAsync(occ);
+        return await ExecuteOccasionPresetInternalAsync(occ, fromAutomation);
     }
 
     private readonly SemaphoreSlim _sceneGate=new(1,1);
@@ -319,11 +322,18 @@ public sealed class OccasionsAndEncyclopediaService
         return prop?.GetValue(result) is true;
     }
 
+    internal static (bool Ok, string Message) StepReceipt(object? result, string accepted, string denied = "Device did not confirm the action.")
+    {
+        bool ok = StepAccepted(result);
+        var detail = result is ExecResult execution ? execution.Combined :
+            result?.GetType().GetProperty("message")?.GetValue(result) as string;
+        return (ok, string.IsNullOrWhiteSpace(detail) ? (ok ? accepted : denied) : detail.Trim());
+    }
+
     private static void Ensure(object? result)
     {
-        if(StepAccepted(result))return;
-        var detail=result?.GetType().GetProperty("message")?.GetValue(result) as string;
-        throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)?"Device did not confirm the action.":detail);
+        var receipt = StepReceipt(result, "");
+        if (!receipt.Ok) throw new InvalidOperationException(receipt.Message);
     }
 
     internal static string? Preflight(IEnumerable<OccasionStepConfig> steps,string display,bool locked)
@@ -355,7 +365,7 @@ public sealed class OccasionsAndEncyclopediaService
         return null;
     }
 
-    private async Task<object> ExecuteOccasionPresetInternalAsync(OccasionPreset occ)
+    private async Task<object> ExecuteOccasionPresetInternalAsync(OccasionPreset occ, bool fromAutomation = false)
     {
 
         if(!await _sceneGate.WaitAsync(0))return new {ok=false,message="Another scene is still running."};
@@ -444,7 +454,7 @@ public sealed class OccasionsAndEncyclopediaService
                         break;
                     }
                     case "gpu_profile":
-                        if (!string.IsNullOrEmpty(pv)) Ensure(await _hwTv.SetGpuProfileAsync(pv,captureUndo:false));
+                        if (!string.IsNullOrEmpty(pv)) Ensure(await _hwTv.SetGpuProfileAsync(pv, fromAutomation: fromAutomation, captureUndo: false));
                         break;
                     case "launch_target":
                     {

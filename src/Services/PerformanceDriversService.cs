@@ -46,8 +46,8 @@ public sealed class PerfJobStatus
 
 public sealed class PerformanceDriversService
 {
-    // Schema 3 supersedes the cached Anti-Lag and Reflex guidance from v11.0.0.
-    private const int OverviewSchema = 3;
+    // Schema 5 rechecks local kit comparisons before serving a detailed overview.
+    private const int OverviewSchema = 5;
     private readonly ProcessRunner _runner;
     private readonly HardwareAndTvService _hwTv;
     private readonly string _backupPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "perf-optimizer-backup.json");
@@ -67,6 +67,7 @@ public sealed class PerformanceDriversService
     {
         lock (_lock)
         {
+            _overviewWork.Invalidate();
             _cachedOverview = null;
             _cacheUtc = DateTime.MinValue;
             _wuCacheUtc = DateTime.MinValue;
@@ -177,7 +178,23 @@ if ($dgpu) {
 
     private DateTime _cacheUtc = DateTime.MinValue;
     private object? _cachedOverview;
-    private Task<object>? _inflightOverview;
+    // Called under _lock. A newer request owns the cache even when an older scan finishes last.
+    internal sealed class OverviewWork
+    {
+        private Task<object>? _running;
+        private bool _forced;
+        private long _generation;
+        internal void Invalidate() { _generation++; _running=null; }
+        internal bool IsCurrent(long generation) => generation==_generation;
+        internal Task<object> Start(bool force,Func<bool,long,Task<object>> scan)
+        {
+            if (_running is {IsCompleted:false} && (!force || _forced)) return _running;
+            _forced=force;
+            long generation=++_generation;
+            return _running=Task.Run(()=>scan(force,generation));
+        }
+    }
+    private readonly OverviewWork _overviewWork=new();
     private DateTime _wuCacheUtc = DateTime.MinValue;
     private object? _cachedWuUpdates;
     private readonly Lock _lock = new();
@@ -216,7 +233,8 @@ if ($dgpu) {
                     && svEl.TryGetInt32(out int schema) && schema == OverviewSchema)
                 {
                     _cachedOverview = pre;
-                    _cacheUtc = File.GetLastWriteTimeUtc(_overviewCachePath);
+                    // The disk snapshot omits per-kit comparisons. Recheck the installed kit on startup.
+                    _cacheUtc = DateTime.MinValue;
                 }
             }
         }
@@ -226,7 +244,7 @@ if ($dgpu) {
         _ = Task.Run(async () =>
         {
             await Task.Delay(1400);
-            try { await GetOverviewAsync(forceRefresh: _cachedOverview == null); } catch { }
+            try { await GetOverviewAsync(); } catch { }
         });
     }
 
@@ -468,7 +486,7 @@ if ($dgpu) {
         }
     }
 
-    private static List<(string Id, string Name, string Role, string Url, string WingetId, string Source, string[] Paths)> GetOcToolDefs()
+    internal static List<(string Id, string Name, string Role, string Url, string WingetId, string Source, string[] Paths)> GetOcToolDefs()
     {
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
@@ -481,6 +499,8 @@ if ($dgpu) {
                 new[] { Path.Combine(pf86, @"MSI Afterburner\MSIAfterburner.exe") }),
             ("rtss", "RivaTuner (RTSS)", "Frame-Time Graph & VRR Caps", "https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/", "Guru3D.RTSS", "",
                 new[] { Path.Combine(pf86, @"RivaTuner Statistics Server\RTSS.exe") }),
+            ("trixx", "Sapphire TriXX", "Fan Health on compatible SAPPHIRE NITRO+ cards", "https://www.sapphiretech.com/en/software", "", "",
+                new[] { Path.Combine(pf86, @"Sapphire TRIXX\TRIXX.exe"), Path.Combine(pf, @"Sapphire TRIXX\TRIXX.exe"), Path.Combine(gt, @"HardwareTuning\TRIXX.exe"), Path.Combine(gt, @"tools\TriXX\TRIXX.exe") }),
             ("adrenalin", "AMD Adrenalin", "Radeon Driver & Tuning", "https://www.amd.com/en/support/download/drivers.html", "", "",
                 new[] { Path.Combine(pf, @"AMD\CNext\CNext\RadeonSoftware.exe") }),
             ("ryzenmaster", "AMD Ryzen Master", "Ryzen PBO / Curve Optimizer", "https://www.amd.com/en/products/software/ryzen-master.html", "", "",
@@ -490,11 +510,11 @@ if ($dgpu) {
             ("hwinfo", "HWiNFO64", "Sensors, VRM, RAM & WHEA Monitor", "https://www.hwinfo.com/download/", "REALiX.HWiNFO", "",
                 new[] { Path.Combine(pf, @"HWiNFO64\HWiNFO64.exe"), Path.Combine(gt, @"HWiNFO64\HWiNFO64.exe") }),
             ("occt", "OCCT", "CPU / GPU / RAM Stability Stress Test", "https://www.ocbase.com/", "OCBase.OCCT.Personal", "",
-                new[] { Path.Combine(pf, @"OCCT\OCCT.exe"), Path.Combine(local, @"Microsoft\WinGet\Links\OCCT.exe"), Path.Combine(local, @"Programs\OCCT\OCCT.exe"), Path.Combine(gt, @"OCCT\OCCT.exe") }),
+                new[] { Path.Combine(pf, @"OCCT\OCCT.exe"), Path.Combine(local, @"Microsoft\WinGet\Links\OCCT.exe"), Path.Combine(local, @"Programs\OCCT\OCCT.exe"), Path.Combine(gt, @"OCCT\OCCT.exe"), Path.Combine(gt, @"HardwareTuning\OCCT.exe") }),
             ("gpuz", "GPU-Z", "BIOS, ReBAR, Bus & Driver Check", "https://www.techpowerup.com/gpuz/", "TechPowerUp.GPU-Z", "",
                 new[] { Path.Combine(pf86, @"GPU-Z\GPU-Z.exe"), Path.Combine(gt, @"GPU-Z\GPU-Z.exe") }),
             ("cpuz", "CPU-Z", "CPU Clock, RAM Timings & EXPO/XMP", "https://www.cpuid.com/softwares/cpu-z.html", "CPUID.CPU-Z", "",
-                new[] { Path.Combine(pf, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz.exe") }),
+                new[] { Path.Combine(pf, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz.exe"), Path.Combine(pf86, @"CPUID\CPU-Z\cpuz.exe"), Path.Combine(gt, @"CPU-Z\cpuz_x64.exe"), Path.Combine(gt, @"HardwareTuning\cpuz_x64.exe") }),
             ("capframex", "CapFrameX", "1% / 0.1% Low Frame-Pacing Benchmarks", "https://www.capframex.com/", "CXWorld.CapFrameX", "",
                 new[] { Path.Combine(pf86, @"CapFrameX\CapFrameX.exe"), Path.Combine(pf, @"CapFrameX\CapFrameX.exe") })
         };
@@ -722,12 +742,17 @@ if ($dgpu) {
             cur.dmDisplayFrequency = (uint)m.MaxSupportedHz;
             cur.dmFields = 0x00400000u; // DM_DISPLAYFREQUENCY
             int rc = ChangeDisplaySettingsExW(m.DeviceName, ref cur, IntPtr.Zero, 0x01u, IntPtr.Zero); // CDS_UPDATEREGISTRY
-            if (rc == 0)
-                upgraded.Add($"{m.DeviceName} ({m.Width}x{m.Height}: {m.ActiveHz}Hz -> {m.MaxSupportedHz}Hz)");
+            var after = new DEVMODEW_PERF { dmSize = (ushort)Marshal.SizeOf<DEVMODEW_PERF>() };
+            if (rc == 0 && EnumDisplaySettingsW(m.DeviceName, -1, ref after)
+                && after.dmPelsWidth == m.Width && after.dmPelsHeight == m.Height && after.dmDisplayFrequency == m.MaxSupportedHz)
+                upgraded.Add($"{m.DeviceName} ({m.Width}x{m.Height} · {m.ActiveHz} Hz → {m.MaxSupportedHz} Hz)");
         }
-        if (upgraded.Count == 0)
-            return new { ok = true, message = "All active monitors are already running at their maximum supported refresh rate!" };
-        return new { ok = true, upgraded, message = $"Upgraded {upgraded.Count} monitor(s) to max refresh rate: {string.Join(", ", upgraded)}!" };
+        int requested = monitors.Count(m => m.StuckBelowMax);
+        if (monitors.Count == 0) return new { ok = false, message = "No active display modes could be verified." };
+        if (requested == 0) return new { ok = true, message = "No eligible refresh rate changes at the active resolutions." };
+        bool confirmed = requested == upgraded.Count;
+        return new { ok = confirmed, partial = !confirmed, upgraded,
+            message = $"{upgraded.Count} of {requested} refresh changes confirmed. " + string.Join(", ", upgraded) };
     }
 
     private static (bool AccelerationOn, int Threshold1, int Threshold2, int SpeedFlag) ReadMouseAccelerationState()
@@ -746,6 +771,7 @@ if ($dgpu) {
     {
         int[] target = disableAcceleration ? new[] { 0, 0, 0 } : new[] { 6, 10, 1 };
         bool ok = SystemParametersInfoW(0x0004u, 0, target, 0x01u | 0x02u); // SPI_SETMOUSE + SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+        if (!ok) return new { ok = false, message = "Windows rejected the pointer setting." };
         try
         {
             using var k = Registry.CurrentUser.CreateSubKey(@"Control Panel\Mouse");
@@ -753,14 +779,16 @@ if ($dgpu) {
             k.SetValue("MouseThreshold1", disableAcceleration ? "0" : "6", RegistryValueKind.String);
             k.SetValue("MouseThreshold2", disableAcceleration ? "0" : "10", RegistryValueKind.String);
         }
-        catch { }
+        catch { ok = false; }
+        int[] observed = new int[3];
+        bool read = SystemParametersInfoW(0x0003u, 0, observed, 0);
+        ok = ok && read && observed.SequenceEqual(target);
         return new
         {
-            ok,
-            accelerationOn = !disableAcceleration,
-            message = disableAcceleration
-                ? "Disabled Windows 'Enhance Pointer Precision' (Mouse Acceleration OFF — true 1:1 esports aim active)!"
-                : "Re-enabled standard Windows Pointer Precision."
+            ok, partial = !ok,
+            accelerationOn = read ? observed[2] != 0 : (bool?)null,
+            message = !ok ? "Pointer setting or persistence unconfirmed. Review Windows mouse settings." :
+                disableAcceleration ? "Windows pointer acceleration is off." : "Windows pointer acceleration is on."
         };
     }
 
@@ -945,7 +973,7 @@ if ($dgpu) {
         return new { ok = true, isNvidia = true, driverVersion = drv, pState = pstate, powerDrawW = pDraw, powerLimitW = pLim, defaultLimitW = pDef, maxLimitW = pMax, checklist };
     }
 
-    private static object BuildCrossVendorReadinessChecks(string gpuName, string cpuName, int gpuBarMb, bool rebarActive, bool expoLikelyOff, string boardMfg, int hags)
+    private static object BuildCrossVendorReadinessChecks(string gpuName, string cpuName, int gpuBarMb, bool rebarActive, TuningHealth.Snapshot memory, int hags)
     {
         var monitors = AuditActiveMonitorRefreshRates();
         var stuckMons = monitors.Where(m => m.StuckBelowMax).ToList();
@@ -980,10 +1008,10 @@ if ($dgpu) {
         {
             alerts.Add(new { id = "rtx_hags_off", severity = "warn", title = "HAGS Is Disabled on GeForce RTX 40/50 Series", detail = "NVIDIA DLSS 3/4 Frame Generation requires Windows Hardware-Accelerated GPU Scheduling (HAGS) = ON.", fixAction = "setHags", fixLabel = "Enable HAGS" });
         }
-        if (expoLikelyOff)
+        if (memory.BelowReference)
         {
-            string mfgLabel = string.IsNullOrWhiteSpace(boardMfg) ? "Motherboard UEFI" : boardMfg;
-            alerts.Add(new { id = "ram_jedec_slow", severity = "warn", title = "RAM Running at Base JEDEC Speed (XMP / EXPO Likely OFF)", detail = $"Enable XMP / EXPO / DOCP in your {mfgLabel} BIOS to unlock rated memory bandwidth and boost 1% lows by 8–18%.", fixAction = "", fixLabel = "" });
+            string source = memory.TargetMt.HasValue ? "your local target" : "the previous maximum recorded for this kit";
+            alerts.Add(new { id = "ram_below_reference", severity = "warn", title = "RAM speed below reference", detail = $"Windows reports {memory.CurrentMt} MT/s, below {source} of {memory.ReferenceMt} MT/s. Check the reading and your intended memory settings.", fixAction = "", fixLabel = "" });
         }
 
         if (mpoStatus.LegacyOnly)
@@ -1769,19 +1797,16 @@ if ($dgpu) {
     {
         lock (_lock)
         {
-            if (!forceRefresh && _cachedOverview != null)
+            if (!forceRefresh && _cachedOverview != null && _cacheUtc!=DateTime.MinValue)
             {
                 // Stale-while-revalidate: return cached overview in <1ms, refresh silently after 15 min
-                if ((DateTime.UtcNow - _cacheUtc).TotalMinutes >= 15 && (_inflightOverview == null || _inflightOverview.IsCompleted))
+                if ((DateTime.UtcNow - _cacheUtc).TotalMinutes >= 15)
                 {
-                    _inflightOverview = Task.Run(RunOverviewCoreAsync);
+                    _ = _overviewWork.Start(false,RunOverviewCoreAsync);
                 }
                 return Task.FromResult(_cachedOverview);
             }
-            if (_inflightOverview != null && !_inflightOverview.IsCompleted)
-                return _inflightOverview;
-            _inflightOverview = Task.Run(RunOverviewCoreAsync);
-            return _inflightOverview;
+            return _overviewWork.Start(forceRefresh,RunOverviewCoreAsync);
         }
     }
 
@@ -1797,8 +1822,8 @@ if ($dgpu) {
         {
             if (_cachedOverview != null)
                 return _cachedOverview;
-            if (!PcProfileManager.PortableIsolatedMode && (_inflightOverview == null || _inflightOverview.IsCompleted))
-                _inflightOverview = Task.Run(RunOverviewCoreAsync);
+            if (!PcProfileManager.PortableIsolatedMode)
+                _ = _overviewWork.Start(false,RunOverviewCoreAsync);
         }
 
         string cpuName = "Processor";
@@ -1901,7 +1926,7 @@ if ($dgpu) {
         return count;
     }
 
-    private async Task<object> RunOverviewCoreAsync()
+    private async Task<object> RunOverviewCoreAsync(bool compareRam,long generation)
     {
 
         var (ppGuid, ppName) = GetActivePowerPlan();
@@ -1923,7 +1948,7 @@ $drvs = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -an
   Select-Object DeviceClass, DeviceName, Manufacturer, DriverVersion, DeviceID, HardWareID, @{n='DriverDate';e={ if($_.DriverDate){ $_.DriverDate.ToString('yyyy-MM-dd') } else { '' } }}, @{n='DriverYear';e={ if($_.DriverDate){ [int]$_.DriverDate.Year } else { 0 } }}
 $prob = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 } |
   Select-Object Name, PNPClass, Manufacturer, DeviceID, ConfigManagerErrorCode
-$ram = Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber
+$ram = Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber, DeviceLocator, SerialNumber, SMBIOSMemoryType
 $whea = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=(Get-Date).AddDays(-14) } -MaxEvents 15 |
   Select-Object @{n='time';e={$_.TimeCreated.ToString('yyyy-MM-dd HH:mm')}}, Id, @{n='msg';e={ ($_.Message -replace '\s+',' ').Trim().Substring(0, [Math]::Min(180, ($_.Message -replace '\s+',' ').Trim().Length)) }}
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
@@ -1970,6 +1995,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         var problemDevices = new List<object>();
         var disabledDevices = new List<object>();
         var ramModules = new List<object>();
+        var kit = new List<TuningHealth.Module>();
         var wheaEvents = new List<object>();
         var categorySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string cpuName = "";
@@ -1979,7 +2005,6 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         var usbSleepDevices = new List<string>();
         bool hwInfoSilentTask = false;
         int coreCount = 0, thirdPartyCount = 0, outdatedCoreCount = 0, agingCoreCount = 0;
-        bool expoLikelyOff = false;
 
         var coreClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { "DISPLAY", "NET", "MEDIA", "BLUETOOTH", "SCSIADAPTER", "SYSTEM" };
@@ -2145,14 +2170,13 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                         {
                             long cap = el.TryGetProperty("Capacity", out var cEl) && cEl.ValueKind == JsonValueKind.Number ? cEl.GetInt64() : 0;
                             int spd = el.TryGetProperty("Speed", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : 0;
-                            int cfgSpd = el.TryGetProperty("ConfiguredClockSpeed", out var csEl) && csEl.ValueKind == JsonValueKind.Number ? csEl.GetInt32() : spd;
+                            int? cfgSpd = el.TryGetProperty("ConfiguredClockSpeed", out var csEl) && csEl.ValueKind == JsonValueKind.Number
+                                && csEl.TryGetInt32(out int rate) && rate is > 0 and < 65535 ? rate : null;
                             string mfg = el.TryGetProperty("Manufacturer", out var mEl) ? (mEl.GetString() ?? "").Trim() : "";
                             string part = el.TryGetProperty("PartNumber", out var pEl) ? (pEl.GetString() ?? "").Trim() : "";
-                            bool isSolderedLpddr = part.Contains("LPDDR", StringComparison.OrdinalIgnoreCase);
-                            if (spd > 0 && cfgSpd > 0 && cfgSpd < spd) expoLikelyOff = true;
-                            // True JEDEC base-clock detection: when XMP/EXPO is OFF in BIOS, both Speed and ConfiguredClockSpeed report JEDEC 4800 (DDR5) or 2133/2400 (DDR4)!
-                            if (!isSolderedLpddr && (cfgSpd is >= 4000 and <= 4800 || cfgSpd is >= 1866 and <= 2400))
-                                expoLikelyOff = true;
+                            string Field(string name) => el.TryGetProperty(name,out var field) ? field.ToString().Trim() : "";
+                            kit.Add(new(Field("DeviceLocator"),mfg,part,Field("SerialNumber"),Field("Capacity"),
+                                Field("SMBIOSMemoryType"),cfgSpd??0));
                             ramModules.Add(new
                             {
                                 gb = Math.Round(cap / (1024.0 * 1024 * 1024), 1),
@@ -2178,6 +2202,7 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
         }
         catch (Exception ex)
         {
+            kit.Clear();
             _runner.Log("Perf & Drivers", $"Hardware probe warning: {ex.Message}");
         }
 
@@ -2194,16 +2219,20 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                 ? BuildRebarBiosGuidance(boardMfg, gpuBarMb)
                 : "Requires Above 4G Decoding = Enabled + CSM = Disabled + ReBAR = Auto/Enabled in BIOS.";
 
+        // Use the existing inventory for a read-only comparison. Keep module serials out of the payload.
+        var memory = compareRam ? TuningHealth.Read() :
+            TuningHealth.Inspect(kit.ToArray(),Environment.MachineName,boardProduct,ProcessRunner.GameToolsDir,isolated:true);
+        string memoryStatus = memory.CurrentMt == null || memory.ReferenceMt == null ? "info" : memory.BelowReference ? "warn" : "ok";
         var biosChecklist = new[]
         {
-            new { id = "expo", label = "RAM EXPO / XMP Profile Enabled", status = expoLikelyOff ? "check" : "ok", detail = expoLikelyOff ? "RAM running below rated speed — enable EXPO/XMP in BIOS." : "RAM running at configured profile speed." },
+            new { id = "ram_rate", label = "RAM speed comparison", status = memoryStatus, detail = memory.Status },
             new { id = "rebar", label = "Resizable BAR / Smart Access Memory (SAM)", status = rebarActive ? "ok" : (rebarBiosOff ? "warn" : "info"), detail = rebarDetail },
             new { id = "pbo", label = "CPU PBO / Curve Optimizer / Undervolt", status = wheaEvents.Count > 0 ? "warn" : "info", detail = wheaEvents.Count > 0 ? $"{wheaEvents.Count} WHEA error(s) in last 14 days — dial back CO/undervolt!" : "0 WHEA errors in 14 days. Tune conservatively in BIOS and verify with OCCT/HWiNFO64." },
             new { id = "gpu_oc", label = "GPU Tuning / Undervolt Profile", status = hw.GpuName.Contains("AMD", StringComparison.OrdinalIgnoreCase) ? "ok" : "info", detail = hw.GpuName.Contains("AMD", StringComparison.OrdinalIgnoreCase) ? $"AMD ADL2 direct profiles supported (current: {_hwTv.GetCurrentGpuProfile()})." : "Use MSI Afterburner or vendor tuner for NVIDIA/Intel GPUs." }
         };
 
         var rigBlueprint = UniversalPlatformResolver.BuildHardwareOptimalRigBlueprint(cpuName, hw.GpuName);
-        var crossVendorChecks = BuildCrossVendorReadinessChecks(hw.GpuName, cpuName, gpuBarMb, rebarActive, expoLikelyOff, boardMfg, hags);
+        var crossVendorChecks = BuildCrossVendorReadinessChecks(hw.GpuName, cpuName, gpuBarMb, rebarActive, memory, hags);
         var optimizationAudit = BuildLiveOptimizationReadinessAudit(
             rigBlueprint,
             ppGuid,
@@ -2269,7 +2298,13 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
                 hagsLabel = hags == 2 ? "Enabled (ON)" : hags == 1 ? "Disabled (OFF)" : "Windows Default"
             },
             shaderCache = new { totalMb = cacheMb, fileCount = cacheFiles, folders = cacheFolders },
-            ram = new { modules = ramModules, totalGb = ramModules.Sum(x => (double)(x.GetType().GetProperty("gb")?.GetValue(x) ?? 0.0)), expoLikelyOff },
+            ram = new
+            {
+                modules = ramModules,
+                totalGb = ramModules.Sum(x => (double)(x.GetType().GetProperty("gb")?.GetValue(x) ?? 0.0)),
+                currentMt = memory.CurrentMt, referenceMt = memory.ReferenceMt, targetMt = memory.TargetMt,
+                belowReference = memory.BelowReference
+            },
             stability = new { wheaCount14d = wheaEvents.Count, events = wheaEvents, healthy = wheaEvents.Count == 0 },
             drivers = new
             {
@@ -2300,17 +2335,21 @@ $hwTask = [bool](Get-ScheduledTask -TaskName 'HWiNFO64' -ErrorAction SilentlyCon
 
         lock (_lock)
         {
+            if (!_overviewWork.IsCurrent(generation)) return payload;
             _cachedOverview = payload;
             _cacheUtc = DateTime.UtcNow;
         }
+        // A comparison applies only to this PC and the currently observed kit.
+        if (memory.ReferenceMt.HasValue) return payload;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_overviewCachePath)!);
-            string tmp = _overviewCachePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(payload), new UTF8Encoding(false));
-            File.Move(tmp, _overviewCachePath, overwrite: true);
+            string json=JsonSerializer.Serialize(payload);
+            lock (_lock)
+            {
+                if (_overviewWork.IsCurrent(generation)) AtomicJsonStore.WriteText(_overviewCachePath,json);
+            }
         }
-        catch { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
         return payload;
     }
 
@@ -2720,7 +2759,7 @@ try {{
                 : (scope.Equals("all", StringComparison.OrdinalIgnoreCase) ? allDefs : GetOcToolDefs());
             foreach (var def in pool)
             {
-                if (string.IsNullOrEmpty(def.WingetId)) continue;
+                if (string.IsNullOrEmpty(def.WingetId) || HardwareCompanions.IsOptional(def.Id)) continue;
                 if (def.Paths.Any(File.Exists)) continue;
                 string srcArg = string.IsNullOrEmpty(def.Source) ? "" : $" --source {def.Source}";
                 targets.Add((def.Name, $"install --id {def.WingetId} -e{srcArg} --accept-source-agreements --accept-package-agreements --disable-interactivity"));
@@ -2772,19 +2811,29 @@ try {{
             SavedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
         };
         Directory.CreateDirectory(Path.GetDirectoryName(_backupPath)!);
-        File.WriteAllText(_backupPath, JsonSerializer.Serialize(bk, UccJson.Indented), new UTF8Encoding(false));
+        AtomicJsonStore.WriteText(_backupPath, JsonSerializer.Serialize(bk, UccJson.Indented));
     }
+
+    internal static bool PlanMatches(string requested, string current, int? exitCode)
+        => exitCode == 0 && Guid.TryParseExact(requested,"D",out var expected) && expected != Guid.Empty &&
+            Guid.TryParseExact(current,"D",out var actual) && actual == expected;
 
     private static void SetPowerPlanGuid(string guid)
     {
-        using var p = Process.Start(new ProcessStartInfo("powercfg", $"/setactive {guid}")
+        if (!Guid.TryParseExact(guid, "D", out var plan) || plan == Guid.Empty)
+            throw new InvalidOperationException("The saved power plan is invalid.");
+        using var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"powercfg.exe"), $"/setactive {plan:D}")
         {
             UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
+            CreateNoWindow = true
         });
-        p?.WaitForExit(4000);
+        if (p == null || !p.WaitForExit(4000))
+        {
+            try { p?.Kill(); } catch { }
+            throw new InvalidOperationException("Power plan request timed out. Check the active plan before retrying.");
+        }
+        if (!PlanMatches(guid, GetActivePowerPlan().Guid, p.ExitCode))
+            throw new InvalidOperationException("Windows did not confirm the requested power plan. Review the current selection.");
     }
 
     private static string EnsureUltimatePlanGuid()
@@ -2810,11 +2859,46 @@ try {{
     {
         using var k = Registry.CurrentUser.CreateSubKey(sub);
         k.SetValue(name, value, RegistryValueKind.DWord);
+        if (k.GetValue(name) is not int observed || observed != value)
+            throw new InvalidOperationException($"Windows did not confirm {name}.");
     }
+
+    internal static object RestoreOptimizer(PerfOptimizerBackup backup,Action<string> setPlan,
+        Action<string,string,int> writeValue,Action removeBackup)
+    {
+        var pending=new List<string>();
+        int restored=0;
+        void Restore(string name,Action apply)
+        {
+            try { apply(); restored++; }
+            catch (Exception ex) { pending.Add($"{name} ({ex.Message})"); }
+        }
+        Restore("power plan",()=>setPlan(backup.PowerPlanGuid));
+        void RestoreValue(string key,string name,int value)
+        {
+            if (value>=0) Restore(name,()=>writeValue(key,name,value));
+        }
+        RestoreValue(@"Software\Microsoft\GameBar","AllowAutoGameMode",backup.AllowAutoGameMode);
+        RestoreValue(@"Software\Microsoft\GameBar","AutoGameModeEnabled",backup.AutoGameModeEnabled);
+        RestoreValue(@"Software\Microsoft\Windows\CurrentVersion\GameDVR","AppCaptureEnabled",backup.AppCaptureEnabled);
+        if (pending.Count==0)
+        {
+            try { removeBackup(); }
+            catch (Exception ex) { pending.Add($"backup removal ({ex.Message})"); }
+        }
+        if (pending.Count>0)
+            return new {ok=false,partial=restored>0,message=$"Backup retained. Check {string.Join(", ",pending)}."};
+        return new {ok=true,message=$"Restored the saved power plan selection and recorded Game Bar/capture values from {backup.SavedAt}. Other preset changes are outside this backup."};
+    }
+
+    internal static object OptimizationFailure(Exception ex,bool presetStarted) =>
+        new {ok=false,partial=presetStarted,message=$"Optimization failed: {ex.Message}"+
+            (presetStarted?" Some settings may have changed. Undo covers the saved power plan selection and three Game Bar/capture values only.":"")};
 
     public object ApplyOptimization(string action, JsonElement body)
     {
         lock (_lock) _cachedOverview = null;
+        bool presetStarted=false;
         try
         {
             switch (action)
@@ -2822,6 +2906,8 @@ try {{
                 case "applyOptimalPreset":
                     SaveBackupIfMissing();
                     var presetBp = UniversalPlatformResolver.BuildHardwareOptimalRigBlueprint();
+                    // Issuing a command can change Windows even when its subsequent readback fails.
+                    presetStarted=true;
                     string maxGuid = presetBp.IsDualCcdAsymmetricX3D
                         ? "381b4222-f694-41f0-9685-ff5bb260df2e"
                         : EnsureUltimatePlanGuid();
@@ -2834,13 +2920,16 @@ try {{
                     WriteHkcuDword(@"System\GameConfigStore", "GameDVR_Enabled", 0);
                     WriteHkcuDword(@"System\GameConfigStore", "GameDVR_FSEBehaviorMode", 0);
                     WriteHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0);
-                    try { ApplyRawMouseAccelerationToggle(true); } catch { }
-                    try { ApplyMaxMonitorRefreshRates(); } catch { }
-                    string planDesc = presetBp.IsDualCcdAsymmetricX3D
-                        ? "Dual-CCD 3D V-Cache Safe Balanced + Core Parking ON"
-                        : "Ultimate Performance + 100% Core Unpark + CPPC2/SpeedShift";
-                    _runner.Log("Perf Optimizer", $"Applied Hardware-Adaptive Preset ({planDesc}) + PCIe/USB Zero-Sleep + 1:1 Raw Mouse + Max Hz + Game Mode ON + GameDVR OFF (Undo backup saved).");
-                    return new { ok = true, message = $"Applied Hardware-Adaptive Whole-PC Preset ({planDesc} + Zero-Sleep PCIe/USB + 1:1 Raw Mouse + Max Hz + Game Mode ON + GameDVR OFF). Undo backup saved!" };
+                    var pending = new List<string>();
+                    try { if (!GraphicsRepairReceipt.Completed(ApplyRawMouseAccelerationToggle(true))) pending.Add("mouse"); }
+                    catch { pending.Add("mouse"); }
+                    try { if (!GraphicsRepairReceipt.Completed(ApplyMaxMonitorRefreshRates())) pending.Add("refresh rate"); }
+                    catch { pending.Add("refresh rate"); }
+                    if (!PlanMatches(maxGuid, GetActivePowerPlan().Guid, 0)) pending.Add("power plan");
+                    string result = pending.Count == 0 ? "Preset commands completed." : "Check " + string.Join(", ", pending) + ".";
+                    result += " Check the hardware audit for active settings. Undo covers the saved power plan selection and three Game Bar/capture values only.";
+                    _runner.Log("Perf Optimizer", result, isError: pending.Count != 0);
+                    return new { ok = pending.Count == 0, partial = pending.Count != 0, message = result };
 
                 case "setPowerPlan":
                 {
@@ -2968,12 +3057,7 @@ try {{
                         return new { ok = false, message = "No saved optimizer backup found yet." };
                     var bk = JsonSerializer.Deserialize<PerfOptimizerBackup>(File.ReadAllText(_backupPath));
                     if (bk == null) return new { ok = false, message = "Backup file unreadable." };
-                    if (!string.IsNullOrWhiteSpace(bk.PowerPlanGuid)) SetPowerPlanGuid(bk.PowerPlanGuid);
-                    if (bk.AllowAutoGameMode >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AllowAutoGameMode", bk.AllowAutoGameMode);
-                    if (bk.AutoGameModeEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\GameBar", "AutoGameModeEnabled", bk.AutoGameModeEnabled);
-                    if (bk.AppCaptureEnabled >= 0) WriteHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", bk.AppCaptureEnabled);
-                    File.Delete(_backupPath);
-                    return new { ok = true, message = $"Restored original Power Plan ({bk.PowerPlanName}) & Game Mode/DVR settings from {bk.SavedAt}." };
+                    return RestoreOptimizer(bk,SetPowerPlanGuid,WriteHkcuDword,()=>File.Delete(_backupPath));
                 }
 
                 default:
@@ -2982,7 +3066,7 @@ try {{
         }
         catch (Exception ex)
         {
-            return new { ok = false, message = $"Optimization failed: {ex.Message}" };
+            return OptimizationFailure(ex,presetStarted);
         }
     }
 
@@ -3602,6 +3686,8 @@ Remove-Item -LiteralPath '{escSelf}' -Force -ErrorAction SilentlyContinue
 
     public object LaunchOcTool(string id)
     {
+        if (string.Equals(id,"v-amd",StringComparison.OrdinalIgnoreCase))id="adrenalin";
+        if (HardwareCompanions.IsOptional(id))return HardwareCompanions.OpenPreferred(id);
         var all = GetOcToolDefs().Concat(GetVendorUpdaterDefs());
         foreach (var def in all)
         {
@@ -4916,8 +5002,9 @@ try {{
             }
 
             // 6a) Live Idle VRAM Pressure
-            double vramPct = gpuProbe.VramTotalGb > 0 ? Math.Round(100.0 * gpuProbe.VramUsedGb / gpuProbe.VramTotalGb, 1) : 0;
-            if (gpuProbe.VramUsedGb >= 3.0 || vramPct >= 25.0)
+            double? vramPct = gpuProbe.VramTotalGb > 0 && gpuProbe.VramUsedGb is double used
+                ? Math.Round(100.0 * used / gpuProbe.VramTotalGb, 1) : null;
+            if (gpuProbe.VramUsedGb is double vramUsed && vramPct.HasValue && (vramUsed >= 3.0 || vramPct >= 25.0))
             {
                 var biggest = topVramList.FirstOrDefault();
                 string extra = biggest != null ? $" Top consumer: {biggest.name} ({biggest.vramMb:0} MB)." : "";
@@ -4925,9 +5012,9 @@ try {{
                     "vram_pressure",
                     "vram",
                     gpuProbe.VramUsedGb >= 5.0 || vramPct >= 40 ? "critical" : "warn",
-                    $"High Dedicated VRAM Held Before Gaming ({gpuProbe.VramUsedGb.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} / {gpuProbe.VramTotalGb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB • {vramPct:0}%)",
-                    $"Leaves only {Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb).ToString("0.1", System.Globalization.CultureInfo.InvariantCulture)} GB free for 4K Ultra textures/RT before PCIe thrashing.{extra}",
-                    "Reclaims multi-GB VRAM & eliminates texture-streaming stutter",
+                    $"High Dedicated VRAM Held Before Gaming ({vramUsed.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} / {gpuProbe.VramTotalGb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB • {vramPct:0}%)",
+                    $"Leaves only {Math.Max(0, gpuProbe.VramTotalGb - vramUsed).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} GB of unused dedicated video memory. Compare frame times before closing any apps.{extra}",
+                    "Check for memory pressure during gameplay",
                     gpuProbe.HasHybridIgpu ? "offloadBgVram" : "infoOnly",
                     "vram_offload",
                     needsAdmin: false,
@@ -5084,7 +5171,7 @@ try {{
 
             int effectiveRgbCount = rgbConflictIgnored && rgbStacks.Count >= 2 ? 1 : rgbStacks.Count;
             var (score, tier) = ComputeStutterReadinessScore(
-                gpuProbe.VramUsedGb, gpuProbe.VramTotalGb, ramUsedPct, memCompressionMb,
+                gpuProbe.VramUsedGb ?? 0, gpuProbe.VramUsedGb.HasValue ? gpuProbe.VramTotalGb : 0, ramUsedPct, memCompressionMb,
                 effectiveRgbCount, activeVpns.Count, activeActionableFindings,
                 mpoDisabled, gameDvrOff, vbsHvci);
 
@@ -5102,7 +5189,7 @@ try {{
                     vendor = gpuProbe.GpuVendor,
                     usedGb = gpuProbe.VramUsedGb,
                     totalGb = gpuProbe.VramTotalGb,
-                    freeGb = Math.Round(Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb), 2),
+                    freeGb = vramPct.HasValue ? Math.Round(Math.Max(0, gpuProbe.VramTotalGb - gpuProbe.VramUsedGb.GetValueOrDefault()), 2) : (double?)null,
                     usedPct = vramPct,
                     sharedMb = gpuProbe.VramSharedMb,
                     gpu3dPct = gpuProbe.TotalGpu3dPct,
