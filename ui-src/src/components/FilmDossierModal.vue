@@ -985,6 +985,9 @@ function onFilmAdvisoriesUpdated(patch) {
           </section>
           <section v-if="section==='player'">
             <h3>{{ tx('TV connected to this PC','TV am PC','Bilgisayara bağlı TV') }}</h3>
+            <p>{{ tx('These scenes use mpv and your assigned Windows outputs. Two outputs mirror all PC audio and may have different delays.',
+             'Diese Modi nutzen mpv und die gewählten Windows-Ausgänge. Zwei Ausgänge spiegeln den gesamten PC-Ton, eventuell zeitversetzt.',
+             'Bu modlar mpv ve seçili Windows çıkışlarını kullanır. İki çıkış tüm bilgisayar sesini farklı gecikmelerle yansıtabilir.') }}</p>
             <div class="line">
               <button :disabled="busy" @click="playFilm('TvSpeakersCinema')">{{ tx('TV speakers','TV-Lautsprecher','TV hoparlörleri') }}</button>
               <button :disabled="busy" @click="playFilm('TvPlusSpeakersCinema')">{{ tx('TV + room speakers','TV + Raumlautsprecher','TV + oda hoparlörleri') }}</button>
@@ -1010,7 +1013,7 @@ function onFilmAdvisoriesUpdated(patch) {
                 <button @click="subFileInput.click()">{{ tx('Import file','Datei importieren','Dosya al') }}</button>
                 <input hidden ref="subFileInput" type="file" accept=".srt,.zip,.ass,.ssa,.vtt,.sub" @change="onSubFilePicked">
               </div>
-              <small>SRT · ASS · SSA · VTT · MicroDVD SUB · ZIP → SRT · {{ tx('Check language and edition. Timing needs verification.','Sprache, Fassung und Timing prüfen.','Dili, sürümü ve zamanlamayı kontrol edin.') }}</small>
+              <small>SRT · ASS · SSA · VTT · MicroDVD SUB · ZIP → SRT · {{ tx('SRT conversion may lose styling and placement. Check the language, cut and timing.','Bei der SRT-Konvertierung können Formatierung und Position verloren gehen. Sprache, Fassung und Timing prüfen.','SRT dönüşümünde biçim ve konum kaybolabilir. Dili, sürümü ve zamanlamayı kontrol edin.') }}</small>
               <div v-if="archive" class="line">
                 <label>ZIP<select v-model="archiveEntry"><option disabled :value="null">{{ tx('Choose file','Datei wählen','Dosya seç') }}</option><option v-for="item in archive.choices" :key="item.index" :value="item.index">{{ item.name }} · {{ item.length }} B</option></select></label>
                 <button :disabled="archiveEntry==null" @click="onSubFilePicked()">{{ tx('Import selected','Auswahl importieren','Seçileni al') }}</button>

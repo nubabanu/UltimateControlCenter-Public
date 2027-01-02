@@ -1271,7 +1271,7 @@ public sealed partial class CinemaAndSystemService
     {
         Directory.CreateDirectory(_castCacheDir);
         string safeKey = !string.IsNullOrWhiteSpace(imdbId) ? Regex.Replace(imdbId.Trim(), @"[^a-zA-Z0-9_-]", "") : Regex.Replace(filmId, @"[^a-zA-Z0-9_-]", "");
-        string cacheFile = Path.Combine(_castCacheDir, $"{safeKey}.json");
+        string cacheFile = Path.Combine(_castCacheDir, $"{safeKey}.people.json");
 
         if (!forceRefresh && File.Exists(cacheFile))
         {
@@ -1348,7 +1348,7 @@ public sealed partial class CinemaAndSystemService
                 try
                 {
                     string sparql = $@"
-SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
+SELECT DISTINCT ?kind ?person ?personLabel ?roleLabel ?img ?ord WHERE {{
   ?film wdt:P345 ""{cleanImdb}"" .
   {{
     ?film p:P57 ?stmt . ?stmt ps:P57 ?person .
@@ -1376,8 +1376,8 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                         string raw = await resp.Content.ReadAsStringAsync(cts.Token);
                         var bindings = JsonNode.Parse(raw)?["results"]?["bindings"]?.AsArray();
 
-                        var dirMap = new Dictionary<string, (string Role, string Img, int Ord)>(StringComparer.OrdinalIgnoreCase);
-                        var castMap = new Dictionary<string, (string Role, string Img, int Ord)>(StringComparer.OrdinalIgnoreCase);
+                        var dirMap = new Dictionary<string, (string Name, string Role, string Img, int Ord)>(StringComparer.OrdinalIgnoreCase);
+                        var castMap = new Dictionary<string, (string Name, string Role, string Img, int Ord)>(StringComparer.OrdinalIgnoreCase);
 
                         if (bindings != null)
                         {
@@ -1392,13 +1392,14 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                                 int ord = int.TryParse(row?["ord"]?["value"]?.GetValue<string>(), out int oVal) ? oVal : 9999;
 
                                 var target = kind == "director" ? dirMap : castMap;
-                                if (!target.TryGetValue(name, out var prev))
+                                string personKey=row?["person"]?["value"]?.ToString()??name;
+                                if (!target.TryGetValue(personKey, out var prev))
                                 {
-                                    target[name] = (role, img, ord);
+                                    target[personKey] = (name, role, img, ord);
                                 }
                                 else
                                 {
-                                    target[name] = (
+                                    target[personKey] = (name,
                                         !string.IsNullOrEmpty(prev.Role) ? prev.Role : role,
                                         !string.IsNullOrEmpty(prev.Img) ? prev.Img : img,
                                         Math.Min(prev.Ord, ord));
@@ -1410,7 +1411,7 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                             .OrderBy(kv => kv.Value.Ord)
                             .ThenByDescending(kv => kv.Value.Img.Length > 0)
                             .Take(6)
-                            .Select(kv => new CastMemberDto(kv.Key, "Director", kv.Value.Img, "director"))
+                            .Select(kv => new CastMemberDto(kv.Value.Name, "Director", kv.Value.Img, "director"))
                             .ToList();
 
                         cast = castMap
@@ -1418,7 +1419,7 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                             .ThenByDescending(kv => kv.Value.Role.Length > 0 ? 1 : 0)
                             .ThenByDescending(kv => kv.Value.Img.Length > 0 ? 1 : 0)
                             .Take(24)
-                            .Select(kv => new CastMemberDto(kv.Key, kv.Value.Role, kv.Value.Img, "cast"))
+                            .Select(kv => new CastMemberDto(kv.Value.Name, kv.Value.Role, kv.Value.Img, "cast"))
                             .ToList();
                     }
                 }
@@ -1518,7 +1519,7 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                 AtomicJsonStore.WriteJson(cacheFile, payload);
                 if (!string.IsNullOrWhiteSpace(cleanImdb) && !safeKey.Equals(cleanImdb, StringComparison.OrdinalIgnoreCase))
                 {
-                    string byImdbFile = Path.Combine(_castCacheDir, $"{cleanImdb}.json");
+                    string byImdbFile = Path.Combine(_castCacheDir, $"{cleanImdb}.people.json");
                     if (!File.Exists(byImdbFile))
                         AtomicJsonStore.WriteJson(byImdbFile, payload);
                 }
