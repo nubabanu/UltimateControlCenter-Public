@@ -389,7 +389,7 @@ test('One playable film card replaces the matching saved entry and subtitle tool
     files: fetched ? [{ filePath: 'C:/Fixture/title.de.srt', fileName: 'title.de.srt' }] : [] } }));
   await page.route('**/api/cinema/subpatch', r => {
     fetched = true;
-    return r.fulfill({ json: { ok: true, synced: false, externalSubLangs: ['DE'], message: 'Timing is unverified' } });
+    return r.fulfill({ json: { ok: true, synced: false, externalSubLangs: ['DE'], message: 'Timing is unverified', source:'Fixture provider', savedPath:'C:/Fixture/title.de.srt' } });
   });
   await page.route('**/api/discover/film-poster', r => r.fulfill({ json: { posterUrl: '' } }));
   await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
@@ -449,6 +449,7 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await expect(panel.getByLabel('Subtitle file to edit')).toHaveValue('C:/Fixture/title.de.srt');
   await expect(page.locator('option', { hasText: 'title.de.srt' })).toHaveCount(1);
   await expect(page.locator('.modal-box').getByText('Timing is unverified', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Fixture provider')).toBeVisible();
   await panel.getByText('Transcribe audio with Whisper').click();
   await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeDisabled();
   await panel.getByLabel('Source audio').selectOption('1');
@@ -460,6 +461,8 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   });
   await panel.getByRole('button',{name:'Transcribe locally'}).click();
   await expect(panel.getByText('Transcription fixture')).toBeVisible();
+  await expect(panel.getByText('Fixture provider')).toHaveCount(0);
+  await expect(panel.getByText('Whisper',{exact:true})).toHaveCount(0);
   expect(transcripts).toEqual([{path:film.filePath,lang:'auto',audioStreamIndex:1}]);
   if (process.env.UCC_FILM_VISUAL) await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-desktop.png'});
   await page.setViewportSize({width:390,height:820});

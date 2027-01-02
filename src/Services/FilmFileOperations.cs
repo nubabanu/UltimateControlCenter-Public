@@ -230,8 +230,9 @@ public sealed partial class CinemaAndSystemService
     internal static bool LanguageMatches(string? tag,string language)
     {
         string prefix=(tag??"").Trim().Split('-','_')[0].ToLowerInvariant();
-        return prefix == language || (SubLangMap.TryGetValue(language,out var info) && prefix == info.Iso3)
-            || (language,prefix) is ("de","deu" or "ger") or ("fr","fra" or "fre") or ("nl","dut" or "nld") or ("zh","zho" or "chi");
+        return prefix.Equals(language,StringComparison.OrdinalIgnoreCase) ||
+            (SubLangMap.TryGetValue(language,out var info) && CanonicalAudioTag(prefix)==CanonicalAudioTag(info.Iso3)) ||
+            (language=="zh" && CanonicalAudioTag(prefix)=="chi");
     }
 
     private static string DubDestination(string video, string lang) =>

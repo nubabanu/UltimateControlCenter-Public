@@ -371,18 +371,22 @@ async function playFilm(player='SmartCinema',startFromZero=false, dub=null) {
   } catch(e){status.value=tx('Playback failed','Wiedergabe fehlgeschlagen','Oynatma başarısız')+' · '+e.message;}
   finally {launching.value=false;}
 }
+function clearSubtitleResult() {
+  evidence.value=null;
+  subStatusBanner.value=null;
+}
 async function generateWhisper(cloud) {
   if(!current() || busy.value || audioIndex.value==null)return;
   if(cloud && !await askConfirm({title:tx('Send audio to the configured provider?','Ton an den eingerichteten Anbieter senden?','Ses sağlayıcıya gönderilsin mi?'),
     message:tx('The configured fallback policy applies.','Die eingestellte Ausweichregel gilt.','Yapılandırılan yedekleme kuralı uygulanır.')}))return;
   if(!current())return;
   whisperBusy.value=true;
-  subStatusBanner.value=null;
+  clearSubtitleResult();
   try {
     const r=await api(cloud?'/api/wave5/gpu-media/subtitles':'/api/wave4/cinema/whisper-srt',
       {path:film.value.filePath,lang:spoken.value,audioStreamIndex:audioIndex.value});
     if(!current())return;
-    evidence.value={...r,savedPath:r.srtPath,source:r.provider||'Whisper'};
+    evidence.value=r.ok?{...r,savedPath:r.srtPath,source:r.provider||'Whisper'}:null;
     subStatusBanner.value={ok:r.ok,warn:true,text:r.message};
     if(r?.ok)await loadSubAndDubState(film.value,r.srtPath);
   } catch(e){alignmentError(e);}
@@ -413,6 +417,7 @@ async function runSubAutoAlign(dryRun = true, explicitShift = null) {
   }
   const current = () => version === alignmentVersion && payload.path === film.value?.filePath && payload.subPath === selectedAlignSub.value;
   alignBusy.value = true;
+  clearSubtitleResult();
   try {
     if (typeof explicitShift === 'number') {
       if (!Number.isInteger(explicitShift)) return notify('Enter a whole number of milliseconds.', true);
@@ -446,6 +451,7 @@ async function restoreContent() {
   if(!selectedFile.value?.hasContentBackup || !await askConfirm({title:tx('Restore previous subtitle?','Vorherige Untertitel wiederherstellen?','Önceki altyazı geri yüklensin mi?'),message:subPath}))return;
   if(!current() || selectedAlignSub.value!==subPath)return;
   alignBusy.value=true;
+  clearSubtitleResult();
   try {
     const r=await api('/api/cinema/restore-subtitle',{path:film.value.filePath,subPath});
     subStatusBanner.value={ok:r.ok,text:r.message};
@@ -460,6 +466,7 @@ async function rollbackAlignedSub() {
   const subPath = selectedAlignSub.value;
   const current = () => version === alignmentVersion && subPath === selectedAlignSub.value;
   alignBusy.value = true;
+  clearSubtitleResult();
   try {
     if (!await askConfirm({ title: tx('Restore the original subtitle?','Original wiederherstellen?','Orijinal altyazı geri yüklensin mi?'), message: subPath,
       confirmText: tx('Restore','Wiederherstellen','Geri yükle') }) || !current()) return;
@@ -478,6 +485,7 @@ async function healSelectedSrt() {
   if(!selectedFile.value || !await askConfirm({title:tx('Check and repair this subtitle?','Diese Untertitel prüfen und reparieren?','Bu altyazı kontrol edilip onarılsın mı?'),message:selectedAlignSub.value}))return;
   if (!current() || !film.value?.filePath || alignBusy.value || subBusy.value || whisperBusy.value) return;
   alignBusy.value = true;
+  clearSubtitleResult();
   try {
 
     const r = await api('/api/cinema/subtitles/heal', {
@@ -503,6 +511,7 @@ async function translateSelectedSrt(targetLang) {
   if(!current() || path!==selectedAlignSub.value)return;
   if (!selectedAlignSub.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   alignBusy.value = true;
+  clearSubtitleResult();
   try {
 
     const r = await api('/api/wave5/locales/translate', {
@@ -522,8 +531,7 @@ async function patchSub() {
   if (!film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   const target = film.value;
   subBusy.value = true;
-  evidence.value=null;
-  subStatusBanner.value = null;
+  clearSubtitleResult();
   try {
 
     const r = await api('/api/cinema/subpatch', {
@@ -578,6 +586,7 @@ async function onSubFilePicked(ev) {
         headers:{'X-UCC-Token':TOKEN,'Content-Type':'application/octet-stream'},body:file});
       return resp.json();
     }
+    clearSubtitleResult();
     let r=await send();
     if(!current())return;
     if(r.choices) {archive.value={file,choices:r.choices};return;}
@@ -588,7 +597,7 @@ async function onSubFilePicked(ev) {
       r=await send();
     }
     if(!current())return;
-    evidence.value=r;
+    evidence.value=r.ok?r:null;
     subStatusBanner.value={ok:!!r.ok,warn:!!r.ok,text:r.message};
     if(r.ok){
       archive.value=null;
@@ -1026,7 +1035,7 @@ function onFilmAdvisoriesUpdated(patch) {
             <fieldset v-if="alignSubFiles.length" :disabled="busy">
               <legend>{{ tx('Review timing','Timing prüfen','Zamanlamayı kontrol et') }}</legend>
               <label>{{ tx('Subtitle file to edit','Zu bearbeitende Datei','Düzenlenecek dosya') }}
-                <select v-model="selectedAlignSub" @change="subStatusBanner=null">
+                <select v-model="selectedAlignSub" @change="clearSubtitleResult">
                   <option disabled value="">{{ tx('Choose file','Datei wählen','Dosya seç') }}</option>
                   <option v-for="file in alignSubFiles" :key="file.filePath" :value="file.filePath">{{ file.fileName }}</option>
                 </select>

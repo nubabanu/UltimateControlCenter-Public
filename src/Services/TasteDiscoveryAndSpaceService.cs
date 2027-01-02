@@ -268,10 +268,19 @@ public sealed partial class TasteDiscoveryAndSpaceService
         return dict;
     }
 
+    internal static JsonElement SaveFilmStatus(CinemaAndSystemService cinema,string itemId,string status) =>
+        JsonSerializer.SerializeToElement(cinema.SaveFilmReview(itemId,null,null,null,null,watchStatus:status));
+
     // --- UPDATE ITEM PROGRESS / RATING + TRANSPARENT TASTE LEARNING ---
     public object UpdateItemStatusOrRating(string domain, string itemId, string? status, string? rating, int? progressPct, string? note, List<string>? itemGenres)
     {
         var ledger = GetLedger();
+        bool film=domain.Equals("film",StringComparison.OrdinalIgnoreCase);
+        if(film && status!=null)
+        {
+            var result=SaveFilmStatus(_cinemaSvc,itemId,status);
+            if(!result.GetProperty("ok").GetBoolean())return result;
+        }
         var map = domain.ToLowerInvariant() switch
         {
             "film" => ledger.Films,
@@ -291,11 +300,11 @@ public sealed partial class TasteDiscoveryAndSpaceService
             entry.Status = status;
             if (status is "finished" or "mastered") entry.ProgressPct = 100;
             else if (status == "in_progress" && entry.ProgressPct >= 100) entry.ProgressPct = 50;
-            if (domain.Equals("film", StringComparison.OrdinalIgnoreCase))
-                _cinemaSvc.SetFilmWatchedExplicit(itemId, status == "finished");
         }
         if (rating != null) entry.Rating = rating;
         if (progressPct.HasValue) entry.ProgressPct = Math.Clamp(progressPct.Value, 0, 100);
+        if(film && status=="unstarted")entry.ProgressPct=0;
+        if(film && status=="finished")entry.ProgressPct=100;
         if (note != null) entry.Note = note;
         entry.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
         SaveLedger();

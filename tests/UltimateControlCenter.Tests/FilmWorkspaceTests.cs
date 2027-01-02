@@ -78,9 +78,89 @@ public sealed class FilmWorkspaceTests : IDisposable
             new() { ["Feature.mkv"]=entry }));
         CinemaAndSystemService.ApplyFilmStatus(st,"x","unstarted",null,110);
         Assert.Equal(("unstarted","",false,0L),CinemaAndSystemService.DisplayProgress(st,"x",entry,"finished"));
+        Assert.Equal(("in_progress","00:05:01",true,111L),CinemaAndSystemService.DisplayProgress(st,"x",entry with {LastOpenedTs=111}));
         CinemaAndSystemService.ApplyFilmStatus(st,"x","in_progress","",120);
         Assert.Equal(("in_progress","",false,120L),CinemaAndSystemService.DisplayProgress(st,"x",entry,"finished"));
         Assert.Equal(("in_progress","00:05:01",true,150L),CinemaAndSystemService.DisplayProgress(st,"x",entry with {LastOpenedTs=150}));
+    }
+
+    [Fact]
+    public void MpcStartKeepsTheNewPositionWithAFixedLastOpened()
+    {
+        var st=new CinemaUserState();
+        string file=Path.Combine(folder.FullName,"Feature.mkv");
+        string key=CinemaAndSystemService.NormalizeCatalogJunctionPath(file).ToLowerInvariant();
+        string id=Convert.ToHexString(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(key)))[..12].ToLowerInvariant();
+        var prior=new CinemaAndSystemService.MpcHistoryEntry(file,300000,"00:05:00",142);
+        CinemaAndSystemService.ApplyFilmStatus(st,id,"unstarted",null,141);
+        Assert.Equal(300000,CinemaAndSystemService.ResolveBestResumeMs(file,st,history:new(){[key]=prior}));
+        st.WatchStatus[id]="in_progress";
+        CinemaAndSystemService.RecordStartOver(st,id,142,prior);
+        Assert.Equal(0,CinemaAndSystemService.ResolveBestResumeMs(file,st,history:new(){[key]=prior}));
+        var sameSession=prior with {PositionMs=65000,ResumeFormatted="00:01:05"};
+        Assert.Equal(65000,CinemaAndSystemService.ResolveBestResumeMs(file,st,history:new(){[key]=sameSession}));
+        Assert.Equal("00:01:05",CinemaAndSystemService.DisplayProgress(st,id,sameSession).Resume);
+        CinemaAndSystemService.ApplyFilmStatus(st,id,"unstarted",null,143);
+        Assert.Equal(0,CinemaAndSystemService.ResolveBestResumeMs(file,st,history:new(){[key]=sameSession}));
+    }
+
+    [Fact]
+    public void FilmLedgerResetRemainsUnstartedAfterReload()
+    {
+        var service=new CinemaAndSystemService(new ProcessRunner(),Diary);
+        Assert.True(Ok(TasteDiscoveryAndSpaceService.SaveFilmStatus(service,"id","finished")));
+        Assert.True(Ok(TasteDiscoveryAndSpaceService.SaveFilmStatus(service,"id","unstarted")));
+        var st=new CinemaAndSystemService(new ProcessRunner(),Diary).LoadCinemaUserState();
+        Assert.Equal("unstarted",st.WatchStatus["id"]);
+        Assert.Equal("unstarted",CinemaAndSystemService.DisplayProgress(st,"id",null,"finished").Status);
+        Assert.DoesNotContain("id",st.Watched);
+        Assert.False(Ok(TasteDiscoveryAndSpaceService.SaveFilmStatus(service,"id","unknown")));
+    }
+
+    [Fact]
+    public void LegacyCreditsNeedMatchingFilmIdentity()
+    {
+        string key="tt1234567";
+        File.WriteAllText(Path.Combine(folder.FullName,key+".json"),"""{"filmId":"older","imdbId":"tt1234567","cast":[{"name":"Sample"}]}""");
+        Assert.Equal("Sample",CinemaAndSystemService.CachedPeople(folder.FullName,key,"new",key)?["cast"]?[0]?["name"]?.ToString());
+        Assert.Null(CinemaAndSystemService.CachedPeople(folder.FullName,key,"older","tt9999999"));
+        Assert.Null(CinemaAndSystemService.CachedPeople(folder.FullName,key,"other",null));
+        File.WriteAllText(Path.Combine(folder.FullName,key+".people.json"),"""{"filmId":"new","imdbId":"tt1234567","cast":[{"name":"Latest"}]}""");
+        Assert.Equal("Latest",CinemaAndSystemService.CachedPeople(folder.FullName,key,"new",key)?["cast"]?[0]?["name"]?.ToString());
+    }
+
+    [Theory]
+    [InlineData("ass")]
+    [InlineData("vtt")]
+    public async Task RepairKeepsNonSrtAndRejectsCollidingSibling(string ext)
+    {
+        string video=Path.Combine(folder.FullName,"Feature.mkv");
+        string source=Path.ChangeExtension(video,"de."+ext);
+        string dest=Path.ChangeExtension(source,"srt");
+        File.WriteAllText(video,"fixture");
+        File.WriteAllText(source,"original");
+        Assert.Equal(dest,CinemaAndSystemService.RepairDestination(video,source));
+        await CinemaAndSystemService.StoreSubtitleAsync(dest,"new",false);
+        Assert.Null(CinemaAndSystemService.RepairDestination(video,source));
+        Assert.Equal(dest,CinemaAndSystemService.RepairDestination(video,dest));
+        Assert.Equal("original",File.ReadAllText(source));
+        Assert.Equal("new",File.ReadAllText(dest));
+        string other=Path.Combine(folder.FullName,"Other.de."+ext);
+        File.WriteAllText(other,"other");
+        Assert.Null(CinemaAndSystemService.RepairDestination(video,other));
+    }
+
+    [Fact]
+    public void ImportRecognizesAllSupportedAudioTags()
+    {
+        foreach(var tags in new[]{"de ger deu","en eng","tr tur","fr fre fra","es spa","it ita","pt por","ja jpn",
+            "ko kor","ru rus","ar ara","nl dut nld","pl pol"})
+        {
+            var codes=tags.Split(' ');
+            foreach(string tag in codes)
+                Assert.True(CinemaAndSystemService.LanguageMatches(CinemaAndSystemService.CanonicalAudioTag(tag),codes[0]));
+        }
+        Assert.False(CinemaAndSystemService.LanguageMatches("ger","tr"));
     }
 
     [Fact]
