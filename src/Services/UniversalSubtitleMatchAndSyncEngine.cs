@@ -620,16 +620,17 @@ public static partial class UniversalSubtitleMatchAndSyncEngine
         // Check if subtitle overruns the video or finishes way too early (wrong movie / TV episode / CD1-only)
         // Note: movies have 3-12 min of end credits after the final spoken line, so normal movie coverage is ~0.78..1.02
         // (and a 25fps PAL DVD sub on a 23.976fps BluRay finishes at ~0.78*0.959 = 0.748..0.98).
+        // A runtime overrun is only a warning. A measured reference is required
+        // before applying a speed change, even near the 23.976/25 fps ratio.
+        if (ratio is > 1.025 and <= 1.065)
+        {
+            return new SubtitleHealthVerdict(true, "fps_speed_drift", ratio, (24000.0 / 1001.0) / 25.0, hadSpam,
+                cleanCues.Count, spokenCount, firstSec, lastSec,
+                $"Subtitle ends at {lastSec / 60.0:0.0} min for a {videoDurationSec / 60.0:0.0} min video. Check for speed drift or a different cut.");
+        }
+
         if (ratio < 0.68 || ratio > 1.07)
         {
-            // Check whether PAL <-> NTSC (1.0427x or 0.9590x) brings an overrun 1.03..1.07 back inside bounds
-            if (ratio is > 1.025 and <= 1.065)
-            {
-                return new SubtitleHealthVerdict(true, "fps_speed_drift", ratio, (24000.0 / 1001.0) / 25.0, hadSpam,
-                    cleanCues.Count, spokenCount, firstSec, lastSec,
-                    $"Subtitle runs {lastSec / 60.0:0.0}m vs {videoDurationSec / 60.0:0.0}m video ({ratio * 100:0}%) — 23.976->25 fps PAL speed drift candidate.");
-            }
-
             return new SubtitleHealthVerdict(false, "wrong_work_or_cut", ratio, 1.0, hadSpam,
                 cleanCues.Count, spokenCount, firstSec, lastSec,
                 $"Runtime mismatch: subtitle ends at {lastSec / 60.0:0.0}m vs {videoDurationSec / 60.0:0.0}m video ({ratio * 100:0}% coverage — wrong movie/episode or incompatible cut).");

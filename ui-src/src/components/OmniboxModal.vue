@@ -417,7 +417,7 @@ function launchOmniFilm(f) {
             <div style="font-weight:700;color:var(--gold);margin-bottom:6px;">Matching Films ({{ result.films.length }})</div>
             <div v-for="f in result.films" :key="f.id" class="setting-row" style="padding:6px 4px;">
               <div>
-                <strong>{{ f.title }}</strong> <span v-if="f.year">({{ f.year }})</span>
+                <strong data-no-i18n>{{ f.title }}</strong> <span v-if="f.year">({{ f.year }})</span>
                 <span v-if="f.imdbRating > 0" class="score-pill score-imdb" style="margin-left:6px;">IMDb {{ f.imdbRating.toFixed(1) }}</span>
                 <div class="setting-hint">{{ f.why }} • {{ (f.genres || []).join(', ') }}</div>
               </div>

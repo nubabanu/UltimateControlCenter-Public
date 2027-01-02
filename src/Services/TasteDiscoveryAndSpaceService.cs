@@ -1721,11 +1721,8 @@ public sealed partial class TasteDiscoveryAndSpaceService
                             long bytes = long.TryParse(item.Element("size")?.Value ?? item.Element("enclosure")?.Attribute("length")?.Value, out long sz) ? sz : 0;
                             string sizeStr = bytes >= 1073741824L ? $"{bytes / 1073741824.0:F2} GB" : $"{Math.Max(1, bytes / 1048576.0):F0} MB";
                             string imdb = item.Descendants().FirstOrDefault(e => e.Name.LocalName == "attr" && (string?)e.Attribute("name") == "imdb")?.Attribute("value")?.Value ?? "";
-                            if (!string.IsNullOrEmpty(imdb) && !imdb.StartsWith("tt", StringComparison.OrdinalIgnoreCase)) imdb = "tt" + imdb;
-                            var ym = FourDigitYearRx().Match(nm);
-                            int yr = ym.Success && int.TryParse(ym.Groups[1].Value, out int py) ? py : 0;
-                            string cleanTitle = ym.Success ? nm[..ym.Index].Replace('.', ' ').Replace('_', ' ').Trim(' ', '-', '(', '[') : nm;
-                            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = nm;
+                            imdb = DiscoverFilmPoster.NormalizeImdbId(imdb);
+                            var (cleanTitle, yr) = FallbackFilmTitle(nm);
                             string qual = Uhd4kQualityRx().IsMatch(nm) ? "2160p" : (Fhd1080pQualityRx().IsMatch(nm) ? "1080p" : "720p");
                             string mag = DownloadsTrackerService.BoostMagnetTrackers(rawMag, extraTrackers);
                             string key = $"{cleanTitle.ToLowerInvariant()}|{yr}";
@@ -1767,11 +1764,8 @@ public sealed partial class TasteDiscoveryAndSpaceService
                             if (seeds <= 0) continue;
                             long bytes = long.TryParse(row["size"]?.ToString(), out long sz) ? sz : 0;
                             string sizeStr = bytes >= 1073741824L ? $"{bytes / 1073741824.0:F2} GB" : $"{Math.Max(1, bytes / 1048576.0):F0} MB";
-                            string imdb = row["imdb"]?.GetValue<string>() ?? "";
-                            var ym = FourDigitYearRx().Match(nm);
-                            int yr = ym.Success && int.TryParse(ym.Groups[1].Value, out int py) ? py : 0;
-                            string cleanTitle = ym.Success ? nm[..ym.Index].Replace('.', ' ').Replace('_', ' ').Trim(' ', '-', '(', '[') : nm;
-                            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = nm;
+                            string imdb = DiscoverFilmPoster.NormalizeImdbId(row["imdb"]?.ToString());
+                            var (cleanTitle, yr) = FallbackFilmTitle(nm);
                             string qual = Uhd4kQualityRx().IsMatch(nm) ? "2160p" : (Fhd1080pQualityRx().IsMatch(nm) ? "1080p" : "720p");
                             string rawMag = $"magnet:?xt=urn:btih:{ih}&dn={Uri.EscapeDataString(nm)}";
                             string mag = DownloadsTrackerService.BoostMagnetTrackers(rawMag, extraTrackers);
@@ -2867,6 +2861,41 @@ public sealed partial class TasteDiscoveryAndSpaceService
 
     [GeneratedRegex(@"^tt\d{6,10}$", RegexOptions.IgnoreCase)]
     private static partial Regex ImdbIdStrictRx();
+
+    internal static (string Title, int Year) FallbackFilmTitle(string name)
+    {
+        string text = name.Replace('.', ' ').Replace('_', ' ').Trim();
+        // A year can be part of the title. Stop at edition metadata so the
+        // date of a restoration does not replace the original release year.
+        var matches = FourDigitYearRx().Matches(text);
+        for (int i = 0; i < matches.Count; i++)
+        {
+            var match = matches[i];
+            string title = text[..match.Index].Trim(' ', '-', '(', '[');
+            if (title.Length == 0 || !int.TryParse(match.Value, out int year)) continue;
+            if (i + 1 < matches.Count)
+            {
+                var next = matches[i + 1];
+                var between = text.AsSpan()[(match.Index + match.Length)..next.Index];
+                // Both "1979 Remastered 2020" and "1979 2020 Remastered" occur.
+                bool laterEdition = EditionSeparatorRx().IsMatch(between) &&
+                    int.TryParse(next.Value, out int later) && later > year &&
+                    DatedEditionRx().IsMatch(text.AsSpan()[(next.Index + next.Length)..]);
+                if (!laterEdition && !FilmEditionRx().IsMatch(between)) continue;
+            }
+            return (title, year);
+        }
+        return (name, 0);
+    }
+
+    [GeneratedRegex(@"\b(?:remaster(?:ed)?|restor(?:ed|ation)|re[ -]?release|anniversary|edition|extended|director'?s? cut|criterion|blu[ -]?ray|uhd|4k|2160p|1080p|720p|web[ -]?(?:dl|rip)|remux)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FilmEditionRx();
+
+    [GeneratedRegex(@"^[\s()\[\]-]*\z")]
+    private static partial Regex EditionSeparatorRx();
+
+    [GeneratedRegex(@"^[\s\-\])]*(?:remaster(?:ed)?|restor(?:ed|ation)|re[ -]?release|anniversary|edition)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DatedEditionRx();
 
     [GeneratedRegex(@"\b(19\d{2}|20\d{2})\b")]
     private static partial Regex FourDigitYearRx();

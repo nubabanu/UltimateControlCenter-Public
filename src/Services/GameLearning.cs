@@ -179,7 +179,10 @@ internal static class GameLearning
                 return Result("needs-review","Missing thermal or stability evidence.",
                     "Verify both edge and hotspot readings before comparing driver profiles.");
             var best=winners[0];
-            if(newestFirst.Any(s=>s.DriverTuningKey==best.DriverTuningKey && Safety(s,warning)!=""))
+            // A driver profile can survive a hardware change. Treat missing or mixed
+            // hardware evidence conservatively and keep the warning in the history.
+            if(newestFirst.Any(s=>s.DriverTuningKey==best.DriverTuningKey &&
+                (!Known(s.HardwareKey) || s.HardwareKey==best.HardwareKey) && Safety(s,warning)!=""))
                 return Result("blocked","A session with the faster tuning recorded a hardware warning.",
                     "Resolve the cooling or stability warning before choosing this profile.");
             preferredTuning=new {label=best.ReviewLabel,best.DriverTuning,best.DriverFanCurve,best.DriverTuningKey};
@@ -311,7 +314,7 @@ public sealed partial class GameMetricsOverlayService
         lock(_lock)
         {
             history=_stats.TryGetValue(Path.GetFileName(file),out var record)?
-                record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).Reverse().ToArray():[];
+                record.BenchmarkSessions(key).Reverse().ToArray():[];
             warning=_cfg.HotspotWarningC;
             foreground=_latest.IsGameActive && _latest.HudGameKey==key;
             observed=foreground && _cfg.AutoRecordGames?_liveLearningDisplay:null;
@@ -362,7 +365,7 @@ public sealed partial class GameMetricsOverlayService
         {
             if(!_stats.TryGetValue(Path.GetFileName(file),out var record))
                 return new {ok=false,reason="No matching recording."};
-            var failure=SetReviewLabel(record.Sessions,key,id,label,_cfg.HotspotWarningC,WriteStatsLocked);
+            var failure=SetReviewLabel(record.BenchmarkSessions(key),key,id,label,_cfg.HotspotWarningC,WriteStatsLocked);
             if(failure!=null)return failure;
         }
         return Learning(file);

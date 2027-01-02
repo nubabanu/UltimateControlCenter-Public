@@ -7,7 +7,6 @@ export const sharedCardMenu = reactive({
   x: 0,
   y: 0,
   title: '',
-  rawTitle: '',
   subtitle: '',
   rawSubtitle: '',
   actions: []
@@ -23,9 +22,8 @@ export function showPosterQuickMenu(evt, { title, subtitle = '', actions = [] })
   const lang = uiLang.value || 'en';
   sharedCardMenu.x = Math.max(8, Math.min((evt?.clientX || 200), vw - menuW - 12));
   sharedCardMenu.y = Math.max(8, Math.min((evt?.clientY || 200), vh - menuH - 12));
-  sharedCardMenu.rawTitle = title || '';
   sharedCardMenu.rawSubtitle = subtitle || '';
-  sharedCardMenu.title = translatePhrase(title || '', lang);
+  sharedCardMenu.title = title || '';
   sharedCardMenu.subtitle = subtitle ? translatePhrase(subtitle, lang) : '';
   sharedCardMenu.actions = filtered.map((act) => ({
     ...act,
@@ -69,7 +67,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
       @click.stop
     >
       <div class="card-ctx-head">
-        <div class="card-ctx-title">{{ translatePhrase(sharedCardMenu.rawTitle || sharedCardMenu.title, uiLang) }}</div>
+        <div class="card-ctx-title">{{ sharedCardMenu.title }}</div>
         <div v-if="sharedCardMenu.rawSubtitle || sharedCardMenu.subtitle" class="card-ctx-sub">
           {{ translatePhrase(sharedCardMenu.rawSubtitle || sharedCardMenu.subtitle, uiLang) }}
         </div>

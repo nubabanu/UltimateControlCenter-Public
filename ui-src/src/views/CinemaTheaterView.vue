@@ -5,10 +5,12 @@ import {
   store, api, notify, filmPosterUrl, setAmbientAura, loadFilms,
   openAutoTuneModal, quickAutoTuneAndLaunch, loadDashboard, switchTab, openWatchOrPlayTogether,
   openCollectionPicker, getItemLabels, removeFromSavedLibrary, matchPctForMode, castMediaToSmartTv,
-  getActiveMediaDownload, formatDownloadingBadge, getUnmatchedActiveDownloadsForDomain
+  getActiveMediaDownload, formatDownloadingBadge
 } from '../stores/appStore';
+import { filmFacetPool, addedOnlyFilms } from '../stores/filmShelf';
 import MetacriticBadge from '../components/MetacriticBadge.vue';
 import CloudDiscoveryView from './CloudDiscoveryView.vue';
+import DiscoverFilmPoster from '../components/DiscoverFilmPoster.vue';
 import BreezeIcon from '../components/BreezeIcon.vue';
 import IosDownloadOverlay from '../components/IosDownloadOverlay.vue';
 import UniversalFacetBar from '../components/UniversalFacetBar.vue';
@@ -30,15 +32,6 @@ watch(() => store.pendingNav, (nav) => {
   store.pendingNav = null;
 }, { immediate: true });
 
-const addedOnlyFilms = computed(() => {
-  const existingImdb = new Set(store.films.map(f => (f.imdbId || '').toLowerCase()).filter(Boolean));
-  const existingTitles = new Set(store.films.map(f => (f.title || '').toLowerCase()));
-  return (store.savedLibrary || []).filter(it =>
-    it.domain === 'film' &&
-    !(it.imdbId && existingImdb.has(it.imdbId.toLowerCase())) &&
-    !existingTitles.has((it.title || '').toLowerCase())
-  );
-});
 const search = useViewPref('cinema', 'search', '');
 const genreSel = useViewPref('cinema', 'genreSel', 'all');
 const runtimeSel = useViewPref('cinema', 'runtimeSel', 'all');
@@ -54,38 +47,6 @@ const filmFacetState = useViewPref('cinema', 'facetState', createEmptyFacetState
 const filmFacetSchema = buildFilmsLibrarySchema({
   getCollections: f => filmCollections.value.filter(c => (c.items || []).some(it => it.domain === 'film' && String(it.itemId) === String(f.id))).map(c => c.name),
   getLabels: f => getItemLabels('film', f.id)
-});
-const filmFacetPool = computed(() => {
-  const normalizedAdded = addedOnlyFilms.value.map(af => ({
-    id: `added_${af.id}`,
-    _savedId: af.id,
-    _isAddedOnly: true,
-    _coverUrl: af.coverUrl || '',
-    title: af.title,
-    year: af.year || '',
-    imdbRating: af.rating || 0,
-    metacriticScore: af.metacriticScore || 0,
-    genres: af.genres || [],
-    matchPct: 80,
-    hasExternalSub: false,
-    _searchBlob: `${af.title || ''} ${af.year || ''} ${(af.genres || []).join(' ')}`.toLowerCase()
-  }));
-  const liveDlFilms = getUnmatchedActiveDownloadsForDomain('film', [...normalizedAdded, ...store.films]).map(dl => ({
-    id: `dl_${dl.uid}`,
-    _isAddedOnly: true,
-    _isDownloadingOnly: true,
-    _activeDl: dl,
-    _coverUrl: dl.coverUrl || '',
-    title: dl.cleanTitle,
-    year: dl.year || '',
-    imdbRating: dl.rating || 0,
-    metacriticScore: dl.metacriticScore || 0,
-    genres: dl.genres || [],
-    matchPct: 95,
-    hasExternalSub: false,
-    _searchBlob: `${dl.cleanTitle || ''} ${dl.rawTitle || ''} ${dl.year || ''} ${(dl.genres || []).join(' ')}`.toLowerCase()
-  }));
-  return [...liveDlFilms, ...normalizedAdded, ...store.films];
 });
 const filter = useViewPref('cinema', 'filter', 'all');
 const ytUrl = ref('');
@@ -431,7 +392,7 @@ function openFilmQuickMenu(evt, f) {
       subtitle: f.year ? String(f.year) : 'Added Film',
       actions: [
         { label: 'Find & Download in Discover', icon: 'download', hue: 'gold', run: () => { subTab.value = 'discover'; } },
-        { label: 'Collections & Labels', icon: 'tag', hue: 'teal', run: () => openCollectionPicker('film', { itemId: f._savedId, title: f.title, subtitle: f.year || 'Film', coverUrl: f._coverUrl || '', source: 'film' }) },
+        { label: 'Collections & Labels', icon: 'tag', hue: 'teal', run: () => openCollectionPicker('film', { itemId: f._savedId, title: f.title, subtitle: f.year || 'Film', coverUrl: f.posterUrl || '', source: 'film' }) },
         { label: 'Remove from Saved Library', icon: 'x', hue: 'rose', run: () => removeFromSavedLibrary('film', f._savedId) }
       ]
     });
@@ -618,7 +579,7 @@ function clearAllCinemaLibraryFilters() {
 const filteredFilms = computed(() => {
   const pool = filmFacetPool.value;
   const quickFiltered = pool.filter(f => {
-    if (filter.value === 'added_only' && !f._isAddedOnly) return false;
+    if (filter.value === 'added_only' && (!f._isAddedOnly || f._isDownloadingOnly)) return false;
     if (filter.value === 'watchlist' && !f.isWatchlist) return false;
     if (filter.value === 'watched' && !f.isWatched && f.watchStatus !== 'finished') return false;
     if (filter.value === 'in_progress' && f.watchStatus !== 'in_progress') return false;
@@ -631,7 +592,7 @@ const filteredFilms = computed(() => {
     if (filter.value === 'hdr' && !f.isHdrOrDoVi) return false;
     if (filter.value === '35mm' && !f.isArchivalMaster) return false;
     if (filter.value === 'alt_cuts' && !f.isAlternateCut && !(f.editions || []).length) return false;
-    if (filter.value === 'nosub' && f.hasExternalSub) return false;
+    if (filter.value === 'nosub' && (!f.filePath || f.hasExternalSub)) return false;
     return true;
   });
 
@@ -810,13 +771,13 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
   <section ref="cinemaRootRef" class="view-pane">
     <div class="section-header">
       <div>
-        <h1 class="section-title">Movies ({{ store.films.length + addedOnlyFilms.length }}) — Library, Editions &amp; Discover</h1>
+        <h1 class="section-title">Movies ({{ filmFacetPool.length }}) — Library, Editions &amp; Discover</h1>
         <p class="section-desc">{{ store.films.length }} Local Vault • {{ addedOnlyFilms.length }} Added (Not Downloaded) — Per-Film 35mm/4K Shaders, Resume Playback &amp; built-in Discover &amp; Acquire.</p>
       </div>
       <div class="btn-row">
         <AvDesk kind="film" />
         <button class="btn btn-gold" :class="subTab === 'library' ? 'tab-active' : 'tab-idle'" @click="subTab = 'library'">
-          <BreezeIcon name="film" :size="13" /> Library ({{ store.films.length + addedOnlyFilms.length }})
+          <BreezeIcon name="film" :size="13" /> Library ({{ filmFacetPool.length }})
         </button>
         <button class="btn btn-indigo" :class="subTab === 'discover' ? 'tab-active' : 'tab-idle'" @click="subTab = 'discover'">
           <BreezeIcon name="compass" :size="13" /> Discover &amp; Acquire
@@ -1093,7 +1054,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
           <img :src="filmPosterUrl(wf)" style="width:42px;height:62px;object-fit:cover;border-radius:6px;cursor:pointer;" @click="store.filmDossierId = wf.id" />
           <div style="flex:1;min-width:210px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong style="font-size:13.5px;color: var(--text-main);cursor:pointer;" @click="store.filmDossierId = wf.id">{{ wf.title }} {{ wf.year ? `(${wf.year})` : '' }}</strong>
+              <strong data-no-i18n style="font-size:13.5px;color: var(--text-main);cursor:pointer;" @click="store.filmDossierId = wf.id">{{ wf.title }} {{ wf.year ? `(${wf.year})` : '' }}</strong>
               <span v-if="wf.coupleScore > 0" class="badge badge-purple">Couple {{ wf.coupleScore }}/10</span>
               <span v-if="wf.lastWatched" style="font-size:10.5px;color:var(--text-muted);">{{ wf.lastWatched }}</span>
             </div>
@@ -1124,7 +1085,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
     />
 
     <div class="btn-row" style="margin-bottom:13px;">
-      <button v-for="[val, lbl] in [['all',`All (${store.films.length + addedOnlyFilms.length})`],['added_only',`Added (${addedOnlyFilms.length})`],['last_watched','Last Watched'],['in_progress','Started'],['unstarted','Not Started'],['watched','Finished'],['watchlist','♥ Watchlist'],['mc_must','Metacritic 81+'],['top_imdb','IMDb 8.0+'],['4k','4K UHD'],['hdr','DoVi / HDR'],['35mm','35mm / Criterion'],['alt_cuts',`Editions / Cuts (${altCutCount})`],['nosub','Missing .SRT']]" :key="val" class="chip" :class="[val === 'added_only' || val === 'alt_cuts' ? 'indigo' : 'gold', { active: filter === val }]" @click="filter = val">
+      <button v-for="[val, lbl] in [['all',`All (${filmFacetPool.length})`],['added_only',`Added (${addedOnlyFilms.length})`],['last_watched','Last Watched'],['in_progress','Started'],['unstarted','Not Started'],['watched','Finished'],['watchlist','♥ Watchlist'],['mc_must','Metacritic 81+'],['top_imdb','IMDb 8.0+'],['4k','4K UHD'],['hdr','DoVi / HDR'],['35mm','35mm / Criterion'],['alt_cuts',`Editions / Cuts (${altCutCount})`],['nosub','Missing .SRT']]" :key="val" class="chip" :class="[val === 'added_only' || val === 'alt_cuts' ? 'indigo' : 'gold', { active: filter === val }]" @click="filter = val">
         {{ lbl }}
       </button>
       <button
@@ -1204,7 +1165,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
         >
           <div style="min-width:0;flex:1;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <strong style="cursor:pointer;color:var(--text-main);" @click="openDossierForVideoPath(fd.videoPath)">{{ fd.title }}{{ fd.year ? ` (${fd.year})` : '' }}</strong>
+              <strong data-no-i18n style="cursor:pointer;color:var(--text-main);" @click="openDossierForVideoPath(fd.videoPath)">{{ fd.title }}{{ fd.year ? ` (${fd.year})` : '' }}</strong>
               <span class="badge badge-cyan">{{ fd.lang }}</span>
               <span class="badge" :class="fd.severity === 'critical' ? 'badge-rose' : 'badge-amber'">{{ fd.issueCode }}</span>
               <span style="color:var(--text-muted);font-size:11px;">{{ fd.cueCount }} cues • {{ fd.subSpanMin }}m sub vs {{ fd.videoDurationMin }}m film ({{ fd.coveragePct }}%)</span>
@@ -1254,7 +1215,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
         v-for="f in filteredFilms.slice(0, shownLimit)"
         :key="f.id"
         class="poster-card"
-        @mouseenter="setAmbientAura(f._isAddedOnly ? (f._coverUrl || '') : filmPosterUrl(f))"
+        @mouseenter="setAmbientAura(f._isAddedOnly ? (f.posterUrl || '') : filmPosterUrl(f))"
         @contextmenu.prevent="openFilmQuickMenu($event, f)"
       >
         <div class="poster-wrap" style="cursor:pointer;" @click="bulkFilmMode && !f._isAddedOnly ? toggleFilmSelect(f.id, $event) : (f._isDownloadingOnly ? switchTab('tab-downloads') : (f._isAddedOnly ? (subTab = 'discover') : (store.filmDossierId = f.id)))">
@@ -1264,12 +1225,12 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             <button class="btn btn-sm btn-indigo" title="Stream Wirelessly to Smart TV" @click="castMediaToSmartTv(f.filePath, f.title, 'video')"><BreezeIcon name="wifi" :size="12" /></button>
             <button class="btn btn-sm btn-cyan" title="Custom Auto-Tune Recipe" @click="openAutoTuneModal('film', f)"><BreezeIcon name="sliders" :size="12" /></button>
           </div>
-          <img v-if="f._isAddedOnly && f._coverUrl" class="poster-img" loading="lazy" :src="f._coverUrl" :alt="f.title" />
+          <DiscoverFilmPoster v-if="f._isAddedOnly && !f._isDownloadingOnly" :film="f" />
+          <img v-else-if="f._isDownloadingOnly && f.posterUrl" class="poster-img" loading="lazy" :src="f.posterUrl" :alt="f.title" />
           <div v-else-if="f._isDownloadingOnly" class="poster-img" style="display:flex;flex-direction:column;align-items:center;justify-content:center;background:linear-gradient(145deg,#121826,#1e293b);padding:14px;text-align:center;">
-            <span style="font-size:13px;font-weight:800;color:#f1f5f9;">{{ f.title }}</span>
+            <span data-no-i18n style="font-size:13px;font-weight:800;color:#f1f5f9;">{{ f.title }}</span>
             <span v-if="f.year" style="font-size:11px;color:#94a3b8;margin-top:4px;">{{ f.year }}</span>
           </div>
-          <div v-else-if="f._isAddedOnly" class="poster-img" style="display:flex;align-items:center;justify-content:center;background:var(--bg-input);color:var(--text-indigo);font-size:12px;font-weight:700;">ADDED</div>
           <img v-else class="poster-img" loading="lazy" :src="filmPosterUrl(f)" :alt="f.title" />
           <IosDownloadOverlay :download="getActiveMediaDownload('film', f)" />
           <div class="poster-overlay-top">
@@ -1295,7 +1256,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             </div>
           </div>
           <div class="poster-gradient-bottom">
-            <span class="score-pill score-match" :title="(f.matchReasons || []).join(' • ')">{{ matchPctForMode(f) || 85 }}%</span>
+            <span v-if="matchPctForMode(f)" class="score-pill score-match" :title="(f.matchReasons || []).join(' • ')">{{ matchPctForMode(f) }}%</span>
             <span v-if="f.runtimeMin > 0" class="badge badge-cyan">{{ f.runtimeMin }}m</span>
             <span v-if="f.watchStatus === 'in_progress'" class="badge badge-amber">In Progress{{ f.resumeAt ? ' ' + f.resumeAt : '' }}</span>
             <span v-if="f.coupleScore > 0" class="badge badge-purple" :title="`Wife: ${f.wifeScore || '-'}/10 • Husband: ${f.husbandScore || '-'}/10`">C {{ f.coupleScore }}</span>
@@ -1313,9 +1274,9 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
         </div>
         <div class="poster-body">
           <div>
-            <div class="poster-title" :title="f.title">{{ f.title }}</div>
+            <div class="poster-title" data-no-i18n :title="f.title">{{ f.title }}</div>
             <div class="poster-sub">
-              {{ f.year ? f.year + ' • ' : '' }}{{ (f.genres || []).slice(0, 2).join('/') || (f.recommendedProfile === 'Reference35mm' ? '35mm Grain' : '4K SuperRes') }}{{ f.directors?.[0] ? ' • ' + f.directors[0] : '' }}
+              {{ [f.year, (f.genres || []).slice(0, 2).join('/'), f.directors?.[0]].filter(Boolean).join(' • ') }}
             </div>
             <div v-if="f.stars?.length" class="poster-cast" style="font-size:10.5px;color:var(--text-cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;" :title="f.stars.join(', ')">
               {{ f.stars.slice(0, 3).join(', ') }}
@@ -1326,7 +1287,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
               <BreezeIcon name="download" :size="12" /> {{ formatDownloadingBadge(getActiveMediaDownload('film', f)) }}
             </button>
             <button v-else class="btn btn-sm btn-gold" style="flex:1;" @click="subTab = 'discover'"><BreezeIcon name="download" :size="12" /> Get</button>
-            <button v-if="f._savedId" class="btn btn-sm btn-teal" title="Add to Collection / Custom Labels" @click="openCollectionPicker('film', { itemId: f._savedId, title: f.title, subtitle: f.year || 'Film', coverUrl: f._coverUrl || '', source: 'film' })"><BreezeIcon name="tag" :size="12" /></button>
+            <button v-if="f._savedId" class="btn btn-sm btn-teal" title="Add to Collection / Custom Labels" @click="openCollectionPicker('film', { itemId: f._savedId, title: f.title, subtitle: f.year || 'Film', coverUrl: f.posterUrl || '', source: 'film' })"><BreezeIcon name="tag" :size="12" /></button>
             <button v-if="f._savedId" class="btn btn-sm btn-rose" title="Remove from Library" @click="removeFromSavedLibrary('film', f._savedId)"><BreezeIcon name="x" :size="12" /></button>
           </div>
           <div v-else class="btn-row">
@@ -1356,7 +1317,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
     <div v-if="quickDeleteFilm" class="modal-backdrop" @click.self="quickDeleteFilm = null">
       <div class="modal-box" style="max-width:560px;">
         <h3 style="font-size:16px;font-weight:800;color:var(--text-rose);margin-bottom:8px;">Move Film to Windows Recycle Bin?</h3>
-        <p style="font-size:13px;margin-bottom:8px;"><strong>{{ quickDeleteFilm.title }}</strong> ({{ quickDeleteFilm.sizeGb || '?' }} GB)</p>
+          <p style="font-size:13px;margin-bottom:8px;"><strong data-no-i18n>{{ quickDeleteFilm.title }}</strong> ({{ quickDeleteFilm.sizeGb || '?' }} GB)</p>
         <p style="font-size:11.5px;color:var(--text-muted);word-break:break-all;margin-bottom:10px;">{{ quickDeleteFilm.filePath }}</p>
         <div v-if="quickDeleteFilm.hasDedicatedFolder === false" style="font-size:11.5px;color:var(--text-amber);background:var(--amber-dim);border:1px solid var(--amber-border);border-radius:8px;padding:7px 10px;margin-bottom:12px;">
           Standalone file inside shared folder <strong>{{ quickDeleteFilm.folderPath }}</strong> — only this film (and optional matching <code>.srt</code> sidecars) will be moved to Recycle Bin; your library folder stays intact.
@@ -1388,7 +1349,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
     <div v-if="rouletteWinner" class="modal-backdrop" @click.self="rouletteWinner = null">
       <div class="modal-box wide">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <h3 style="font-size:17px;font-weight:800;">Tonight's Feature Presentation: {{ rouletteWinner.title }} ({{ rouletteWinner.year }})</h3>
+          <h3 style="font-size:17px;font-weight:800;">Tonight's Feature Presentation: <span data-no-i18n>{{ rouletteWinner.title }} ({{ rouletteWinner.year }})</span></h3>
           <button class="btn btn-sm btn-rose" @click="rouletteWinner = null" title="Close"><BreezeIcon name="x" :size="12" /></button>
         </div>
         <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;">

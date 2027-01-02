@@ -55,7 +55,15 @@ public sealed class IosLibraryDownloadOverlayTests
             string full = Path.Combine(repo, relPath);
             string vue = File.ReadAllText(full);
             Assert.Contains("IosDownloadOverlay", vue);
-            Assert.Contains("getUnmatchedActiveDownloadsForDomain", vue);
+            if (Path.GetFileName(relPath) == "CinemaTheaterView.vue")
+            {
+                Assert.Contains("from '../stores/filmShelf'", vue);
+                Assert.Contains("filmFacetPool.value", vue);
+                string shelf = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "stores", "filmShelf.js"));
+                Assert.Contains("getUnmatchedActiveDownloadsForDomain('film'", shelf);
+                Assert.Contains("...liveDlFilms", shelf);
+            }
+            else Assert.Contains("getUnmatchedActiveDownloadsForDomain", vue);
         }
 
         string discoverVue = File.ReadAllText(Path.Combine(repo, "ui-src", "src", "views", "CloudDiscoveryView.vue"));

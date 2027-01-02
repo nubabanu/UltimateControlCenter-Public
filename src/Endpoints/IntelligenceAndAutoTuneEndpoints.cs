@@ -242,6 +242,9 @@ public static class IntelligenceAndAutoTuneEndpoints
         });
 
         // 4. Cloud Discovery (Unowned Films + 4K Trailers + Remux Magnets + Hi-Res Music) — Disk-Cached with ?refresh=1 bypass
+        app.MapPost("/api/discover/film-poster", async (DiscoverFilmPoster film, CancellationToken ct) =>
+            Results.Json(new { posterUrl = await TasteDiscoveryAndSpaceService.DiscoverFilmPosterAsync(film, ct) }));
+
         app.MapGet("/api/discover/films", async (HttpRequest req, HttpResponse res, TasteDiscoveryAndSpaceService tasteSpace) =>
         {
             string q = req.Query["q"].FirstOrDefault() ?? "";
@@ -256,7 +259,7 @@ public static class IntelligenceAndAutoTuneEndpoints
             int limit = int.TryParse(req.Query["limit"], out int lm) ? Math.Clamp(lm, 12, 50) : 48;
             bool refresh = req.Query["refresh"] == "1";
 
-            string key = $"films6|{q.Trim().ToLowerInvariant()}|{genre}|{minRating}|{quality}|{sort}|{orderBy}|{minYear}|{maxYear}|{page}|{limit}";
+            string key = $"films7|{q.Trim().ToLowerInvariant()}|{genre}|{minRating}|{quality}|{sort}|{orderBy}|{minYear}|{maxYear}|{page}|{limit}";
             string? cached = DiscoverResponseCache.GetFreshJson(key, TimeSpan.FromHours(6), refresh);
             if (cached != null)
             {

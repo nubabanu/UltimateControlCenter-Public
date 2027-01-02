@@ -3877,7 +3877,7 @@ end)
             category: "action_applied",
             title: $"Subtitle Attached ({lang2.ToUpperInvariant()})",
             summary: $"Saved {Path.GetFileName(outPath)} ({cues.Count} cues • {verdict.Summary})",
-            severity: verdict.IsValidForSave ? "success" : "warn",
+            severity: verdict.IssueCode == "healthy" ? "success" : "warn",
             afterValue: $"SUB: {string.Join(" • ", subLangs)}",
             refreshTargets: new[] { "films" },
             source: "Cinema Subtitles");
@@ -3890,11 +3890,12 @@ end)
             externalSubLangs = subLangs,
             cueCount = cues.Count,
             healthVerdict = verdict.IssueCode,
-            isRuntimeHealthy = verdict.IsValidForSave,
+            isRuntimeHealthy = verdict.IssueCode == "healthy",
             coverageRatio = Math.Round(verdict.CoverageRatio, 3),
-            warning = verdict.IsValidForSave ? "" : verdict.Summary,
-            message = verdict.IsValidForSave
-                ? $"Attached verified {langLabel} subtitle ({Path.GetFileName(outPath)} • {cues.Count} cues) — ready for playback!"
+            synced = false,
+            warning = verdict.IssueCode == "healthy" ? "" : verdict.Summary,
+            message = verdict.IssueCode == "healthy"
+                ? $"Attached {langLabel} subtitle ({Path.GetFileName(outPath)} • {cues.Count} cues). Dialogue timing has not been verified."
                 : $"Attached {Path.GetFileName(outPath)}, but warning: {verdict.Summary}"
         };
     }
@@ -4117,7 +4118,8 @@ end)
                 {
                     IssueCode = effectiveIssue,
                     Summary = normVerdict.IsValidForSave
-                        ? $"Saved as {detectedFmt.ToUpperInvariant()} inside {Path.GetExtension(srtPath)} — 1-click convert to clean UTF-8 .SRT ({normCues.Count} cues)."
+                        ? $"Convert {detectedFmt.ToUpperInvariant()} to UTF-8 SRT ({normCues.Count} cues)." +
+                            (normVerdict.IssueCode == "fps_speed_drift" ? $" {normVerdict.Summary}" : "")
                         : normVerdict.Summary
                 };
             }
@@ -4240,6 +4242,8 @@ end)
 
         int healedCount = 0;
         int failedCount = 0;
+        int timingReviewCount = 0;
+        int normalizedOnlyCount = 0;
         var results = new List<object>();
 
         foreach (var (dom, vPath, sPath, l2) in targets)
@@ -4256,7 +4260,7 @@ end)
                     bool replace = string.Equals(output,sPath,StringComparison.OrdinalIgnoreCase);
                     if (!replace && File.Exists(output)) throw new IOException("An existing SRT was preserved. Review the matching subtitles first.");
                     string raw = DecodeSubtitleBytesSmart(await File.ReadAllBytesAsync(sPath), l2);
-                    var (cleanNorm, _, fmt) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw, fps);
+                    var (cleanNorm, hadSpam, fmt) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw, fps);
                     var normCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(cleanNorm);
                     var verdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(normCues, cleanNorm, durSec, isSilentOrShort);
 
@@ -4276,8 +4280,18 @@ end)
                         var fit=CinemaTiming.MeasureWithCoverage(normCues.Select(c=>c.StartMs),reference,durSec);
                         if(!fit.Reliable)
                         {
-                            failedCount++;
-                            results.Add(new{file=Path.GetFileName(sPath),ok=false,action="timing-review",message=fit.Reason});
+                            bool converted = await SaveUnalignedConversionAsync(output, cleanNorm, replace, fmt, hadSpam);
+                            if (converted) normalizedOnlyCount++;
+                            else failedCount++;
+                            timingReviewCount++;
+                            results.Add(new
+                            {
+                                file = Path.GetFileName(converted ? output : sPath),
+                                ok = converted,
+                                action = converted ? "normalized-timing-review" : "timing-review",
+                                synced = false,
+                                message = $"Timing unchanged. {fit.Reason}"
+                            });
                             continue;
                         }
                         var adjusted=UniversalSubtitleMatchAndSyncEngine.TransformSrtTimestampsLinear(cleanNorm,fit.Speed,fit.DelayMs);
@@ -4321,22 +4335,27 @@ end)
         }
 
         InvalidateFilmsCache();
+        string message = $"Repaired {healedCount}/{targets.Count} subtitle(s).";
+        if (normalizedOnlyCount > 0) message += $" Converted or cleaned {normalizedOnlyCount} without retiming.";
+        if (timingReviewCount > 0) message += $" Timing unchanged for {timingReviewCount}. Review manually because no reliable reference was found.";
         LiveEventBus.Emit(
             category: "action_applied",
-            title: $"Healed {healedCount} Library Subtitle(s)",
-            summary: $"Auto-healed {healedCount}/{targets.Count} mismatched, drifted, or ad-polluted subtitle(s) (.ucc_sub_bak backups saved).",
-            severity: healedCount > 0 ? "success" : "warn",
+            title: "Subtitle review",
+            summary: message,
+            severity: timingReviewCount > 0 || failedCount > 0 ? "warn" : "success",
             refreshTargets: new[] { "films", "cinema", "tv" },
             source: "Universal Subtitle Healer");
 
         return new
         {
-            ok = healedCount > 0 || failedCount == 0,
+            ok = healedCount > 0 || normalizedOnlyCount > 0 || failedCount == 0,
             attemptedCount = targets.Count,
             healedCount,
             failedCount,
+            timingReviewCount,
+            normalizedOnlyCount,
             results,
-            message = $"Auto-healed {healedCount}/{targets.Count} subtitle(s) across {domain.ToUpperInvariant()} (originals backed up to .ucc_sub_bak)!"
+            message
         };
     }
 
@@ -4666,6 +4685,15 @@ end)
 
     internal static bool TimingSupported(LinearSyncSolution evidence) =>
         evidence.HasChange && evidence.ScaleReason=="consistent-offset-or-drift" || evidence.ScaleReason=="already-aligned";
+
+    internal static async Task<bool> SaveUnalignedConversionAsync(
+        string output, string cleanSrt, bool replace, string format, bool hadSpam)
+    {
+        // An inconclusive fit alone must never trigger a rewrite of a clean SRT.
+        if (replace && format == "srt" && !hadSpam) return false;
+        await StoreSubtitleAsync(output, cleanSrt, replace);
+        return true;
+    }
 
     internal static async Task StoreSubtitleAsync(string file, string text, bool allowReplace)
     {

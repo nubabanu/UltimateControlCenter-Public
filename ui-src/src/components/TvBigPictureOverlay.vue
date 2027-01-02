@@ -398,7 +398,7 @@ function launchCoopMod(g) {
         <div v-for="f in pagedFilms" :key="f.id" class="tv-card">
           <img :src="filmPosterUrl(f)" class="tv-poster" loading="lazy" />
           <div class="tv-card-body">
-            <div class="tv-title" :title="f.title">{{ f.title }}</div>
+            <div class="tv-title" data-no-i18n :title="f.title">{{ f.title }}</div>
             <div class="tv-meta">
               <span>{{ f.year || 'Film' }}</span>
               <span v-if="f.imdbRating > 0" class="badge badge-gold">IMDb {{ f.imdbRating }}</span>

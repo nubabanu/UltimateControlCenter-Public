@@ -137,6 +137,54 @@ public sealed class UniversalSubtitleAndYtMusicLyricsTests
         Assert.Equal("healthy", healthyVerdict.IssueCode);
     }
 
+    [Theory]
+    [InlineData(6000, "healthy")]
+    [InlineData(6256, "fps_speed_drift")]
+    [InlineData(6600, "wrong_work_or_cut")]
+    public void RuntimeAuditDistinguishesPossibleSpeedDriftFromAnUnrelatedCut(int lastSecond, string expected)
+    {
+        var text = new StringBuilder();
+        for (int i = 1; i <= 100; i++)
+        {
+            long end = i * lastSecond * 10L;
+            text.AppendLine(i.ToString())
+                .AppendLine($"{UniversalSubtitleMatchAndSyncEngine.FormatSrtMs(end - 2000)} --> {UniversalSubtitleMatchAndSyncEngine.FormatSrtMs(end)}")
+                .AppendLine("Test dialogue.").AppendLine();
+        }
+        string raw = text.ToString();
+        var cues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(raw);
+        var verdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(cues, raw, 6000);
+        Assert.Equal(expected, verdict.IssueCode);
+        Assert.False(CinemaTiming.MeasureWithCoverage(cues.Select(c => c.StartMs), [], 6000).Reliable);
+    }
+
+    [Fact]
+    public async Task UnverifiedDriftAllowsConversionWithBackupButLeavesCleanSrtAlone()
+    {
+        var folder = Directory.CreateTempSubdirectory("ucc-drift-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "Movie.de.srt");
+            string raw = "[Script Info]\n[Events]\n" + string.Join("\n", Enumerable.Range(1, 100).Select(i =>
+            {
+                var end = TimeSpan.FromMilliseconds(i * 62560);
+                var start = end - TimeSpan.FromSeconds(2);
+                return FormattableString.Invariant($"Dialogue: 0,{start:h\\:mm\\:ss\\.ff},{end:h\\:mm\\:ss\\.ff},Default,,0,0,0,,Test dialogue.");
+            }));
+            await File.WriteAllTextAsync(path, raw);
+            var (clean, spam, format) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw);
+            var cues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(clean);
+            Assert.Equal(100, cues.Count);
+            Assert.Equal("fps_speed_drift", UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(cues, clean, 6000).IssueCode);
+            Assert.True(await CinemaAndSystemService.SaveUnalignedConversionAsync(path, clean, true, format, spam));
+            Assert.Equal(raw, await File.ReadAllTextAsync(path + ".ucc_sub_bak"));
+            Assert.Contains("01:44:14,000 --> 01:44:16,000", await File.ReadAllTextAsync(path));
+            Assert.False(await CinemaAndSystemService.SaveUnalignedConversionAsync(path, clean, true, "srt", false));
+            Assert.Single(folder.GetFiles("*.ucc_sub_bak*"));
+        }
+        finally { folder.Delete(true); }
+    }
+
     [Fact]
     public void NormalizeAndCleanSubtitleToSrt_ConvertsMicroDvdAndAss_AndStripsAdSpam()
     {

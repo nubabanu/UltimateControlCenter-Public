@@ -13,7 +13,7 @@ import BreezeIcon from './BreezeIcon.vue';
 import ParentsGuidePanel from './ParentsGuidePanel.vue';
 
 const SUB_LANGS = [
-  { code: 'de', label: 'German (Default)' },
+  { code: 'de', label: 'German' },
   { code: 'en', label: 'English' },
   { code: 'tr', label: 'Turkish' },
   { code: 'fr', label: 'French' },
@@ -29,7 +29,14 @@ const SUB_LANGS = [
 ];
 
 const film = computed(() => store.films.find(f => f.id === store.filmDossierId) || null);
-const customFilmLinks = computed(() => film.value ? resolveCustomLinks('film', film.value) : []);
+const customFilmLinks = computed(() => {
+  const f = film.value;
+  if (!f) return [];
+  const existing = new Set([f.imdbUrl, f.metacriticUrl].filter(Boolean).map(url => url.replaceAll('+', '%20')));
+  return resolveCustomLinks('film', f).filter(link => !existing.has(link.resolvedUrl.replaceAll('+', '%20')))
+    .map(link => link.id === 'lnk_imdb_film' && link.label === 'IMDb' && f.imdbUrl
+      ? { ...link, label: 'Search IMDb' } : link);
+});
 const householdProf = computed(() => store.customization?.state?.profile || {
   householdMode: 'couple',
   primaryUserName: 'Player 1',
@@ -131,15 +138,21 @@ async function loadSubAndDubState(f) {
     if (r?.ok) {
       liveSubLangs.value = r.externalSubLangs || [];
       liveDubFiles.value = r.dubFiles || [];
-      syncFilmSubDubToStore(f.id, r.externalSubLangs || [], r.externalDubLangs || []);
     }
     const sf = await api(`/api/wave4/cinema/sub-files?path=${encodeURIComponent(f.filePath)}`);
     if (request !== listingRequest || film.value?.filePath !== f.filePath) return;
     alignSubFiles.value = sf?.files || [];
+    if (r?.ok && Array.isArray(sf?.files)) syncFilmSubDubToStore(f.id, r.externalSubLangs || [], r.externalDubLangs || []);
     if (!alignSubFiles.value.some(f => f.filePath === selectedAlignSub.value)) {
+      // The synchronous selection watcher clears old timing previews. Keep the
+      // current fetch/import warning when the listing selects its first SRT.
+      const operation = (subBusy.value || alignBusy.value) ? subStatusBanner.value : null;
       selectedAlignSub.value = alignSubFiles.value[0]?.filePath || '';
+      if (operation) subStatusBanner.value = operation;
     }
-  } catch {}
+  } catch {
+    if (request === listingRequest) subStatusBanner.value = { ok: false, text: 'Could not verify external subtitle files.' };
+  }
 }
 
 function sameStrArr(a, b) {
@@ -158,7 +171,7 @@ function syncFilmSubDubToStore(filmId, extSubs, extDubs) {
     const cur = store.films[idx];
     const nextSubs = extSubs || [];
     const nextDubs = extDubs || [];
-    const nextHasSub = nextSubs.length > 0 || !!cur.hasExternalSub;
+    const nextHasSub = nextSubs.length > 0 || alignSubFiles.value.length > 0;
     const nextHasDub = nextDubs.length > 0;
     if (
       !!cur.hasExternalSub === nextHasSub &&
@@ -185,6 +198,7 @@ watch(() => `${store.filmDossierId || ''}::${film.value?.id || ''}`, () => {
   dubSearchResults.value = null;
   selectedAlignSub.value = '';
   alignSubFiles.value = [];
+  liveDubFiles.value = [];
   filmDualSubPref.value = f?.preferredDualSubLang || 'off';
   if (f) {
     revStatus.value = f.watchStatus || (f.isWatched ? 'finished' : 'unstarted');
@@ -367,8 +381,9 @@ async function healSelectedSrt() {
       healAll: false,
       domain: 'films'
     });
-    subStatusBanner.value = { ok: !!r?.ok, warn: false, text: r?.message || 'Subtitle auto-heal finished.' };
-    notify(r?.message || 'Subtitle auto-heal finished.', !r?.ok);
+    const warn = r?.timingReviewCount > 0;
+    subStatusBanner.value = { ok: !!r?.ok && !warn, warn, text: r?.message || 'Subtitle auto-heal finished.' };
+    notify(r?.message || 'Subtitle auto-heal finished.', !r?.ok || warn);
     await loadSubAndDubState(film.value);
     loadFilms(true, false);
   } finally {
@@ -398,6 +413,7 @@ async function translateSelectedSrt(targetLang) {
 
 async function patchSub() {
   if (!film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
+  const target = film.value;
   subBusy.value = true;
   subStatusBanner.value = null;
   try {
@@ -408,11 +424,14 @@ async function patchSub() {
       lang: subLang.value,
       imdbId: film.value.imdbId || ''
     });
+    if (film.value?.id !== target.id || film.value?.filePath !== target.filePath) return;
     if (r.ok && !r.openedSearch) {
       liveSubLangs.value = r.externalSubLangs || liveSubLangs.value;
       syncFilmSubDubToStore(film.value.id, liveSubLangs.value, liveDubFiles.value.map(d => String(d.lang || '').toUpperCase()));
-      subStatusBanner.value = { ok: true, warn: false, text: r.message };
-      notify(r.message, false);
+      const verified = r.synced === true || r.timingEvidence === 'embedded-timestamps';
+      subStatusBanner.value = { ok: verified, warn: !verified, text: r.message };
+      notify(r.message, !verified);
+      await loadSubAndDubState(target);
       loadFilms(true, false);
     } else if (r.openedSearch) {
       subStatusBanner.value = {
@@ -426,6 +445,7 @@ async function patchSub() {
       notify(r.message || 'Subtitle search failed.', true);
     }
   } catch (err) {
+    if (film.value?.id !== target.id || film.value?.filePath !== target.filePath) return;
     subStatusBanner.value = { ok: false, warn: false, text: err?.message || 'Subtitle search failed.' };
     notify(err?.message || 'Subtitle search failed.', true);
   } finally {
@@ -437,6 +457,7 @@ async function onSubFilePicked(ev) {
   const file = ev?.target?.files?.[0];
   if (ev?.target) ev.target.value = '';
   if (!file || !film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
+  const target = film.value;
   subBusy.value = true;
   subStatusBanner.value = null;
   try {
@@ -451,17 +472,20 @@ async function onSubFilePicked(ev) {
       body: file
     });
     const r = await resp.json();
+    if (film.value?.id !== target.id || film.value?.filePath !== target.filePath) return;
     if (r?.ok) {
       liveSubLangs.value = r.externalSubLangs || [];
       syncFilmSubDubToStore(film.value.id, liveSubLangs.value, liveDubFiles.value.map(d => String(d.lang || '').toUpperCase()));
-      subStatusBanner.value = { ok: true, warn: false, text: r.message };
-      notify(r.message, false);
+      subStatusBanner.value = { ok: false, warn: true, text: r.message };
+      notify(r.message, true);
+      await loadSubAndDubState(target);
       loadFilms(true, false);
     } else {
       subStatusBanner.value = { ok: false, warn: false, text: r?.message || 'Could not import subtitle.' };
       notify(r?.message || 'Could not import subtitle.', true);
     }
   } catch (err) {
+    if (film.value?.id !== target.id || film.value?.filePath !== target.filePath) return;
     subStatusBanner.value = { ok: false, warn: false, text: err?.message || 'Subtitle upload failed.' };
     notify(err?.message || 'Subtitle upload failed.', true);
   } finally {
@@ -735,7 +759,7 @@ function onFilmAdvisoriesUpdated(patch) {
   <div v-if="film" class="modal-backdrop" @click.self="store.filmDossierId = null; probeData = null">
     <div class="modal-box wide" style="max-width:980px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-        <h2 style="font-size:17px;font-weight:800;">{{ film.title }} {{ film.year ? `(${film.year})` : '' }} — Official IMDb, Cast, Scores &amp; Subtitles</h2>
+        <h2 style="font-size:17px;font-weight:800;"><span data-no-i18n>{{ film.title }} {{ film.year ? `(${film.year})` : '' }}</span> — Official IMDb, Cast, Scores &amp; Subtitles</h2>
         <button class="btn btn-sm btn-rose" @click="store.filmDossierId = null; probeData = null" title="Close"><BreezeIcon name="x" :size="14" /></button>
       </div>
 
@@ -833,7 +857,7 @@ function onFilmAdvisoriesUpdated(patch) {
           v-model="revNotes"
           rows="2"
           style="width:100%;resize:vertical;font-size:12.5px;"
-          placeholder="Write your film notes, favorite scenes, what you & your wife thought, quotes..."
+          placeholder="Write your film notes here."
         ></textarea>
       </div>
 
@@ -890,7 +914,7 @@ function onFilmAdvisoriesUpdated(patch) {
         <div v-else style="font-size:12px;color:var(--text-muted);">
           <div v-if="film.directors?.length"><strong>Director:</strong> {{ film.directors.join(', ') }}</div>
           <div v-if="film.stars?.length"><strong>Cast:</strong> {{ film.stars.join(', ') }}</div>
-          <div v-if="!film.directors?.length && !film.stars?.length">No Wikidata cast photos found yet for this title.</div>
+          <div v-if="!film.directors?.length && !film.stars?.length">No cast information available.</div>
         </div>
       </div>
 
@@ -940,7 +964,7 @@ function onFilmAdvisoriesUpdated(patch) {
           <button class="btn btn-sm btn-emerald" :disabled="langSaving" @click="saveFilmLangPrefs">
             {{ langSaving ? 'Saving...' : 'Save Lang' }}
           </button>
-          <span style="font-size:11px;color:var(--text-dim);">Passed directly to mpv / VLC / MPC-HC on play</span>
+          <span style="font-size:11px;color:var(--text-dim);">Track support depends on the player. Dual subtitles require mpv.</span>
         </div>
       </div>
 
@@ -950,7 +974,8 @@ function onFilmAdvisoriesUpdated(patch) {
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
             <strong style="font-size:13px;color:var(--text-main);">Subtitles &amp; Dubbing (Dublaj) Studio</strong>
             <span v-if="liveSubLangs.length" class="badge badge-emerald">✓ Subtitles On Disk: {{ liveSubLangs.join(' • ') }}</span>
-            <span v-else class="badge badge-amber">No External .SRT Yet</span>
+            <span v-else-if="alignSubFiles.length" class="badge badge-emerald">External SRT found</span>
+            <span v-else class="badge badge-amber">No external subtitles detected</span>
             <span v-if="liveDubFiles.length" class="badge badge-pink">✓ Dub Audio Attached: {{ liveDubFiles.map(d => String(d.lang || '').toUpperCase()).join(' • ') }}</span>
           </div>
           <span style="font-size:11px;color:var(--text-muted);">UTF-8 Turkish / German auto-conversion • Lossless MKV dub mux</span>
@@ -1110,23 +1135,17 @@ function onFilmAdvisoriesUpdated(patch) {
         </div>
       </div>
 
-      <!-- Action Row + Language-Selectable Subtitle Downloader + Safe Delete -->
+      <!-- Playback shortcuts, title links and deletion -->
       <div class="btn-row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
         <div class="btn-row" style="flex-wrap:wrap;">
           <button class="btn btn-cyan" @click="playFilm('Auto', 'TvSpeakersCinema')">TV + Speakers</button>
           <button class="btn btn-emerald" @click="playFilm('Auto', 'TvPlusSpeakersCinema')">TV + Room speakers · Mirror</button>
           <button class="btn btn-purple" @click="playFilm('Auto', 'CoupleCouchTv')">TV + 2 headsets · Mirror</button>
-          <select class="select" v-model="subLang" style="padding:5px 7px;font-size:12px;">
-            <option v-for="l in SUB_LANGS" :key="l.code" :value="l.code">{{ l.label }}</option>
-          </select>
-          <button class="btn btn-sm btn-cyan" :disabled="subBusy || alignBusy || whisperBusy" @click="patchSub">
-            {{ subBusy ? 'Fetching...' : 'Fetch .SRT' }}
-          </button>
-          <button class="btn btn-sm btn-teal" @click="inspectStreams">FFprobe</button>
+          <button class="btn btn-sm btn-teal" @click="inspectStreams">Audio and subtitle tracks</button>
           <button class="btn btn-sm btn-indigo" :disabled="altCutsLoading" @click="checkAlternateCuts">
             {{ altCutsLoading ? 'Checking...' : 'Alternate Cuts' }}
           </button>
-          <button class="btn btn-sm btn-gold" @click="openExternalUrl(film.imdbUrl)">IMDb</button>
+          <button v-if="film.imdbUrl" class="btn btn-sm btn-gold" @click="openExternalUrl(film.imdbUrl)">IMDb</button>
           <button v-if="film.metacriticUrl" class="btn btn-sm btn-emerald" title="Open Official Metacritic Page" @click="openExternalUrl(film.metacriticUrl)">MC</button>
           <button
             v-for="cl in customFilmLinks"
@@ -1144,7 +1163,7 @@ function onFilmAdvisoriesUpdated(patch) {
       <!-- Safe Windows Recycle Bin Confirmation Panel -->
       <div v-if="deleteOpen" class="card" style="margin-top:10px;border-color:rgba(218,68,83,0.7);background:var(--rose-dim);">
         <div style="font-size:13px;font-weight:800;color:var(--text-rose);margin-bottom:6px;">
-          Move '{{ film.title }}' to Windows Recycle Bin (100% Recoverable — ~{{ film.sizeGb || '?' }} GB)
+          Move '<span data-no-i18n>{{ film.title }}</span>' to Windows Recycle Bin (100% Recoverable — ~{{ film.sizeGb || '?' }} GB)
         </div>
         <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;word-break:break-all;">
           <strong>Target:</strong> {{ (deleteMode === 'folder' && film.hasDedicatedFolder !== false) ? film.folderPath : film.filePath }}
