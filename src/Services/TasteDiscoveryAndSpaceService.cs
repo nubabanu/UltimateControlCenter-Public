@@ -2878,7 +2878,7 @@ public sealed partial class TasteDiscoveryAndSpaceService
                 var next = matches[i + 1];
                 var between = text.AsSpan()[(match.Index + match.Length)..next.Index];
                 // Both "1979 Remastered 2020" and "1979 2020 Remastered" occur.
-                bool laterEdition = between.Trim(" \t\r\n-()[]".AsSpan()).IsEmpty &&
+                bool laterEdition = EditionSeparatorRx().IsMatch(between) &&
                     int.TryParse(next.Value, out int later) && later > year &&
                     DatedEditionRx().IsMatch(text.AsSpan()[(next.Index + next.Length)..]);
                 if (!laterEdition && !FilmEditionRx().IsMatch(between)) continue;
@@ -2890,6 +2890,9 @@ public sealed partial class TasteDiscoveryAndSpaceService
 
     [GeneratedRegex(@"\b(?:remaster(?:ed)?|restor(?:ed|ation)|re[ -]?release|anniversary|edition|extended|director'?s? cut|criterion|blu[ -]?ray|uhd|4k|2160p|1080p|720p|web[ -]?(?:dl|rip)|remux)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex FilmEditionRx();
+
+    [GeneratedRegex(@"^[\s()\[\]-]*\z")]
+    private static partial Regex EditionSeparatorRx();
 
     [GeneratedRegex(@"^[\s\-\])]*(?:remaster(?:ed)?|restor(?:ed|ation)|re[ -]?release|anniversary|edition)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DatedEditionRx();

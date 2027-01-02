@@ -49,6 +49,8 @@ public sealed class DiscoverFilmPosterTests
     [InlineData("Alien.1979.2020.Remastered.1080p", "Alien", 1979)]
     [InlineData("Alien (1979) (2020 Remastered) 1080p", "Alien", 1979)]
     [InlineData("Alien [1979] - [2020 Restoration] 1080p", "Alien", 1979)]
+    [InlineData("Alien 1979\u00a02020 Remastered 1080p", "Alien", 1979)]
+    [InlineData("Alien (1979)\u202f[2020 Restoration]", "Alien", 1979)]
     [InlineData("Blade Runner 2049 (2017) [2020 Remastered]", "Blade Runner 2049", 2017)]
     [InlineData("Blade.Runner.2049.2017.Remastered.1080p", "Blade Runner 2049", 2017)]
     [InlineData("2001_A_Space_Odyssey_1968_4K_Restoration_2018", "2001 A Space Odyssey", 1968)]
