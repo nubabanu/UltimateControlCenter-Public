@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using System.Text.Json.Nodes;
 using UltimateControlCenter.Services;
 using Xunit;
@@ -45,6 +47,9 @@ public sealed class DiscoverFilmPosterTests
     [InlineData("Blade.Runner.2049.2017", "Blade Runner 2049", 2017)]
     [InlineData("Alien.1979.REMASTERED.2020.1080p", "Alien", 1979)]
     [InlineData("Alien.1979.2020.Remastered.1080p", "Alien", 1979)]
+    [InlineData("Alien (1979) (2020 Remastered) 1080p", "Alien", 1979)]
+    [InlineData("Alien [1979] - [2020 Restoration] 1080p", "Alien", 1979)]
+    [InlineData("Blade Runner 2049 (2017) [2020 Remastered]", "Blade Runner 2049", 2017)]
     [InlineData("Blade.Runner.2049.2017.Remastered.1080p", "Blade Runner 2049", 2017)]
     [InlineData("2001_A_Space_Odyssey_1968_4K_Restoration_2018", "2001 A Space Odyssey", 1968)]
     [InlineData("Blade.Runner.2049.2017.BluRay.2021", "Blade Runner 2049", 2017)]
@@ -55,6 +60,30 @@ public sealed class DiscoverFilmPosterTests
     public void SeparatesYearFromNumericTitles(string name, string title, int year)
     {
         Assert.Equal((title, year), TasteDiscoveryAndSpaceService.FallbackFilmTitle(name));
+    }
+
+    // Three waves of four successful requests take longer than the six-second
+    // timeout, but every individual HTTP request fits comfortably within it.
+    private sealed class SlowPosterHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(2250), ct);
+            string id = Path.GetFileNameWithoutExtension(request.RequestUri!.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Data(Row(id, "Example", 2015)).ToJsonString())
+            };
+        }
+    }
+
+    [Fact]
+    public async Task QueuedPostersEachGetTheirOwnHttpTimeout()
+    {
+        using var client = new HttpClient(new SlowPosterHandler());
+        var requests = Enumerable.Range(1, 12).Select(i => TasteDiscoveryAndSpaceService.DiscoverFilmPosterAsync(
+            new DiscoverFilmPoster($"tt9876543{i:D2}", "Example", 2015), CancellationToken.None, client));
+        Assert.All(await Task.WhenAll(requests), image => Assert.Equal(Image, image));
     }
 
     [Fact]

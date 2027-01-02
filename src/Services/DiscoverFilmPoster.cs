@@ -64,24 +64,25 @@ public sealed partial class TasteDiscoveryAndSpaceService
     private static readonly MemoryCache PosterCache = new(new MemoryCacheOptions { SizeLimit = 512 });
     private static readonly SemaphoreSlim PosterRequests = new(4, 4);
 
-    internal static async Task<string> DiscoverFilmPosterAsync(DiscoverFilmPoster film, CancellationToken ct)
+    internal static async Task<string> DiscoverFilmPosterAsync(DiscoverFilmPoster film, CancellationToken ct, HttpClient? client = null)
     {
         string query = film.Query();
         if (query == "") return "";
         var key = (query, film.Year, DiscoverFilmPoster.NormalizeImdbId(film.ImdbId));
         if (PosterCache.TryGetValue(key, out string? cached)) return cached ?? "";
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(6));
         try
         {
-            await PosterRequests.WaitAsync(timeout.Token);
+            await PosterRequests.WaitAsync(ct);
             try
             {
                 if (PosterCache.TryGetValue(key, out cached)) return cached ?? "";
                 char bucket = char.IsAsciiLetterOrDigit(query[0]) ? char.ToLowerInvariant(query[0]) : 'x';
                 string url = $"https://v3.sg.media-imdb.com/suggestion/{bucket}/{Uri.EscapeDataString(query)}.json";
-                string json = await Http.GetStringAsync(url, timeout.Token);
+                // Queue time belongs to earlier requests. Give this lookup its own HTTP budget.
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(6));
+                string json = await (client ?? Http).GetStringAsync(url, timeout.Token);
                 string image = film.SelectImage(JsonNode.Parse(json));
                 return PosterCache.Set(key, image, new MemoryCacheEntryOptions().SetSize(1)
                     .SetAbsoluteExpiration(image == "" ? TimeSpan.FromMinutes(5) : TimeSpan.FromHours(6)));

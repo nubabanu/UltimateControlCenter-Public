@@ -2878,7 +2878,8 @@ public sealed partial class TasteDiscoveryAndSpaceService
                 var next = matches[i + 1];
                 var between = text.AsSpan()[(match.Index + match.Length)..next.Index];
                 // Both "1979 Remastered 2020" and "1979 2020 Remastered" occur.
-                bool laterEdition = between.Trim().IsEmpty && int.TryParse(next.Value, out int later) && later > year &&
+                bool laterEdition = between.Trim(" \t\r\n-()[]".AsSpan()).IsEmpty &&
+                    int.TryParse(next.Value, out int later) && later > year &&
                     DatedEditionRx().IsMatch(text.AsSpan()[(next.Index + next.Length)..]);
                 if (!laterEdition && !FilmEditionRx().IsMatch(between)) continue;
             }

@@ -179,7 +179,10 @@ internal static class GameLearning
                 return Result("needs-review","Missing thermal or stability evidence.",
                     "Verify both edge and hotspot readings before comparing driver profiles.");
             var best=winners[0];
-            if(newestFirst.Any(s=>s.DriverTuningKey==best.DriverTuningKey && Safety(s,warning)!=""))
+            // A driver profile can survive a hardware change. Treat missing or mixed
+            // hardware evidence conservatively and keep the warning in the history.
+            if(newestFirst.Any(s=>s.DriverTuningKey==best.DriverTuningKey &&
+                (!Known(s.HardwareKey) || s.HardwareKey==best.HardwareKey) && Safety(s,warning)!=""))
                 return Result("blocked","A session with the faster tuning recorded a hardware warning.",
                     "Resolve the cooling or stability warning before choosing this profile.");
             preferredTuning=new {label=best.ReviewLabel,best.DriverTuning,best.DriverFanCurve,best.DriverTuningKey};

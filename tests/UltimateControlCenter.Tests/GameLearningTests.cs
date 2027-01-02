@@ -144,6 +144,15 @@ public sealed class GameLearningTests
         hot.DriverTuningKey="B";
         hot.PeakGpuTemp=104;
         Assert.Equal("blocked",Status([..runs,hot]));
+        hot.PeakGpuTemp=70;
+        hot.WheaDelta=1;
+        Assert.Equal("blocked",Status([..runs,hot]));
+        hot.HardwareKey="";
+        Assert.Equal("blocked",Status([..runs,hot]));
+        hot.HardwareKey="Mixed";
+        Assert.Equal("blocked",Status([..runs,hot]));
+        hot.HardwareKey="previous-machine";
+        Assert.Equal("suggestion",Status([..runs,hot]));
         runs[0].DriverTuningKey="unavailable";
         Assert.Equal("incompatible",Status(runs));
     }
