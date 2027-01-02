@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { store, api, notify, switchTab, navigateToFeature } from '../stores/appStore';
+import { filmFacetPool } from '../stores/filmShelf';
 import BreezeIcon from './BreezeIcon.vue';
 import { TOOLS_CATALOG } from '../data/toolsCatalog';
 import { NAV_TAB_TIPS } from '../data/hoverInfoCatalog';
@@ -60,7 +61,7 @@ const musicBadge = computed(() => {
   return total > 0 ? total : '--';
 });
 const collectionsCount = computed(() => (store.collectionsData?.collections || []).length);
-const filmCount = computed(() => store.films.length + (store.savedLibrary || []).filter(x => x.domain === 'film').length || '--');
+const filmCount = computed(() => filmFacetPool.value.length || '--');
 const addedTvCount = computed(() => (store.savedLibrary || []).filter(x => x.domain === 'tv').length);
 const tvBadge = computed(() => {
   const total = (store.tvSeries || []).length + addedTvCount.value;

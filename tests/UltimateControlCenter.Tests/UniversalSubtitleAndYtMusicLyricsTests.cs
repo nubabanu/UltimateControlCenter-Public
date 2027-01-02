@@ -137,6 +137,27 @@ public sealed class UniversalSubtitleAndYtMusicLyricsTests
         Assert.Equal("healthy", healthyVerdict.IssueCode);
     }
 
+    [Theory]
+    [InlineData(6000, "healthy")]
+    [InlineData(6256, "fps_speed_drift")]
+    [InlineData(6600, "wrong_work_or_cut")]
+    public void RuntimeAuditDistinguishesPossibleSpeedDriftFromAnUnrelatedCut(int lastSecond, string expected)
+    {
+        var text = new StringBuilder();
+        for (int i = 1; i <= 100; i++)
+        {
+            long end = i * lastSecond * 10L;
+            text.AppendLine(i.ToString())
+                .AppendLine($"{UniversalSubtitleMatchAndSyncEngine.FormatSrtMs(end - 2000)} --> {UniversalSubtitleMatchAndSyncEngine.FormatSrtMs(end)}")
+                .AppendLine("Test dialogue.").AppendLine();
+        }
+        string raw = text.ToString();
+        var cues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(raw);
+        var verdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(cues, raw, 6000);
+        Assert.Equal(expected, verdict.IssueCode);
+        Assert.False(CinemaTiming.MeasureWithCoverage(cues.Select(c => c.StartMs), [], 6000).Reliable);
+    }
+
     [Fact]
     public void NormalizeAndCleanSubtitleToSrt_ConvertsMicroDvdAndAss_AndStripsAdSpam()
     {

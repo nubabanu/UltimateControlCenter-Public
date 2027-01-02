@@ -373,6 +373,38 @@ test('Film discovery preserves catalog titles across languages and recovers miss
   await expect(page.locator('.modal-box img[alt="Home"]')).toHaveJSProperty('naturalWidth', 32);
 });
 
+test('One playable film card replaces the matching saved entry and subtitle tools refresh after a fetch', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+    onboarding: { wizardCompletedV9: true }, app: { uiMode: 'cockpit', uiLang: 'en' }
+  })));
+  const film = { id: 'local', title: 'A B C D', year: '2014', filePath: 'C:/Fixture/title.mp4',
+    imdbUrl: 'https://www.imdb.com/find/?q=A%20B%20C%20D', genres: [], directors: [], stars: [] };
+  const saved = { id: 'tt4444444', domain: 'film', title: 'ABCD', year: 2014, imdbId: 'tt4444444' };
+  let fetched = false;
+  await page.route('**/api/library/saved*', r => r.fulfill({ json: { ok: true, items: [saved] } }));
+  await page.route('**/api/cinema/films?*', r => r.fulfill({ json: [film] }));
+  await page.route('**/api/cinema/cast/**', r => r.fulfill({ json: { ok: true, cast: [], directors: [] } }));
+  await page.route('**/api/cinema/dubs?*', r => r.fulfill({ json: { ok: true, externalSubLangs: fetched ? ['DE'] : [] } }));
+  await page.route('**/api/wave4/cinema/sub-files?*', r => r.fulfill({ json: { ok: true,
+    files: fetched ? [{ filePath: 'C:/Fixture/title.de.srt', fileName: 'title.de.srt' }] : [] } }));
+  await page.route('**/api/cinema/subpatch', r => {
+    fetched = true;
+    return r.fulfill({ json: { ok: true, externalSubLangs: ['DE'], message: 'Attached' } });
+  });
+  await page.route('**/api/discover/film-poster', r => r.fulfill({ json: { posterUrl: '' } }));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Movies' }).first().click();
+  const grid = page.locator('main.main-content .poster-card');
+  await expect(grid.locator('.poster-title').filter({ hasText: 'A B C D' })).toBeVisible();
+  await expect(grid).toHaveCount(1, { timeout: 5000 });
+  await grid.locator('.poster-wrap').click();
+  await expect(page.getByRole('button', { name: 'IMDb', exact: true })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Fetch .SRT', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Auto-Fetch .SRT Online' }).click();
+  await expect(page.getByText('Sync .SRT:', { exact: true })).toBeVisible();
+  await expect(page.locator('option', { hasText: 'title.de.srt' })).toHaveCount(1);
+});
+
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({

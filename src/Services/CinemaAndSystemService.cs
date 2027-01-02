@@ -3892,9 +3892,10 @@ end)
             healthVerdict = verdict.IssueCode,
             isRuntimeHealthy = verdict.IsValidForSave,
             coverageRatio = Math.Round(verdict.CoverageRatio, 3),
-            warning = verdict.IsValidForSave ? "" : verdict.Summary,
-            message = verdict.IsValidForSave
-                ? $"Attached verified {langLabel} subtitle ({Path.GetFileName(outPath)} • {cues.Count} cues) — ready for playback!"
+            synced = false,
+            warning = verdict.IssueCode == "healthy" ? "" : verdict.Summary,
+            message = verdict.IssueCode == "healthy"
+                ? $"Attached {langLabel} subtitle ({Path.GetFileName(outPath)} • {cues.Count} cues). Dialogue timing has not been verified."
                 : $"Attached {Path.GetFileName(outPath)}, but warning: {verdict.Summary}"
         };
     }
