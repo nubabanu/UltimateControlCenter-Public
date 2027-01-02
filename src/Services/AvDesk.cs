@@ -208,8 +208,8 @@ public sealed partial class CinemaAndSystemService
         }
         ct.ThrowIfCancellationRequested();
         var media=film?await ProbeAvAsync(file):null;
-        string? sub=film?GermanSidecar(file):null;
-        var fit=action=="measure" && media!=null?await MeasureGermanAsync(file,media):KnownTiming(titleKey,file,sub);
+        string? sub=film?ProfileSidecar(file,profile):null;
+        var fit=action=="measure" && media!=null?await MeasureSidecarAsync(file,media,sub,titleKey):KnownTiming(titleKey,file,sub);
         var offsets=_currentOffsets;
         if(!film || offsets==null || !ids.Contains(offsets.Pid) || !string.Equals(offsets.File,file,StringComparison.OrdinalIgnoreCase))offsets=null;
         var options=media!=null?AvOptions(media,selected,profile,fit,sub!=null,offsets?.Subtitle??0,offsets?.Audio??0):null;

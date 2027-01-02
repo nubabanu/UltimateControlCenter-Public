@@ -32,9 +32,10 @@ internal sealed record DiscoverFilmPoster(string? ImdbId, string? Title, int Yea
 
     // Never use the first suggestion as a default. Even a single year can contain
     // several films with the same title, or a TV show with a matching name.
-    internal string SelectImage(JsonNode? response)
+    internal string SelectImage(JsonNode? response) => Match(response).Image;
+    internal (string Id, string Image) Match(JsonNode? response)
     {
-        if (response is not JsonObject root || root["d"] is not JsonArray suggestions) return "";
+        if (response is not JsonObject root || root["d"] is not JsonArray suggestions) return ("", "");
         string id = NormalizeImdbId(ImdbId);
         string title = id == "" ? Words(Title) : "";
         string found = "", image = "";
@@ -49,13 +50,13 @@ internal sealed record DiscoverFilmPoster(string? ImdbId, string? Title, int Yea
             }
             else if (title.Length == 0 || !int.TryParse(row["y"]?.ToString(), out int year) || year != Year ||
                      !title.Equals(Words(row["l"]?.ToString()), StringComparison.OrdinalIgnoreCase)) continue;
-            if (found.Length > 0 && found != candidate) return "";
+            if (found.Length > 0 && found != candidate) return ("", "");
             found = candidate;
             if (row["i"] is JsonObject art && Uri.TryCreate(art["imageUrl"]?.ToString(), UriKind.Absolute, out var url)
                 && url.Scheme == "https" && url.IsDefaultPort && url.UserInfo == "" && url.Host == "m.media-amazon.com")
                 image = url.AbsoluteUri;
         }
-        return image;
+        return (found, image);
     }
 }
 

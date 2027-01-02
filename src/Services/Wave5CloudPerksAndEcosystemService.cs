@@ -1969,7 +1969,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                     }
                                     if (srtText.Contains("-->", StringComparison.Ordinal))
                                     {
-                                        string outSrt = WriteSrtNextToMedia(mediaPath, cleanLang, srtText);
+                                        string outSrt = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(mediaPath, cleanLang, srtText);
                                         _lastGpuMediaProviderUsed = "modal-serverless-gpu-whisper-v3";
                                         LiveEventBus.Emit(
                                             category: "action_applied",
@@ -2015,7 +2015,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                     string srt = BuildSrtFromFalWizperJson(doc.RootElement);
                                     if (srt.Contains("-->", StringComparison.Ordinal))
                                     {
-                                        string outSrt = WriteSrtNextToMedia(mediaPath, cleanLang, srt);
+                                        string outSrt = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(mediaPath, cleanLang, srt);
                                         _lastGpuMediaProviderUsed = "fal-ai-wizper-gpu";
                                         LiveEventBus.Emit(
                                             category: "action_applied",
@@ -2055,7 +2055,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                     string srt = BuildSrtFromVerboseWhisperJson(doc.RootElement);
                                     if (srt.Contains("-->", StringComparison.Ordinal))
                                     {
-                                        string outSrt = WriteSrtNextToMedia(mediaPath, cleanLang, srt);
+                                        string outSrt = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(mediaPath, cleanLang, srt);
                                         _lastGpuMediaProviderUsed = "groq-lpu-whisper-large-v3-turbo";
                                         LiveEventBus.Emit(
                                             category: "action_applied",
@@ -2096,7 +2096,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                         if (srt.Contains("-->", StringComparison.Ordinal))
                                         {
                                             string prov = doc.RootElement.TryGetProperty("provider", out var pEl) ? (pEl.GetString() ?? "ucc-edge-whisper-v3-turbo") : "ucc-edge-whisper-v3-turbo";
-                                            string outSrt = WriteSrtNextToMedia(mediaPath, cleanLang, srt);
+                                            string outSrt = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(mediaPath, cleanLang, srt);
                                             _lastGpuMediaProviderUsed = prov;
                                             LiveEventBus.Emit(
                                                 category: "action_applied",
@@ -2583,16 +2583,6 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
 
     private static string FirstNonEmptyStr(params string?[] vals) =>
         vals.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
-
-    private static string WriteSrtNextToMedia(string mediaPath, string lang, string srtContent)
-    {
-        string dir = Path.GetDirectoryName(mediaPath)!;
-        string stem = Path.GetFileNameWithoutExtension(mediaPath);
-        string tag = string.IsNullOrWhiteSpace(lang) || lang == "auto" ? "whisper" : lang;
-        string outSrt = Path.Combine(dir, $"{stem}.{tag}.srt");
-        File.WriteAllText(outSrt, srtContent, new UTF8Encoding(false));
-        return outSrt;
-    }
 
     private static string BuildSrtFromFalWizperJson(JsonElement root)
     {
@@ -3536,7 +3526,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                 !string.IsNullOrWhiteSpace(outSrtEl.GetString()))
                             {
                                 string anchor = !string.IsNullOrWhiteSpace(mediaPath) && File.Exists(mediaPath) ? mediaPath : srtPath!;
-                                string outSrtFile = WriteSrtNextToMedia(anchor, lang, outSrtEl.GetString()!);
+                                string outSrtFile = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(anchor, lang, outSrtEl.GetString()!);
                                 LiveEventBus.Emit(
                                     category: "action_applied",
                                     title: $"Translated Subtitle ({lang.ToUpperInvariant()}): {Path.GetFileName(outSrtFile)}",

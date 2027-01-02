@@ -240,7 +240,7 @@ public sealed partial class CinemaAndSystemService
             Task<CinemaTiming.Fit?>? measurement=null;
             async Task<CinemaTiming.Fit?> MeasureSafely()
             {
-                try{return await MeasureGermanAsync(path,media,key);}
+                try{return await MeasureSidecarAsync(path,media,subtitle,key);}
                 catch(Exception ex){_runner.Log("AV","Subtitle measurement failed.",ex.Message,true);return null;}
             }
             string? lastTrack=null;

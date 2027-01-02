@@ -72,7 +72,11 @@ public static class Wave4Endpoints
             int? shiftMs = body.TryGetProperty("manualShiftMs", out var ms) && ms.ValueKind == JsonValueKind.Number ? ms.GetInt32() : null;
             bool dryRun = !body.TryGetProperty("dryRun", out var dr) || dr.ValueKind != JsonValueKind.False;
             string? reviewId=body.TryGetProperty("reviewId",out var id)?id.GetString():null;
-            return Results.Json(await wave4.AutoAlignSubtitleAsync(path, subPath, shiftMs, dryRun, ct,reviewId));
+            int? referenceIndex=body.TryGetProperty("referenceIndex",out var index)&&index.ValueKind==JsonValueKind.Number?index.GetInt32():null;
+            double[][]? anchors=null;
+            try { if(body.TryGetProperty("anchors",out var pairs))anchors=pairs.Deserialize<double[][]>(); }
+            catch(JsonException){return Results.BadRequest(new {ok=false,message="Invalid dialogue times."});}
+            return Results.Json(await wave4.AutoAlignSubtitleAsync(path, subPath, shiftMs, dryRun, ct,reviewId,referenceIndex,anchors));
         });
 
         app.MapPost("/api/wave4/cinema/rollback-sub-align", (JsonElement body, Wave4SemanticMediaAndHardwareService wave4) =>
