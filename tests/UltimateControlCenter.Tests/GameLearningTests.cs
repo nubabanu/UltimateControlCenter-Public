@@ -212,6 +212,40 @@ public sealed class GameLearningTests
         Assert.DoesNotContain(pinned[3],record.Sessions);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12)]
+    [InlineData(28)]
+    public void WarningStillBlocksProfileAfterHistoryPruningAndTwoScoreResets(int laterRuns)
+    {
+        const string exe = "sample.exe";
+        var records = new Dictionary<string, GamePerfRecord> { [exe] = new GamePerfRecord { ExeName = exe } };
+        var hot = Run("ignore");
+        hot.DriverTuningKey = "B";
+        hot.PeakGpuTemp = 104;
+        GameMetricsOverlayService.MergeSession(records[exe], hot);
+        foreach (var run in new[] { Run("A"), Run("B", true), Run("A"), Run("B", true) })
+        {
+            run.RecordedGoal = "balanced";
+            run.GameplayPolicyKey = "unchanged";
+            run.ObservedCap = 120;
+            run.DriverTuningKey = run.ReviewLabel;
+            run.DriverTuning = "Tuning " + run.ReviewLabel;
+            run.PeakGpuTemp = 69;
+            run.PeakGpuHotSpot = 82;
+            GameMetricsOverlayService.MergeSession(records[exe], run);
+        }
+        string Review() => Status(records[exe].BenchmarkSessions("game").Reverse().ToArray());
+        Assert.Equal("blocked", Review());
+        for (int i = 0; i < laterRuns; i++) GameMetricsOverlayService.MergeSession(records[exe], Run());
+        Assert.Equal("blocked", Review());
+        Assert.True(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 80, () => { }));
+        Assert.Equal("blocked", Review());
+        GameMetricsOverlayService.MergeSession(records[exe], Run());
+        Assert.True(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 82, () => { }));
+        Assert.Equal("blocked", Review());
+    }
+
     [Fact]
     public void ScoreResetsKeepLabeledRunsReviewableWithoutCountingThemInTheNewScore()
     {

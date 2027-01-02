@@ -44,6 +44,8 @@ public sealed class DiscoverFilmPosterTests
     [InlineData("1917.2019.1080p", "1917", 2019)]
     [InlineData("Blade.Runner.2049.2017", "Blade Runner 2049", 2017)]
     [InlineData("Alien.1979.REMASTERED.2020.1080p", "Alien", 1979)]
+    [InlineData("Alien.1979.2020.Remastered.1080p", "Alien", 1979)]
+    [InlineData("Blade.Runner.2049.2017.Remastered.1080p", "Blade Runner 2049", 2017)]
     [InlineData("2001_A_Space_Odyssey_1968_4K_Restoration_2018", "2001 A Space Odyssey", 1968)]
     [InlineData("Blade.Runner.2049.2017.BluRay.2021", "Blade Runner 2049", 2017)]
     [InlineData("Remastered.2019.720p", "Remastered", 2019)]

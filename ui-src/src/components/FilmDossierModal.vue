@@ -144,7 +144,11 @@ async function loadSubAndDubState(f) {
     alignSubFiles.value = sf?.files || [];
     if (r?.ok && Array.isArray(sf?.files)) syncFilmSubDubToStore(f.id, r.externalSubLangs || [], r.externalDubLangs || []);
     if (!alignSubFiles.value.some(f => f.filePath === selectedAlignSub.value)) {
+      // The synchronous selection watcher clears old timing previews. Keep the
+      // current fetch/import warning when the listing selects its first SRT.
+      const operation = (subBusy.value || alignBusy.value) ? subStatusBanner.value : null;
       selectedAlignSub.value = alignSubFiles.value[0]?.filePath || '';
+      if (operation) subStatusBanner.value = operation;
     }
   } catch {
     if (request === listingRequest) subStatusBanner.value = { ok: false, text: 'Could not verify external subtitle files.' };
@@ -377,8 +381,9 @@ async function healSelectedSrt() {
       healAll: false,
       domain: 'films'
     });
-    subStatusBanner.value = { ok: !!r?.ok, warn: false, text: r?.message || 'Subtitle auto-heal finished.' };
-    notify(r?.message || 'Subtitle auto-heal finished.', !r?.ok);
+    const warn = r?.timingReviewCount > 0;
+    subStatusBanner.value = { ok: !!r?.ok && !warn, warn, text: r?.message || 'Subtitle auto-heal finished.' };
+    notify(r?.message || 'Subtitle auto-heal finished.', !r?.ok || warn);
     await loadSubAndDubState(film.value);
     loadFilms(true, false);
   } finally {

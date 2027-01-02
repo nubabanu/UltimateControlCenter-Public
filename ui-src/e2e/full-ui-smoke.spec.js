@@ -389,7 +389,7 @@ test('One playable film card replaces the matching saved entry and subtitle tool
     files: fetched ? [{ filePath: 'C:/Fixture/title.de.srt', fileName: 'title.de.srt' }] : [] } }));
   await page.route('**/api/cinema/subpatch', r => {
     fetched = true;
-    return r.fulfill({ json: { ok: true, externalSubLangs: ['DE'], message: 'Attached' } });
+    return r.fulfill({ json: { ok: true, synced: false, externalSubLangs: ['DE'], message: 'Timing is unverified' } });
   });
   await page.route('**/api/discover/film-poster', r => r.fulfill({ json: { posterUrl: '' } }));
   await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
@@ -403,6 +403,7 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await page.getByRole('button', { name: 'Auto-Fetch .SRT Online' }).click();
   await expect(page.getByText('Sync .SRT:', { exact: true })).toBeVisible();
   await expect(page.locator('option', { hasText: 'title.de.srt' })).toHaveCount(1);
+  await expect(page.locator('.modal-box').getByText('Timing is unverified', { exact: true })).toBeVisible();
 });
 
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {

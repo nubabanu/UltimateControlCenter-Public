@@ -957,7 +957,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             prevLow1 = rec.Low1Fps;
             gameName = rec.GameName;
 
-            if (!TryArchiveBaseline(_stats, clean, prevScore, WriteStatsLocked))
+            if (!TryArchiveBaseline(_stats, clean, prevScore, WriteStatsLocked, _cfg.HotspotWarningC))
                 return new { ok = false, message = "Could not save the baseline. The original score and recordings are unchanged. Check storage and retry." };
         }
         _runner.Log("Overlay", $"Archived pre-fix baseline for {gameName} ({prevScore}/100 • {prevAvg} AVG / {prevLow1} 1% Low).");
@@ -971,12 +971,12 @@ public sealed partial class GameMetricsOverlayService : IDisposable
     }
 
     // Called with _lock held. Never discard an A/B recording to make room for a recent run.
-    internal static bool TryArchiveBaseline(Dictionary<string, GamePerfRecord> records, string key, int score, Action persist)
+    internal static bool TryArchiveBaseline(Dictionary<string, GamePerfRecord> records, string key, int score, Action persist, int warning = 98)
     {
         var current = records[key];
         int recent = current.Sessions.Count - 10;
-        var retained = current.ArchivedBaselineSessions.Where(IsComparisonRun)
-            .Concat(current.Sessions.Where((s, i) => i >= recent || IsComparisonRun(s))).ToList();
+        var retained = current.ArchivedBaselineSessions.Where(s => KeepEvidence(s, warning))
+            .Concat(current.Sessions.Where((s, i) => i >= recent || KeepEvidence(s, warning))).ToList();
         records[key] = new GamePerfRecord
         {
             ExeName = current.ExeName, GameName = current.GameName, Api = current.Api, LastPlayed = current.LastPlayed,
@@ -1001,7 +1001,9 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         }
     }
 
-    private static bool IsComparisonRun(GamePerfSession run) => run.ReviewLabel is "A" or "B";
+    // Ignoring a run for comparison must not erase a warning that rules out its tuning.
+    private static bool KeepEvidence(GamePerfSession run, int warning) =>
+        run.ReviewLabel is "A" or "B" || GameLearning.Safety(run, warning).Length != 0;
 
     public object ClearGameStats(string? exeName = null)
     {
@@ -1150,7 +1152,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                         if (changed) { RecomputeRecordAggregates(rec); enriched++; }
                         continue;
                     }
-                    MergeSession(rec, sess);
+                    MergeSession(rec, sess, _cfg.HotspotWarningC);
                     if (latestImportedSession == null)
                     {
                         latestImportedSession = sess;
@@ -1334,16 +1336,16 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         if (lastBg != null) rec.TopBgProcesses = new List<string>(lastBg);
     }
 
-    internal static void MergeSession(GamePerfRecord rec, GamePerfSession s)
+    internal static void MergeSession(GamePerfRecord rec, GamePerfSession s, int warning = 98)
     {
         if (string.IsNullOrWhiteSpace(s.SessionId))
             s.SessionId = Guid.NewGuid().ToString("N")[..12];
         rec.Sessions.Add(s);
-        // Keep confirmed A/B runs and the newest recording available for review.
+        // Keep comparison runs, warnings and the newest recording available for review.
         // With 25 or more pinned runs only one unconfirmed recording is retained.
         while (rec.Sessions.Count > 25)
         {
-            int oldest=rec.Sessions.FindIndex(x=>!IsComparisonRun(x));
+            int oldest=rec.Sessions.FindIndex(x=>!KeepEvidence(x, warning));
             if(oldest<0 || oldest==rec.Sessions.Count-1)break;
             rec.Sessions.RemoveAt(oldest);
         }
@@ -2472,7 +2474,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
                     rec = new GamePerfRecord { ExeName = savedExe, GameName = PrettyGameName(savedExe), Api = _sessApi };
                     _stats[savedExe] = rec;
                 }
-                MergeSession(rec, sess);
+                MergeSession(rec, sess, _cfg.HotspotWarningC);
             }
             SaveStats();
             try { OnSessionSaved?.Invoke(savedExe, sess); } catch { }
@@ -3070,7 +3072,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             {
                 rec.GameName = gameName.Trim();
             }
-            MergeSession(rec, sess);
+            MergeSession(rec, sess, _cfg.HotspotWarningC);
             snapshot = JsonSerializer.Deserialize<GamePerfRecord>(JsonSerializer.Serialize(rec, JsonOpts), JsonOpts)!;
         }
         SaveStats();

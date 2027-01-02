@@ -2134,7 +2134,7 @@ function stopPreview() {
           <div v-for="tr in tmdbResults" :key="tr.tmdbId" class="poster-card">
             <div class="poster-wrap">
               <DiscoverFilmPoster :film="tr" />
-              <div class="poster-overlay-top"><span class="score-pill score-imdb">★ {{ tr.rating.toFixed(1) }}</span><span class="badge badge-amber">{{ tr.votes }}</span></div>
+              <div class="poster-overlay-top"><span v-if="tr.rating > 0" class="score-pill score-imdb">★ {{ tr.rating.toFixed(1) }}</span><span class="badge badge-amber">{{ tr.votes }}</span></div>
             </div>
             <div class="poster-body">
               <div class="poster-title" data-no-i18n>{{ tr.title }} ({{ tr.year }})</div>
