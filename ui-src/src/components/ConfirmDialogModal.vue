@@ -9,6 +9,12 @@ function onKey(e) {
     e.preventDefault();
     e.stopPropagation();
     resolveConfirmModal(false);
+  } else if (e.key === 'Enter' && confirmState.danger) {
+    // A held Enter key must never approve a destructive preview.
+    if (e.repeat || !e.target?.closest?.('[data-confirm-buttons] button')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   } else if (e.key === 'Enter') {
     e.preventDefault();
     e.stopPropagation();
@@ -51,11 +57,11 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true));
         </button>
       </div>
 
-      <p style="font-size:13px;line-height:1.55;color:var(--text-muted);white-space:pre-line;margin:0 0 16px 0;">
+      <p style="font-size:13px;line-height:1.55;color:var(--text-muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;margin:0 0 16px 0;">
         {{ confirmState.message }}
       </p>
 
-      <div class="btn-row" style="justify-content:flex-end;gap:8px;">
+      <div data-confirm-buttons class="btn-row" style="justify-content:flex-end;gap:8px;">
         <button class="btn btn-teal" @click="resolveConfirmModal(false)">
           {{ confirmState.cancelText }}
         </button>

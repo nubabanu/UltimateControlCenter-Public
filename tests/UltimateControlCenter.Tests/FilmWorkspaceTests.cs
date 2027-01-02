@@ -37,6 +37,37 @@ public sealed class FilmWorkspaceTests : IDisposable
         Assert.Null(CinemaAndSystemService.VerifiedSubtitleBackup(path));
     }
 
+    [Theory]
+    [InlineData("null",true)]
+    [InlineData("2",true)]
+    [InlineData("-1",false)]
+    [InlineData("1.5",false)]
+    [InlineData("2147483648",false)]
+    [InlineData("\"2\"",false)]
+    public void OptionalMediaIndexesMustBeWholeNumbers(string json,bool valid)
+    {
+        using var doc=JsonDocument.Parse("{\"selection\":"+json+"}");
+        Assert.Equal(valid,Endpoints.LibraryAndModsEndpoints.OptionalIndex(doc.RootElement,"selection",out _));
+    }
+
+    [Fact]
+    public async Task LockedReceiptHasRecoverablePendingRecordAndAutoKeepsNeutralTag()
+    {
+        string video=Path.Combine(folder.FullName,"Film.mkv");
+        File.WriteAllText(video,"video");
+        string path=await CinemaAndSystemService.SaveGeneratedSubtitleAsync(video,"auto","1\n00:00:01,000 --> 00:00:02,000\nHello\n\n");
+        Assert.EndsWith(".whisper.srt",path);
+        await CinemaAndSystemService.StoreSubtitleAsync(path,"second",true);
+        using var held=File.Open(path+".ucc_restore",FileMode.Open,FileAccess.Read,FileShare.Read);
+        await CinemaAndSystemService.StoreSubtitleAsync(path,"third",true);
+        var backup=CinemaAndSystemService.VerifiedSubtitleBackup(path);
+        Assert.NotNull(backup);
+        Assert.Equal("second",File.ReadAllText(backup));
+        Assert.Equal("third",File.ReadAllText(path));
+        File.WriteAllText(Path.ChangeExtension(video,"de.dub.mka"),"audio");
+        Assert.Equal("de",Assert.Single(CinemaAndSystemService.DetectFilmDubAudioFiles(video)).Lang);
+    }
+
     private readonly DirectoryInfo folder = Directory.CreateTempSubdirectory("ucc-film-");
     [Fact]
     public void RemovalPreviewTracksExactFilesAndStopsOnSharedFolders()
@@ -71,6 +102,12 @@ public sealed class FilmWorkspaceTests : IDisposable
         Assert.Equal("tr",st.SubLangOverrides["copy"]);
         Assert.Contains("copy",st.Watchlist);
         Assert.Equal(st.ResumeAt["original"],st.ResumeAt["copy"]);
+        st.Watched.Add("original");
+        st.WatchStatus["copy"]="unstarted";
+        st.ResumeAt.Remove("copy");
+        CinemaAndSystemService.CopyEditionState(st,"original","copy");
+        Assert.DoesNotContain("copy",st.Watched);
+        Assert.False(st.ResumeAt.ContainsKey("copy"));
     }
 
     private string Diary => Path.Combine(folder.FullName, "state.json");

@@ -2606,7 +2606,7 @@ end)
     }
 
     // --- PER-FILM PLAYBACK, FFPROBE HDR/DOVI INSPECTOR & 1-CLICK SUBTITLE AUTO-PATCHER ---
-    public async Task<object> PlayFilmAsync(string pathOrFolder, string profile = "Auto", string player = "SmartCinema", string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null, bool recordFilmState = true, string? secondarySubOverride = null, int subDelayMs = 0, int audioDelayMs = 0, Action? onStarted = null, bool confirmWindowsMix = false)
+    public async Task<object> PlayFilmAsync(string pathOrFolder, string profile = "Auto", string player = "SmartCinema", string? resumeOverride = null, bool startFromZero = false, string? audioLangOverride = null, string? subLangOverride = null, bool recordFilmState = true, string? secondarySubOverride = null, int subDelayMs = 0, int audioDelayMs = 0, Action? onStarted = null, bool confirmWindowsMix = false, string? selectedDubPath = null)
     {
         // Keep driver preferences intact. Presentation is selected at launch.
         string videoFile = ResolveRealVideoFile(pathOrFolder);
@@ -2666,7 +2666,7 @@ end)
         if(scene!=null)policy=scene.Override(policy);
         if (policy.Route!="" && !outputs.Any(x=>x.Id.Equals(policy.Route,StringComparison.OrdinalIgnoreCase)) && policy.PauseOnDisconnect)
             return new {ok=false,message="Your selected audio device is offline. Reconnect it or select another output in Experience."};
-        if (policy.Captions != "inherit" && string.IsNullOrWhiteSpace(subLangOverride) && !playState.SubLangOverrides.ContainsKey(fid))
+        if (policy.Captions != "inherit" && ((string.IsNullOrWhiteSpace(subLangOverride) && !playState.SubLangOverrides.ContainsKey(fid)) || subLangOverride=="default"))
             effSubLang=policy.Captions;
         string globalDualSubDefault = playState.DualSubExplicit || !string.IsNullOrWhiteSpace(playState.DualSubMode) && !string.Equals(playState.DualSubMode, "off", StringComparison.OrdinalIgnoreCase)
             ? playState.DualSubMode
@@ -2712,16 +2712,20 @@ end)
 
         // Detect attached external dubbing audio files (.dub.ac3 / .mka / .aac / .mp3)
         var attachedDubs = DetectFilmDubAudioFiles(videoFile);
-        bool hasExplicitAudioChoice = !string.IsNullOrWhiteSpace(audioLangOverride) || playState.AudioLangOverrides.ContainsKey(fid);
-        var preferredDub = attachedDubs.FirstOrDefault(d => d.Lang.Equals(effAudioLang, StringComparison.OrdinalIgnoreCase))
-            ?? (!hasExplicitAudioChoice && attachedDubs.Count == 1 ? attachedDubs[0] : null);
+        var matchedDubs = attachedDubs.Where(d=>d.Lang.Equals(effAudioLang,StringComparison.OrdinalIgnoreCase)).ToArray();
+        var preferredDub = !string.IsNullOrWhiteSpace(selectedDubPath)
+            ? matchedDubs.FirstOrDefault(d=>SameAbsoluteFile(selectedDubPath,d.FilePath))
+            : matchedDubs.Length==1 ? matchedDubs[0] : null;
+        if(!string.IsNullOrWhiteSpace(selectedDubPath) && preferredDub==null)
+            return new {ok=false,message="Selected audio changed. Refresh the film and choose the track again."};
         if (preferredDub != null)
             langTag = $" [Dub Audio: {preferredDub.Lang.ToUpperInvariant()} ({preferredDub.FileName}) | Text: {(effSubLang == "off" ? "OFF" : effSubLang.ToUpperInvariant())}]";
 
         string resumeSuffix = !string.IsNullOrEmpty(resumedLabel) ? $" (resumed from {resumedLabel})" : (startFromZero ? " (from 00:00:00)" : "");
 
-        if (player == "vlc")
+        if (player == "vlc" || player=="SmartCinema" && playState.CinemaPlayer.Equals("vlc",StringComparison.OrdinalIgnoreCase))
         {
+            if(!File.Exists(ProcessRunner.VlcExe))return new {ok=false,message="VLC is unavailable. Check your player setting."};
             string vlcStart = startFromZero ? " --start-time=0" : (startMs >= 5000 ? $" --start-time={(startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture)}" : "");
             string vlcLang = $" --audio-language={alangList}" + (effSubLang == "off" ? " --sub-track=-1" : $" --sub-language={slangList}");
             string vlcDub = preferredDub != null ? $" --input-slave=\"{preferredDub.FilePath}\"" : "";
@@ -4337,11 +4341,13 @@ end)
         return Convert.ToHexString(SHA256.HashData(stream));
     }
 
-    internal static string? VerifiedSubtitleBackup(string file)
+    internal static string? VerifiedSubtitleBackup(string file) =>
+        ReadVerifiedBackup(file,file+".ucc_restore.pending") ?? ReadVerifiedBackup(file,file+".ucc_restore");
+
+    private static string? ReadVerifiedBackup(string file,string receipt)
     {
         try
         {
-            string receipt=file+".ucc_restore";
             if(new FileInfo(receipt) is not {Exists:true, Length:<256} info || info.Attributes.HasFlag(FileAttributes.ReparsePoint))return null;
             var parts=File.ReadAllText(receipt).Split('|');
             if(parts.Length!=3 || parts[0]!=SubtitleContentStamp(file) || !Regex.IsMatch(parts[2],@"^(?:\.[0-9a-f]{32})?\z"))return null;
@@ -4399,8 +4405,10 @@ end)
                 {
                     File.WriteAllText(pending,after+"|"+before+"|"+backup[(file.Length+".ucc_sub_bak".Length)..]);
                     if(SubtitleContentStamp(file)!=before)throw new IOException("Subtitle changed while saving.");
-                    File.Replace(staging,file,backup);
-                    File.Move(pending,receipt,true);
+                    if(ReadVerifiedBackup(file,receipt+".pending")!=null) File.Move(receipt+".pending",receipt,true);
+                    Wave4SemanticMediaAndHardwareService.ReplaceWithPendingReceipt(staging,file,backup,pending,receipt);
+                    try { File.Move(receipt+".pending",receipt,true); }
+                    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) { /* Valid pending receipt remains discoverable. */ }
                     if(VerifiedSubtitleBackup(file)!=backup)throw new IOException("Check the saved file and backup before continuing.");
                 }
                 finally {if(File.Exists(pending))File.Delete(pending);}

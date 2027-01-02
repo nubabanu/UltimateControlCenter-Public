@@ -69,10 +69,12 @@ public static class Wave4Endpoints
         {
             string path = body.TryGetProperty("path", out var p) ? (p.GetString() ?? "") : "";
             string? subPath = body.TryGetProperty("subPath", out var sp) ? sp.GetString() : null;
-            int? shiftMs = body.TryGetProperty("manualShiftMs", out var ms) && ms.ValueKind == JsonValueKind.Number ? ms.GetInt32() : null;
+            if(!LibraryAndModsEndpoints.OptionalIndex(body,"manualShiftMs",out var shiftMs,signed:true))
+                return Results.BadRequest(new {ok=false,message="Invalid timing offset."});
             bool dryRun = !body.TryGetProperty("dryRun", out var dr) || dr.ValueKind != JsonValueKind.False;
             string? reviewId=body.TryGetProperty("reviewId",out var id)?id.GetString():null;
-            int? referenceIndex=body.TryGetProperty("referenceIndex",out var index)&&index.ValueKind==JsonValueKind.Number?index.GetInt32():null;
+            if(!LibraryAndModsEndpoints.OptionalIndex(body,"referenceIndex",out var referenceIndex))
+                return Results.BadRequest(new {ok=false,message="Invalid timing reference."});
             double[][]? anchors=null;
             try { if(body.TryGetProperty("anchors",out var pairs))anchors=pairs.Deserialize<double[][]>(); }
             catch(JsonException){return Results.BadRequest(new {ok=false,message="Invalid dialogue times."});}

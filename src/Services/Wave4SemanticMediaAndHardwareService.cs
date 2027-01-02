@@ -1323,6 +1323,7 @@ public sealed partial class Wave4SemanticMediaAndHardwareService : IDisposable
             {
                 fileName = name,
                 filePath = fp,
+                language = CinemaAndSystemService.SidecarLanguage(video,fp),
                 sizeKb = Math.Round(new FileInfo(fp).Length / 1024.0, 1),
                 hasContentBackup = CinemaAndSystemService.VerifiedSubtitleBackup(fp)!=null,
                 hasAlignBackup = MatchesReceipt(fp,fp+".ucc_align_bak",fp+".ucc_align_bak.sha256")

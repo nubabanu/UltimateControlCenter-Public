@@ -12,7 +12,7 @@ public sealed partial class CinemaAndSystemService
     internal static string FilmPathId(string path) => Convert.ToHexString(
         MD5.HashData(Encoding.UTF8.GetBytes(NormalizeCatalogJunctionPath(path).ToLowerInvariant())))[..12].ToLowerInvariant();
 
-    internal sealed record RemovalPlan(string Target, string[] Files, string Stamp);
+    internal sealed record RemovalPlan(string Target, string[] Files, string Stamp, string[] Folders);
 
     private static void CheckOrdinaryPath(string path)
     {
@@ -59,7 +59,7 @@ public sealed partial class CinemaAndSystemService
         }).ToArray();
         var stamp = AtomicJsonStore.ComputeSha256Hex(JsonSerializer.SerializeToUtf8Bytes(
             new { video, mode, rows, folders = directories.Order(StringComparer.Ordinal) }));
-        return new(mode == "folder" ? folder : video, paths, stamp);
+        return new(mode == "folder" ? folder : video, paths, stamp, directories.OrderByDescending(x=>x.Length).ToArray());
     }
 
     public object DeleteFilmSafely(string filmId, string pathOrFolder, string mode = "fileOnly",
@@ -76,23 +76,24 @@ public sealed partial class CinemaAndSystemService
                 return new { ok=false, message="Film or location changed. Reload the library." };
             var plan = PlanRemoval(file, mode);
             if (string.IsNullOrEmpty(confirmedStamp))
-                return new { ok=true, preview=true, plan.Target, plan.Files, plan.Stamp };
+                return new { ok=true, preview=true, plan.Target, plan.Files, plan.Folders, plan.Stamp };
             if (plan.Stamp != confirmedStamp)
                 return new { ok=false, message="Files changed. Review the current list again." };
-            if (mode == "folder")
+            // Never hand the shell a directory tree. A new file must survive even
+            // if it arrives after the plan was validated and before cleanup.
+            foreach (string path in plan.Files.OrderBy(path => SameAbsoluteFile(path,file)))
             {
-                FileSystem.DeleteDirectory(plan.Target, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
-                if (Directory.Exists(plan.Target)) throw new IOException("Folder is still present.");
-                moved = plan.Files.Length;
+                CheckOrdinaryPath(path);
+                foreach(var directory in plan.Folders.Where(dir=>path.StartsWith(dir+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)))
+                    CheckOrdinaryPath(directory);
+                FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+                if (File.Exists(path)) throw new IOException("File is still present.");
+                moved++;
             }
-            else
+            foreach(string directory in plan.Folders)
             {
-                foreach (string path in plan.Files.OrderBy(path => SameAbsoluteFile(path,plan.Target)))
-                {
-                    FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
-                    if (File.Exists(path)) throw new IOException("File is still present.");
-                    moved++;
-                }
+                CheckOrdinaryPath(directory);
+                Directory.Delete(directory,recursive:false);
             }
             return new { ok=true, filmId, moved, message=$"Requested recycling for {moved} file(s). Check the Windows Recycle Bin." };
         }
@@ -112,22 +113,35 @@ public sealed partial class CinemaAndSystemService
         {
             if (values.TryGetValue(source,out var value)) values.TryAdd(destination,value);
         }
-        Copy(state.ResumeAt);
-        Copy(state.WatchStatus);
-        Copy(state.LastWatchedTs);
-        Copy(state.ProgressPct);
+        // Keep an existing edition's complete history together.
+        if(!state.WatchStatus.ContainsKey(destination) && !state.ResumeAt.ContainsKey(destination) &&
+           !state.Watched.Contains(destination) && !state.AutoFinished.Contains(destination) &&
+           !state.LastWatchedTs.ContainsKey(destination) && !state.ProgressPct.ContainsKey(destination))
+        {
+            Copy(state.ResumeAt);
+            Copy(state.WatchStatus);
+            Copy(state.LastWatchedTs);
+            Copy(state.ProgressPct);
+            if (state.Watched.Contains(source)) state.Watched.Add(destination);
+            if (state.AutoFinished.Contains(source)) state.AutoFinished.Add(destination);
+        }
         Copy(state.WifeScores);
         Copy(state.HusbandScores);
         Copy(state.Notes);
         Copy(state.SubLangOverrides);
         Copy(state.AudioLangOverrides);
         Copy(state.DualSubOverrides);
-        if (state.Watched.Contains(source)) state.Watched.Add(destination);
-        if (state.AutoFinished.Contains(source)) state.AutoFinished.Add(destination);
         if (state.Watchlist.Contains(source)) state.Watchlist.Add(destination);
     }
 
-    private sealed record AudioInfo(int Index, string Codec, string Lang, string Title, int Channels, bool Default);
+    private void TryRemoveStagedMedia(string path)
+    {
+        try { File.Delete(path); }
+        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { _runner.Log("Cinema", $"Temporary media cleanup failed: {ex.Message}"); }
+    }
+
+    private sealed record AudioInfo(int Index, string Codec, string Lang, string Title, int Channels, bool Default, string Flags);
     private sealed record StreamInfo(AudioInfo[] Audio, string[] Video, string[] Subs, double Seconds);
 
     private async Task<StreamInfo> ReadStreamsAsync(string file)
@@ -140,7 +154,9 @@ public sealed partial class CinemaAndSystemService
         var audio = streams.OfType<JsonObject>().Where(s=>s["codec_type"]?.ToString()=="audio")
             .Select((s,index)=>new AudioInfo(index,s["codec_name"]?.ToString()??"",
                 s["tags"]?["language"]?.ToString()??"und", s["tags"]?["title"]?.ToString()??"",
-                s["channels"]?.GetValue<int>()??0,s["disposition"]?["default"]?.ToString()=="1")).ToArray();
+                s["channels"]?.GetValue<int>()??0,s["disposition"]?["default"]?.ToString()=="1",
+                string.Join(",",(s["disposition"] as JsonObject ?? new JsonObject()).Where(p=>p.Key!="default" && p.Value?.ToString()=="1")
+                    .Select(p=>p.Key).Order(StringComparer.Ordinal)))).ToArray();
         string[] Codecs(string kind) => streams.OfType<JsonObject>().Where(s=>s["codec_type"]?.ToString()==kind)
             .Select(s=>s["codec_name"]?.ToString()??"").ToArray();
         double.TryParse(root["format"]?["duration"]?.ToString(),NumberStyles.Float,CultureInfo.InvariantCulture,out double seconds);
@@ -195,8 +211,8 @@ public sealed partial class CinemaAndSystemService
         catch (Exception ex) { return new {ok=false,message=$"Dub import failed. {ex.Message}"}; }
         finally
         {
-            if (File.Exists(temp)) File.Delete(temp);
-            if (File.Exists(donor)) File.Delete(donor);
+            TryRemoveStagedMedia(temp);
+            TryRemoveStagedMedia(donor);
         }
     }
 
@@ -236,12 +252,12 @@ public sealed partial class CinemaAndSystemService
             int n=input.Audio.Length;
             var mux = await _runner.RunProcessAsync(ProcessRunner.FfmpegExe,
                 ["-n","-v","error","-i",video,"-i",chosen.FilePath,"-map","0","-map","1:a:0","-c","copy",
-                 "-disposition:a","0",$"-metadata:s:a:{n}",$"language={iso}",$"-metadata:s:a:{n}",$"title={label} dub",
+                 "-disposition:a","-default",$"-metadata:s:a:{n}",$"language={iso}",$"-metadata:s:a:{n}",$"title={label} dub",
                  $"-disposition:a:{n}","default",temp],360000);
             if (!mux.Ok) return new {ok=false,message="Could not create the MKV. Originals were kept."};
             var check = await ReadStreamsAsync(temp);
             if (!check.Video.SequenceEqual(input.Video) || !check.Subs.SequenceEqual(input.Subs) ||
-                check.Audio.Length != n+1 || !check.Audio.Take(n).Select(a=>a.Codec).SequenceEqual(input.Audio.Select(a=>a.Codec)) ||
+                check.Audio.Length != n+1 || !check.Audio.Take(n).SequenceEqual(input.Audio.Select(a=>a with {Default=false})) ||
                 check.Audio[n].Codec != dub.Audio[0].Codec || !check.Audio[n].Default || check.Audio[n].Lang != iso ||
                 Math.Abs(check.Seconds-input.Seconds)>Math.Max(2,input.Seconds*0.001))
                 return new {ok=false,message="Stream or duration verification failed. Originals were kept."};
@@ -264,6 +280,6 @@ public sealed partial class CinemaAndSystemService
             return new {ok=true,muxedPath=output,newFilmId,message="New MKV verified. Originals kept. Check lip sync during playback."};
         }
         catch(Exception ex) { return new {ok=false,message=$"Could not create a new MKV. {ex.Message}"}; }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        finally { TryRemoveStagedMedia(temp); }
     }
 }

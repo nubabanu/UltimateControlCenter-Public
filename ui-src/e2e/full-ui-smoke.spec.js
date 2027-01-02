@@ -400,10 +400,70 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await grid.locator('.poster-wrap').click();
   await expect(page.getByRole('button', { name: 'IMDb', exact: true })).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Fetch .SRT', exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Auto-Fetch .SRT Online' }).click();
-  await expect(page.getByText('Sync .SRT:', { exact: true })).toBeVisible();
+  const panel=page.getByRole('dialog',{name:/A B C D/});
+  const saves=[], launches=[], removals=[];
+  await page.route('**/api/cinema/review',r=>{
+    const change=r.request().postDataJSON();
+    saves.push(change);
+    return r.fulfill({ json:{ ok:true, ...change } });
+  });
+  await page.route('**/api/cinema/play',r=>{
+    launches.push(r.request().postDataJSON());
+    return r.fulfill({json:{ok:false,message:'Fixture launch rejected'}});
+  });
+  await page.route('**/api/cinema/delete',r=>{
+    const data=r.request().postDataJSON();
+    removals.push(data);
+    return r.fulfill({json:data.stamp?{ok:false,message:'Files changed'}:
+      {ok:true,preview:true,files:[film.filePath,'C:/Fixture/title.en.srt'],stamp:'fixture-plan'}});
+  });
+  await page.route('**/api/cinema/inspect',r=>r.fulfill({json:{ok:true,durationMin:110,resolution:'1920x1080',
+    videoCodec:'H264',pixelFormat:'yuv420p',dynamicRange:'SDR',bitrateMbps:9.2,
+    audioStreams:[{index:0,streamIndex:1,lang:'eng',codec:'aac',channels:2},{index:1,streamIndex:2,lang:'tur',codec:'ac3',channels:6}],
+    embeddedSubtitles:[{streamIndex:3,lang:'eng',codec:'srt'}]}}));
+  await expect(panel.getByRole('button',{name:'Unseen'})).toHaveAttribute('aria-pressed','true');
+  await expect(panel.getByPlaceholder('HH:MM:SS')).toHaveCount(0);
+  await panel.getByRole('button',{name:'In progress'}).click();
+  await panel.getByPlaceholder('HH:MM:SS').fill('00:02:13');
+  await panel.getByLabel('Notes',{exact:true}).fill('Preserve draft');
+  expect(saves).toHaveLength(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button',{name:'Keep editing'}).click();
+  await expect(panel.getByLabel('Notes',{exact:true})).toHaveValue('Preserve draft');
+  await panel.getByRole('button',{name:'Save for this film'}).click();
+  await expect(panel.getByText('Saved for this film',{exact:true})).toBeVisible();
+  expect(saves).toEqual([{id:'local',watchStatus:'in_progress',resumeAt:'00:02:13',notes:'Preserve draft'}]);
+  await panel.getByRole('button',{name:'Playback',exact:true}).click();
+  await panel.getByRole('combobox',{name:'Subtitles',exact:true}).selectOption('tr');
+  await expect(panel.getByLabel(/Second subtitle/).locator('option[value="tr"]')).toBeDisabled();
+  await panel.getByRole('button',{name:'Start over'}).click();
+  await expect(panel.getByText(/Fixture launch rejected/)).toBeVisible();
+  expect(launches[0]).toMatchObject({startFromZero:true,subLang:'tr',resumeAt:''});
+  await panel.getByRole('combobox',{name:'Subtitles',exact:true}).selectOption('');
+  await panel.getByRole('button',{name:'Subtitles',exact:true}).click();
+  await panel.getByRole('button',{name:'Search online'}).click();
+  await expect(panel.getByLabel('Subtitle file to edit')).toHaveValue('C:/Fixture/title.de.srt');
   await expect(page.locator('option', { hasText: 'title.de.srt' })).toHaveCount(1);
   await expect(page.locator('.modal-box').getByText('Timing is unverified', { exact: true })).toBeVisible();
+  await panel.getByText('Transcribe audio with Whisper').click();
+  await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeDisabled();
+  await panel.getByLabel('Source audio').selectOption('1');
+  await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeEnabled();
+  if (process.env.UCC_FILM_VISUAL) await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-desktop.png'});
+  await page.setViewportSize({width:390,height:820});
+  for(const name of ['Overview','Playback','Subtitles','Dubbing','Files & links']) {
+    await panel.getByRole('button',{name,exact:true}).click();
+    expect(await panel.locator('.film-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThan(3);
+    if(name==='Overview' && process.env.UCC_FILM_VISUAL)await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-narrow.png'});
+  }
+  await panel.getByText('Remove files from disk').click();
+  await panel.getByLabel('Files to review').selectOption('fileAndSidecars');
+  await panel.getByRole('button',{name:'Review affected files'}).click();
+  await expect(page.getByText(/title.en.srt/)).toBeVisible();
+  expect(removals).toHaveLength(1);
+  await page.getByRole('button',{name:'Move to Recycle Bin'}).click();
+  await expect.poll(()=>removals.length).toBe(2);
+  expect(removals[1]).toMatchObject({...removals[0],stamp:'fixture-plan'});
 });
 
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {

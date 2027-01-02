@@ -1,4 +1,5 @@
 <script setup>
+import { reviewFilmRemoval } from '../composables/filmRemoval';
 import { ref, computed, onMounted, onUnmounted } from 'vue';
 import {
   store, api, notify, switchTab, loadFilms, loadGames,
@@ -184,8 +185,8 @@ async function confirmDeleteFile() {
   try {
     let r = null;
     if (it.domain === 'film') {
-      r = await api('/api/cinema/delete', { id: it.id, path: it.filePath, mode: dm.filmMode || 'fileOnly' });
-      if (r?.ok) await loadFilms(true, false);
+      r = await reviewFilmRemoval([it], dm.filmMode || 'fileOnly');
+      if (r.cancelled) return;
     } else if (it.domain === 'game') {
       if (it.steamAppId) {
         r = await api('/api/intelligence/cleanup', { kind: 'steamUninstall', dir: it.installDir, steamAppId: String(it.steamAppId), backupFirst: true });
@@ -913,7 +914,7 @@ function shortDate(lbl) {
           <div style="font-size:12.5px;font-weight:700;color:var(--text-crimson);margin-bottom:3px;">Option 2 — {{ fileDeleteTitle(deleteModal.item) }}</div>
           <div v-if="deleteModal.item.domain === 'film'" style="margin-bottom:8px;">
             <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px;">
-              Sends directly to the Windows Recycle Bin (recoverable) with library-root protection.
+              Review affected files before moving them to the Recycle Bin.
             </div>
             <div class="btn-row">
               <button class="chip" :class="{ active: deleteModal.filmMode === 'fileOnly' }" @click="deleteModal.filmMode = 'fileOnly'">Video File Only</button>

@@ -3526,7 +3526,13 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                 !string.IsNullOrWhiteSpace(outSrtEl.GetString()))
                             {
                                 string anchor = !string.IsNullOrWhiteSpace(mediaPath) && File.Exists(mediaPath) ? mediaPath : srtPath!;
-                                string outSrtFile = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(anchor, lang, outSrtEl.GetString()!);
+                                var original=Wave4SemanticMediaAndHardwareService.ParseSrtCues(srtContent!);
+                                var translated=Wave4SemanticMediaAndHardwareService.ParseSrtCues(outSrtEl.GetString()!);
+                                if(original.Count==0 || !original.Select(c=>(c.StartMs,c.EndMs)).SequenceEqual(translated.Select(c=>(c.StartMs,c.EndMs))))
+                                    return new {ok=false,message="Translation changed the cue timing or count. File preserved."};
+                                string outSrtFile;
+                                try { outSrtFile=await CinemaAndSystemService.SaveGeneratedSubtitleAsync(anchor,lang,outSrtEl.GetString()!); }
+                                catch(IOException ex){return new {ok=false,message=ex.Message};}
                                 LiveEventBus.Emit(
                                     category: "action_applied",
                                     title: $"Translated Subtitle ({lang.ToUpperInvariant()}): {Path.GetFileName(outSrtFile)}",
@@ -3542,6 +3548,7 @@ public sealed class Wave5CloudPerksAndEcosystemService : IDisposable
                                     message = $"Saved translated {lang.ToUpperInvariant()} subtitle -> {Path.GetFileName(outSrtFile)}"
                                 };
                             }
+                            if(hasSrt && !string.IsNullOrWhiteSpace(srtPath))return new {ok=false,message="Translation provider returned no subtitles."};
                             return JsonSerializer.Deserialize<JsonElement>(raw);
                         }
                     }
