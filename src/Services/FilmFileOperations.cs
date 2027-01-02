@@ -120,6 +120,7 @@ public sealed partial class CinemaAndSystemService
         {
             Copy(state.ResumeAt);
             Copy(state.WatchStatus);
+            Copy(state.HistoryAfterTs);
             Copy(state.LastWatchedTs);
             Copy(state.ProgressPct);
             if (state.Watched.Contains(source)) state.Watched.Add(destination);
@@ -144,6 +145,16 @@ public sealed partial class CinemaAndSystemService
     private sealed record AudioInfo(int Index, string Codec, string Lang, string Title, int Channels, bool Default, string Flags);
     private sealed record StreamInfo(AudioInfo[] Audio, string[] Video, string[] Subs, double Seconds);
 
+    // Matroska may rewrite ISO 639-2/T tags to their equivalent 639-2/B code.
+    internal static string CanonicalAudioTag(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        null or "" => "und", "deu"=>"ger", "fra"=>"fre", "nld"=>"dut", "zho"=>"chi",
+        "sqi"=>"alb", "hye"=>"arm", "eus"=>"baq", "mya"=>"bur", "ces"=>"cze",
+        "kat"=>"geo", "ell"=>"gre", "isl"=>"ice", "mkd"=>"mac", "mri"=>"mao",
+        "msa"=>"may", "fas"=>"per", "ron"=>"rum", "slk"=>"slo", "bod"=>"tib", "cym"=>"wel",
+        var code=>code
+    };
+
     private async Task<StreamInfo> ReadStreamsAsync(string file)
     {
         var result = await _runner.RunProcessAsync(ProcessRunner.FfprobeExe,
@@ -153,7 +164,7 @@ public sealed partial class CinemaAndSystemService
         var root = streams.Parent!;
         var audio = streams.OfType<JsonObject>().Where(s=>s["codec_type"]?.ToString()=="audio")
             .Select((s,index)=>new AudioInfo(index,s["codec_name"]?.ToString()??"",
-                s["tags"]?["language"]?.ToString()??"und", s["tags"]?["title"]?.ToString()??"",
+                CanonicalAudioTag(s["tags"]?["language"]?.ToString()), s["tags"]?["title"]?.ToString()??"",
                 s["channels"]?.GetValue<int>()??0,s["disposition"]?["default"]?.ToString()=="1",
                 string.Join(",",(s["disposition"] as JsonObject ?? new JsonObject()).Where(p=>p.Key!="default" && p.Value?.ToString()=="1")
                     .Select(p=>p.Key).Order(StringComparer.Ordinal)))).ToArray();
@@ -258,7 +269,7 @@ public sealed partial class CinemaAndSystemService
             var check = await ReadStreamsAsync(temp);
             if (!check.Video.SequenceEqual(input.Video) || !check.Subs.SequenceEqual(input.Subs) ||
                 check.Audio.Length != n+1 || !check.Audio.Take(n).SequenceEqual(input.Audio.Select(a=>a with {Default=false})) ||
-                check.Audio[n].Codec != dub.Audio[0].Codec || !check.Audio[n].Default || check.Audio[n].Lang != iso ||
+                check.Audio[n].Codec != dub.Audio[0].Codec || !check.Audio[n].Default || check.Audio[n].Lang != CanonicalAudioTag(iso) ||
                 Math.Abs(check.Seconds-input.Seconds)>Math.Max(2,input.Seconds*0.001))
                 return new {ok=false,message="Stream or duration verification failed. Originals were kept."};
             File.Move(temp,output,false);

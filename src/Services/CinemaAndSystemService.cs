@@ -50,6 +50,8 @@ public sealed class CinemaUserState
     public Dictionary<string, int> WifeScores { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, int> HusbandScores { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> Notes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    // Older player observations cannot recreate explicitly cleared progress.
+    public Dictionary<string, long> HistoryAfterTs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> WatchStatus { get; set; } = new(StringComparer.OrdinalIgnoreCase); // unstarted | in_progress | finished
     public Dictionary<string, string> ResumeAt { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string PreferredAudioLang { get; set; } = "de";
@@ -639,6 +641,13 @@ public sealed partial class CinemaAndSystemService
                     st.Watchlist = new HashSet<string>(st.Watchlist ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
                     st.Watched = new HashSet<string>(st.Watched ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
                     st.AutoFinished = new HashSet<string>(st.AutoFinished ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                    st.HistoryAfterTs ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.WatchStatus ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.DualSubOverrides ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.LastWatchedTs ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.Notes ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.WifeScores ??= new(StringComparer.OrdinalIgnoreCase);
+                    st.HusbandScores ??= new(StringComparer.OrdinalIgnoreCase);
                     st.ProgressPct ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
                     st.ResumeAt ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     st.AudioLangOverrides ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -688,20 +697,7 @@ public sealed partial class CinemaAndSystemService
         var hist = ReadMpcHcMediaHistory();
         return films.Select(f =>
         {
-            var entry = LookupHistoryEntry(f.FilePath, hist);
-            string manualResume = st.ResumeAt.TryGetValue(f.Id, out var ra) ? ra : "";
-            string ws = ResolveWatchStatus(st, f.Id);
-            if (st.WatchStatus.GetValueOrDefault(f.Id) == "unstarted") entry = null;
-            if (ws == "unstarted" && entry != null && entry.PositionMs >= 10000)
-                ws = "in_progress";
-            string resolvedResume = ws != "in_progress" ? "" : !string.IsNullOrWhiteSpace(manualResume)
-                ? manualResume
-                : (ws != "finished" ? (entry?.ResumeFormatted ?? "") : "");
-            bool resumeFromHistory = string.IsNullOrWhiteSpace(manualResume) && !string.IsNullOrEmpty(resolvedResume);
-            long stTs = st.LastWatchedTs.TryGetValue(f.Id, out var wt)
-                ? wt
-                : (string.Equals(st.LastPlayedId, f.Id, StringComparison.OrdinalIgnoreCase) ? 1L : 0L);
-            long lastTs = Math.Max(stTs, entry?.LastOpenedTs ?? 0);
+            var (ws,resolvedResume,resumeFromHistory,lastTs)=DisplayProgress(st,f.Id,LookupHistoryEntry(f.FilePath,hist));
             var editions = DetectFilmEditions(f.FilePath, f.Title);
             var extSubLangs = DetectFilmSubtitleLanguages(f.FilePath);
             var extDubLangs = DetectFilmDubAudioFiles(f.FilePath).Select(d => d.Lang.ToUpperInvariant()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -721,7 +717,7 @@ public sealed partial class CinemaAndSystemService
                 externalSubLangs = extSubLangs,
                 hasExternalDub = extDubLangs.Count > 0,
                 externalDubLangs = extDubLangs,
-                hasDedicatedFolder = !string.IsNullOrWhiteSpace(f.FolderPath) && !IsProtectedLibraryRoot(f.FolderPath),
+                hasDedicatedFolder = !string.IsNullOrWhiteSpace(f.FolderPath) && !UniversalPlatformResolver.ShouldSkipSleepingStorage(f.FilePath) && !IsSharedMultiMovieFolder(f.FolderPath),
                 f.RecommendedProfile,
                 editions,
                 editionLabel = editions.FirstOrDefault() ?? "",
@@ -781,6 +777,27 @@ public sealed partial class CinemaAndSystemService
         return $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}";
     }
 
+    internal static bool AcceptHistory(CinemaUserState state,string id,long timestamp)
+    {
+        if(state.WatchStatus.GetValueOrDefault(id)=="unstarted")return false;
+        return !state.HistoryAfterTs.TryGetValue(id,out long edited) || timestamp>edited;
+    }
+
+    internal static (string Status,string Resume,bool FromHistory,long LastWatched) DisplayProgress(
+        CinemaUserState state,string id,MpcHistoryEntry? history,string? ledgerStatus=null)
+    {
+        string status=ResolveWatchStatus(state,id);
+        if(!state.WatchStatus.ContainsKey(id) && status=="unstarted" && ledgerStatus is "finished" or "in_progress")
+            status=ledgerStatus;
+        if(history!=null && (!AcceptHistory(state,id,history.LastOpenedTs) || history.PositionMs>=16*3600000L))history=null;
+        if(history is {PositionMs:>=10000} && status=="unstarted")status="in_progress";
+        string saved=state.ResumeAt.GetValueOrDefault(id)??"";
+        bool useHistory=status=="in_progress" && string.IsNullOrWhiteSpace(saved) && history is {PositionMs:>=10000};
+        string resume=status!="in_progress"?"":useHistory?history!.ResumeFormatted:saved;
+        long last=Math.Max(state.LastWatchedTs.GetValueOrDefault(id),history?.LastOpenedTs??0);
+        return (status,resume,useHistory,last);
+    }
+
     public static MpcHistoryEntry? LookupHistoryEntry(string videoFile, Dictionary<string, MpcHistoryEntry>? history = null)
     {
         if (string.IsNullOrWhiteSpace(videoFile)) return null;
@@ -788,7 +805,8 @@ public sealed partial class CinemaAndSystemService
         string norm = NormalizeCatalogJunctionPath(videoFile).ToLowerInvariant();
         if (map.TryGetValue(norm, out var byPath)) return byPath;
         string leaf = Path.GetFileName(videoFile);
-        if (!string.IsNullOrWhiteSpace(leaf) && map.TryGetValue(leaf, out var byLeaf)) return byLeaf;
+        if (!string.IsNullOrWhiteSpace(leaf) && map.TryGetValue(leaf,out var byLeaf) &&
+            NormalizeCatalogJunctionPath(byLeaf.FileName).Equals(norm,StringComparison.OrdinalIgnoreCase))return byLeaf;
         return null;
     }
 
@@ -816,7 +834,7 @@ public sealed partial class CinemaAndSystemService
         if (ResolveWatchStatus(st, fid) != "finished")
         {
             var entry = LookupHistoryEntry(videoFile, history);
-            if (entry != null && entry.PositionMs >= 10000)
+            if (entry is {PositionMs:>=10000 and <57600000} && AcceptHistory(st,fid,entry.LastOpenedTs))
                 return entry.PositionMs;
         }
 
@@ -978,6 +996,7 @@ public sealed partial class CinemaAndSystemService
     internal static void ApplyFilmStatus(CinemaUserState st, string id, string status, string? position, long now)
     {
         bool changed = ResolveWatchStatus(st, id) != status;
+        st.HistoryAfterTs[id]=now;
         st.WatchStatus[id] = status;
         if (status == "finished") st.Watched.Add(id);
         else { st.Watched.Remove(id); st.AutoFinished.Remove(id); }
@@ -1296,17 +1315,10 @@ public sealed partial class CinemaAndSystemService
                             .FirstOrDefault(v => v != null && string.Equals(v["imdbId"]?.GetValue<string>(), cleanImdb, StringComparison.OrdinalIgnoreCase));
                 }
 
-                if (localDbEntry == null && !string.IsNullOrEmpty(wantFilmKey))
-                {
-                    localDbEntry = map.Select(kv => kv.Value as JsonObject)
-                        .FirstOrDefault(v =>
-                        {
-                            if (v == null) return false;
-                            string vt = v["title"]?.GetValue<string>() ?? "";
-                            string vy = v["year"]?.ToString() ?? "";
-                            return !string.IsNullOrEmpty(vt) && NormalizeBaseFilmKey(vt, vy).Equals(wantFilmKey, StringComparison.OrdinalIgnoreCase);
-                        });
-                }
+                if(localDbEntry==null && cleanImdb=="" && !string.IsNullOrEmpty(wantFilmKey))
+                    localDbEntry=UniqueFilmMetadata(map.Select(kv=>kv.Value).OfType<JsonObject>(),title??"",year??"");
+                if(localDbEntry!=null && cleanImdb!="" && localDbEntry["imdbId"]?.ToString() is {Length:>0} cachedId &&
+                    !cachedId.Equals(cleanImdb,StringComparison.OrdinalIgnoreCase))localDbEntry=null;
 
                 if (localDbEntry != null)
                 {
@@ -1649,11 +1661,14 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                 PosterHttp.DefaultRequestHeaders.UserAgent.ParseAdd(AppVersionInfo.BrowserUserAgent);
 
             string imdbDbPath = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "cinema-imdb-db.json");
+            string knownId="";
             if (File.Exists(imdbDbPath))
             {
                 try
                 {
-                    var preUrl = JsonNode.Parse(File.ReadAllText(imdbDbPath))?[filmId]?["posterUrl"]?.GetValue<string>();
+                    var item=JsonNode.Parse(File.ReadAllText(imdbDbPath))?[filmId];
+                    knownId=DiscoverFilmPoster.NormalizeImdbId(item?["imdbId"]?.ToString());
+                    var preUrl = item?["posterUrl"]?.GetValue<string>();
                     if (!string.IsNullOrWhiteSpace(preUrl))
                     {
                         byte[] preBytes = await PosterHttp.GetByteArrayAsync(preUrl);
@@ -1672,7 +1687,7 @@ SELECT DISTINCT ?kind ?personLabel ?roleLabel ?img ?ord WHERE {{
                 try
                 {
                     int.TryParse(film.Year, out int year);
-                    var identity = new DiscoverFilmPoster(null,film.Title,year);
+                    var identity = new DiscoverFilmPoster(knownId,film.Title,year);
                     string image = await TasteDiscoveryAndSpaceService.DiscoverFilmPosterAsync(identity,CancellationToken.None);
                     if (!string.IsNullOrEmpty(image))
                     {
@@ -2273,12 +2288,9 @@ end)
 
         var films = GetFilms(false, false, true);
         var byNorm = new Dictionary<string, FilmEntry>(StringComparer.OrdinalIgnoreCase);
-        var byLeaf = new Dictionary<string, FilmEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var f in films)
         {
             byNorm[NormalizeCatalogJunctionPath(f.FilePath).ToLowerInvariant()] = f;
-            string leaf = Path.GetFileName(f.FilePath);
-            if (!string.IsNullOrEmpty(leaf)) byLeaf[leaf] = f;
         }
 
         string telDir = Path.Combine(ProcessRunner.GameToolsDir, "ControlCenter", "watch-telemetry");
@@ -2300,8 +2312,8 @@ end)
 
                     string norm = NormalizeCatalogJunctionPath(path).ToLowerInvariant();
                     FilmEntry? film = null;
-                    if (!byNorm.TryGetValue(norm, out film))
-                        byLeaf.TryGetValue(Path.GetFileName(path), out film);
+                    byNorm.TryGetValue(norm, out film);
+                    if(film!=null && !AcceptHistory(st,film.Id,ts))continue;
 
                     if (film != null)
                     {
@@ -2367,7 +2379,7 @@ end)
                     {
                         if (ResolveWatchStatus(st, f.Id) == "finished") continue;
                         var entry = LookupHistoryEntry(f.FilePath, mpc);
-                        if (entry == null || entry.PositionMs < 30000) continue;
+                        if (entry == null || entry.PositionMs < 30000 || entry.PositionMs>=16*3600000L || !AcceptHistory(st,f.Id,entry.LastOpenedTs)) continue;
                         int rtMin = imdb[f.Id]?["runtimeMin"]?.GetValue<int>() ?? 0;
                         if (rtMin < 20) continue;
                         double pct = (entry.PositionMs / (rtMin * 60000.0)) * 100.0;
@@ -2439,8 +2451,8 @@ end)
                         try { localPath = new Uri(rawMrl).LocalPath; } catch { continue; }
                         string norm = NormalizeCatalogJunctionPath(localPath).ToLowerInvariant();
                         FilmEntry? film = null;
-                        if (!byNorm.TryGetValue(norm, out film))
-                            byLeaf.TryGetValue(Path.GetFileName(localPath), out film);
+                        byNorm.TryGetValue(norm, out film);
+                        if(film!=null && !AcceptHistory(st,film.Id,vlcTs))continue;
 
                         if (film != null)
                         {
@@ -2635,7 +2647,11 @@ end)
                 var latest = LoadCinemaUserState();
                 latest.LastPlayedId = fid;
                 if (!latest.Watched.Contains(fid)) latest.WatchStatus[fid] = "in_progress";
-                if (startFromZero) latest.ResumeAt.Remove(fid);
+                if (startFromZero)
+                {
+                    latest.ResumeAt.Remove(fid);
+                    latest.HistoryAfterTs[fid]=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                }
                 else if (!string.IsNullOrWhiteSpace(resumeOverride) && startMs >= 5000) latest.ResumeAt[fid] = resumedLabel;
                 latest.LastWatchedTs[fid] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 SaveCinemaUserState(latest);
@@ -2666,13 +2682,13 @@ end)
         if(scene!=null)policy=scene.Override(policy);
         if (policy.Route!="" && !outputs.Any(x=>x.Id.Equals(policy.Route,StringComparison.OrdinalIgnoreCase)) && policy.PauseOnDisconnect)
             return new {ok=false,message="Your selected audio device is offline. Reconnect it or select another output in Experience."};
-        if (policy.Captions != "inherit" && ((string.IsNullOrWhiteSpace(subLangOverride) && !playState.SubLangOverrides.ContainsKey(fid)) || subLangOverride=="default"))
+        if (policy.Captions != "inherit" && ((string.IsNullOrWhiteSpace(subLangOverride) && !playState.SubLangOverrides.ContainsKey(fid)) || string.Equals(subLangOverride?.Trim(),"default",StringComparison.OrdinalIgnoreCase)))
             effSubLang=policy.Captions;
         string globalDualSubDefault = playState.DualSubExplicit || !string.IsNullOrWhiteSpace(playState.DualSubMode) && !string.Equals(playState.DualSubMode, "off", StringComparison.OrdinalIgnoreCase)
             ? playState.DualSubMode
             : (_wave4?.GetDefaultSecondarySubLang() ?? "off");
         string effDualSub = ResolveEffectiveLang(secondarySubOverride, playState.DualSubOverrides, fid, globalDualSubDefault, allowOff: true);
-        if (effSubLang == "off" || string.Equals(effDualSub, effSubLang, StringComparison.OrdinalIgnoreCase))
+        if (!useMpv || effSubLang == "off" || string.Equals(effDualSub, effSubLang, StringComparison.OrdinalIgnoreCase))
             effDualSub = "off";
         string secAudio = string.IsNullOrWhiteSpace(playState.SecondaryAudioLang) ? "en" : playState.SecondaryAudioLang;
         string secSub = string.IsNullOrWhiteSpace(playState.SecondarySubLang) ? "en" : playState.SecondarySubLang;
@@ -2723,7 +2739,7 @@ end)
 
         string resumeSuffix = !string.IsNullOrEmpty(resumedLabel) ? $" (resumed from {resumedLabel})" : (startFromZero ? " (from 00:00:00)" : "");
 
-        if (player == "vlc" || player=="SmartCinema" && playState.CinemaPlayer.Equals("vlc",StringComparison.OrdinalIgnoreCase))
+        if (player == "vlc" || player=="SmartCinema" && string.Equals(playState.CinemaPlayer,"vlc",StringComparison.OrdinalIgnoreCase))
         {
             if(!File.Exists(ProcessRunner.VlcExe))return new {ok=false,message="VLC is unavailable. Check your player setting."};
             string vlcStart = startFromZero ? " --start-time=0" : (startMs >= 5000 ? $" --start-time={(startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture)}" : "");
@@ -2840,6 +2856,24 @@ end)
             var streams = root?["streams"]?.AsArray();
             var fmt = root?["format"];
 
+            // A live selection belongs to this edition only if mpv confirms the exact path.
+            var activeTracks=new List<object>();
+            try
+            {
+                if(await ReadLiveAsync(videoFile) is {} live)
+                    foreach(string track in new[]{"audio","sub","sub2"})
+                    {
+                        if(!live.TryGetValue("current-tracks/"+track,out var item) || item.ValueKind!=JsonValueKind.Object)continue;
+                        string Attr(string key)=>item.TryGetProperty(key,out var v)?v.ToString():"";
+                        var visibility=track=="sub2"?"secondary-sub-visibility":"sub-visibility";
+                        bool? visible=track!="audio" && live.TryGetValue(visibility,out var v) &&
+                            v.ValueKind is JsonValueKind.True or JsonValueKind.False?v.GetBoolean():null;
+                        activeTracks.Add(new {track, id=Attr("id"),lang=Attr("lang"),title=Attr("title"),
+                            file=Path.GetFileName(Attr("external-filename")),visible});
+                    }
+            }
+            catch(Exception ex){_runner.Log("Cinema",$"Live track read unavailable: {ex.Message}");}
+
             var vid = streams?.FirstOrDefault(s => s?["codec_type"]?.GetValue<string>() == "video");
             var auds = streams?.Where(s => s?["codec_type"]?.GetValue<string>() == "audio")
                 .Select(a => $"{a?["codec_name"]?.GetValue<string>()?.ToUpperInvariant()} {a?["channels"]}ch ({a?["tags"]?["language"]?.GetValue<string>() ?? "und"})")
@@ -2847,6 +2881,7 @@ end)
             var audioStreams = streams?.Where(s => s?["codec_type"]?.GetValue<string>() == "audio")
                 .Select((s,index)=>new {
                     index, streamIndex=s?["index"]?.GetValue<int>(), codec=s?["codec_name"]?.ToString(),
+                    commentary=s?["disposition"]?["comment"]?.ToString()=="1",
                     channels=s?["channels"]?.GetValue<int>(), lang=s?["tags"]?["language"]?.ToString()??"und",
                     title=s?["tags"]?["title"]?.ToString()??"", isDefault=s?["disposition"]?["default"]?.ToString()=="1"
                 }).ToList();
@@ -2880,7 +2915,7 @@ end)
                 dynamicRange = hasDovi ? "Dolby Vision + HDR10" : (isHdr ? "HDR10 (PQ 10-bit)" : "SDR"),
                 durationMin,
                 bitrateMbps,
-                durationSeconds = dSec, audioStreams,
+                durationSeconds = dSec, audioStreams, activeTracks,
                 audioTracks = auds,
                 embeddedSubtitles = subs
             };
@@ -2901,7 +2936,7 @@ end)
         return ("de", "ger", "German");
     }
 
-    public async Task<object> AutoPatchFilmSubtitlesAsync(string pathOrFolder, string? preferredLang = null, string? imdbId = null, bool allowBrowserFallback = true, bool replaceMatched = false)
+    public async Task<object> AutoPatchFilmSubtitlesAsync(string pathOrFolder, string? preferredLang = null, string? imdbId = null, bool allowBrowserFallback = true, string? repairPath = null)
     {
         string videoFile = ResolveRealVideoFile(pathOrFolder);
         if (!File.Exists(videoFile)) return new { ok = false, message = "Video file not found." };
@@ -2912,6 +2947,10 @@ end)
         var fi = new FileInfo(videoFile);
         string baseNoExt = Path.Combine(fi.DirectoryName!, Path.GetFileNameWithoutExtension(fi.Name));
 
+        bool replaceMatched=!string.IsNullOrWhiteSpace(repairPath);
+        if(replaceMatched && Wave4SemanticMediaAndHardwareService.SelectSubtitle(videoFile,repairPath)==null)
+            return new {ok=false,message="Selected subtitle is unavailable. Check the current file."};
+        string? expected=replaceMatched?SubtitleContentStamp(repairPath!):null;
         if(!replaceMatched && PreferredSidecar(videoFile,lang2) is {} existing)
             return new {ok=false,preserved=true,message=$"{Path.GetFileName(existing)} already exists. Import a replacement explicitly."};
         // 0. Probe exact video runtime, FPS, and embedded stream inventory + parse SxxExx / moviehash / release tokens
@@ -3038,7 +3077,7 @@ end)
 
         async Task SaveBackupAndWriteSrtAsync(string outSrtPath, string cleanSrtContent)
         {
-            await StoreSubtitleAsync(outSrtPath,cleanSrtContent,allowReplace:replaceMatched);
+            await StoreSubtitleAsync(outSrtPath,cleanSrtContent,allowReplace:replaceMatched,expected);
             InvalidateFilmsCache();
         }
 
@@ -3049,7 +3088,7 @@ end)
                 _runner, videoFile, lang2, durationSec, videoFps, allowAnyFullReference: false);
             if (!string.IsNullOrWhiteSpace(embSrt))
             {
-                string outExt = $"{baseNoExt}.{lang2}.srt";
+                string outExt = replaceMatched ? repairPath! : $"{baseNoExt}.{lang2}.srt";
                 await SaveBackupAndWriteSrtAsync(outExt, embSrt);
                 var updatedSubLangs = DetectFilmSubtitleLanguages(videoFile);
                 _runner.Log("Subtitle Patch", $"Extracted verified embedded {langLabel} subtitle -> {Path.GetFileName(outExt)}");
@@ -3401,7 +3440,7 @@ end)
         var directHit = await FetchVerifiedOnlineSubtitleForLangAsync(lang2, lang3);
         if (directHit.Found)
         {
-            string outSrt = $"{baseNoExt}.{lang2}.srt";
+            string outSrt = replaceMatched ? repairPath! : $"{baseNoExt}.{lang2}.srt";
             await SaveBackupAndWriteSrtAsync(outSrt, directHit.CleanSrt);
             var updatedSubLangs = DetectFilmSubtitleLanguages(videoFile);
             bool timed=TimingSupported(directHit.Sync);
@@ -3482,7 +3521,7 @@ end)
                     var sourceCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(verifiedRefSrt);
                     if (transVerdict.IsValidForSave && transCues.Select(c=>(c.StartMs,c.EndMs)).SequenceEqual(sourceCues.Select(c=>(c.StartMs,c.EndMs))))
                     {
-                        string outSrt = $"{baseNoExt}.{lang2}.srt";
+                        string outSrt = replaceMatched ? repairPath! : $"{baseNoExt}.{lang2}.srt";
                         await SaveBackupAndWriteSrtAsync(outSrt, translatedSrt);
                         var updatedSubLangs = DetectFilmSubtitleLanguages(videoFile);
                         _runner.Log("Subtitle Patch (Layer 5)", $"Translated {langLabel} .srt ({transCues.Count} cues) from {refOrigin} via {transProv} -> {Path.GetFileName(outSrt)}");
@@ -4106,7 +4145,9 @@ end)
                     string output = Path.ChangeExtension(sPath, ".srt");
                     bool replace = string.Equals(output,sPath,StringComparison.OrdinalIgnoreCase);
                     if (!replace && File.Exists(output)) throw new IOException("An existing SRT was preserved. Review the matching subtitles first.");
-                    string raw = DecodeSubtitleBytesSmart(await File.ReadAllBytesAsync(sPath), l2);
+                    var originalBytes=await File.ReadAllBytesAsync(sPath);
+                    string? originalStamp=replace?Convert.ToHexString(SHA256.HashData(originalBytes)):null;
+                    string raw = DecodeSubtitleBytesSmart(originalBytes,l2);
                     var (cleanNorm, hadSpam, fmt) = UniversalSubtitleMatchAndSyncEngine.NormalizeAndCleanSubtitleToSrt(raw, fps);
                     var normCues = Wave4SemanticMediaAndHardwareService.ParseSrtCues(cleanNorm);
                     var verdict = UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(normCues, cleanNorm, durSec, isSilentOrShort);
@@ -4114,20 +4155,20 @@ end)
                     if(verdict.IsValidForSave && verdict.IssueCode=="healthy")
                     {
                         bool edited=!replace || raw!=cleanNorm || fmt!="srt";
-                        if(edited) await StoreSubtitleAsync(output,cleanNorm,replace);
+                        if(edited) await StoreSubtitleAsync(output,cleanNorm,replace,originalStamp);
                         if(edited)healedCount++;
                         results.Add(new {file=Path.GetFileName(output),ok=true,action=edited?"cleaned-and-normalized":"already-readable",cueCount=normCues.Count});
                         continue;
                     }
                     if(verdict.IssueCode=="fps_speed_drift")
                     {
-                        var track=TimingReference((await ProbeAvAsync(vPath)).Subs);
+                        var track=TimingReference((await ProbeAvAsync(vPath)).Subs,l2);
                         List<long> reference=track==null?[]:await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(
                             _runner,vPath,track.Index,track.Codec=="hdmv_pgs_subtitle");
                         var fit=CinemaTiming.MeasureWithCoverage(normCues.Select(c=>c.StartMs),reference,durSec);
                         if(!fit.Reliable)
                         {
-                            bool converted = await SaveUnalignedConversionAsync(output, cleanNorm, replace, fmt, hadSpam);
+                            bool converted = await SaveUnalignedConversionAsync(output, cleanNorm, replace, fmt, hadSpam,originalStamp);
                             if (converted) normalizedOnlyCount++;
                             else failedCount++;
                             timingReviewCount++;
@@ -4146,7 +4187,7 @@ end)
                         var checkedFile=UniversalSubtitleMatchAndSyncEngine.EvaluateSubtitleHealth(after,adjusted,durSec,isSilentOrShort);
                         if(!checkedFile.IsValidForSave || after.Count!=normCues.Count)
                             throw new InvalidDataException("Adjustment failed verification. Original subtitles retained.");
-                        await StoreSubtitleAsync(output,adjusted,replace);
+                        await StoreSubtitleAsync(output,adjusted,replace,originalStamp);
                         healedCount++;
                         results.Add(new{file=Path.GetFileName(output),ok=true,action="measured-and-adjusted",fit.DelayMs,fit.Speed,fit.After});
                         continue;
@@ -4155,16 +4196,14 @@ end)
 
                 // Case C: Wrong movie/episode (e.g. Titus 48m Rome TV sub on 162m film), forced-only 4-cue sub, or collapsed timestamps!
                 // Replace with 7-Layer verified target-language .SRT (or Layer 5 exact-timed English -> target AI translation)!
-                dynamic patchRes = await AutoPatchFilmSubtitlesAsync(vPath, l2, imdbId: null, allowBrowserFallback: false,replaceMatched:true);
+                if(!string.IsNullOrWhiteSpace(sPath) && (!File.Exists(sPath) ||
+                    !Wave4SemanticMediaAndHardwareService.ExactSubtitleStem(vPath,sPath) || SidecarLanguage(vPath,sPath)=="und"))
+                    throw new InvalidDataException("This subtitle has no known language. Import a matching replacement explicitly.");
+                dynamic patchRes = await AutoPatchFilmSubtitlesAsync(vPath, l2, imdbId: null, allowBrowserFallback: false,repairPath:sPath);
                 bool patchedOk = patchRes.ok;
                 if (patchedOk)
                 {
                     string savedPath = (string)patchRes.savedPath;
-                    // If old broken subtitle had a non-standard filename (e.g. Movie.srt instead of Movie.de.srt), update/remove stale duplicate so mpv loads the healed one!
-                    if (!string.IsNullOrEmpty(sPath) && Path.GetExtension(sPath).Equals(".srt",StringComparison.OrdinalIgnoreCase) && File.Exists(sPath) && !string.Equals(Path.GetFullPath(sPath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
-                    {
-                        await StoreSubtitleAsync(sPath,await File.ReadAllTextAsync(savedPath),true);
-                    }
                     healedCount++;
                     results.Add(new { file = Path.GetFileName(savedPath), ok = true, action = (bool)patchRes.synced?"measured-and-saved":"matched-source", message = (string)patchRes.message });
                 }
@@ -4227,12 +4266,13 @@ end)
         string videoFile = ResolveRealVideoFile(pathOrFolder);
         var dubs = DetectFilmDubAudioFiles(videoFile);
         var target = dubs.FirstOrDefault(d => d.FilePath.Equals(dubFilePath, StringComparison.OrdinalIgnoreCase));
-        if (target == null || !File.Exists(target.FilePath))
-            return new { ok = false, message = "Dubbing audio file not found." };
+        if (target == null || !File.Exists(target.FilePath) || File.GetAttributes(target.FilePath).HasFlag(FileAttributes.ReparsePoint))
+            return new { ok = false, message = "Dubbing audio file not found or linked." };
 
         try
         {
-            Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(target.FilePath, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+            Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(target.FilePath, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin,Microsoft.VisualBasic.FileIO.UICancelOption.ThrowException);
+            if(File.Exists(target.FilePath))return new {ok=false,message="Dubbing file was not removed."};
             InvalidateFilmsCache();
             var remaining = DetectFilmDubAudioFiles(videoFile);
             return new
@@ -4324,11 +4364,11 @@ end)
         evidence.HasChange && evidence.ScaleReason=="consistent-offset-or-drift" || evidence.ScaleReason=="already-aligned";
 
     internal static async Task<bool> SaveUnalignedConversionAsync(
-        string output, string cleanSrt, bool replace, string format, bool hadSpam)
+        string output, string cleanSrt, bool replace, string format, bool hadSpam,string? expected=null)
     {
         // An inconclusive fit alone must never trigger a rewrite of a clean SRT.
         if (replace && format == "srt" && !hadSpam) return false;
-        await StoreSubtitleAsync(output, cleanSrt, replace);
+        await StoreSubtitleAsync(output, cleanSrt, replace, expected);
         return true;
     }
 
@@ -4380,7 +4420,7 @@ end)
         return file;
     }
 
-    internal static async Task StoreSubtitleAsync(string file, string text, bool allowReplace)
+    internal static async Task StoreSubtitleAsync(string file, string text, bool allowReplace, string? expected=null)
     {
         if(string.IsNullOrWhiteSpace(text) || !Path.GetExtension(file).Equals(".srt",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Select a nonempty SRT file.");
@@ -4398,6 +4438,8 @@ end)
             if(await File.ReadAllTextAsync(staging)!=text)throw new IOException("Subtitle write could not be verified.");
             lock(SubtitleWriteGate)
             {
+                if(expected!=null && (!exists || SubtitleContentStamp(file)!=expected))
+                    throw new IOException("Selected subtitle changed. Review it again.");
                 if(!exists) {File.Move(staging,file);return;}
                 string before=SubtitleContentStamp(file), after=SubtitleContentStamp(staging);
                 string receipt=file+".ucc_restore", pending=staging+".receipt";
@@ -4755,11 +4797,8 @@ end)
         try
         {
             string norm = NormalizeCatalogJunctionPath(trimmed).ToLowerInvariant();
-            string leaf = Path.GetFileName(trimmed);
             var films = GetFilms(false, false, true);
-            var film = films.FirstOrDefault(f => string.Equals(NormalizeCatalogJunctionPath(f.FilePath), norm, StringComparison.OrdinalIgnoreCase))
-                    ?? (!string.IsNullOrEmpty(leaf) ? films.FirstOrDefault(f => string.Equals(Path.GetFileName(f.FilePath), leaf, StringComparison.OrdinalIgnoreCase)) : null);
-
+            var film = films.FirstOrDefault(f => string.Equals(NormalizeCatalogJunctionPath(f.FilePath), norm, StringComparison.OrdinalIgnoreCase));
             string fid = film?.Id ?? Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(norm)))[..12].ToLowerInvariant();
             bool isLikelyEpisode = film == null && Regex.IsMatch(trimmed, @"(?i)S\d{1,2}E\d{1,3}\b");
             if (isLikelyEpisode)
@@ -7077,11 +7116,30 @@ end)
     public static bool IsAlternateCutEdition(IEnumerable<string> editions) =>
         editions.Any(e => AlternateCutLabels.Contains(e));
 
+    internal static JsonObject? UniqueFilmMetadata(IEnumerable<JsonObject> rows,string title,string year)
+    {
+        if(!int.TryParse(year,out int y) || y is <1888 or >2099)return null;
+        string key=NormalizeBaseFilmKey(title,year);
+        if(key.Length==0)return null;
+        JsonObject? found=null;
+        foreach(var row in rows)
+        {
+            if(!key.Equals(NormalizeBaseFilmKey(row["title"]?.ToString()??"",row["year"]?.ToString()??""),StringComparison.OrdinalIgnoreCase))continue;
+            if(found!=null)
+            {
+                string prior=DiscoverFilmPoster.NormalizeImdbId(found["imdbId"]?.ToString());
+                if(prior.Length==0 || prior!=DiscoverFilmPoster.NormalizeImdbId(row["imdbId"]?.ToString()))return null;
+            }
+            found=row;
+        }
+        return found;
+    }
+
     public static string NormalizeBaseFilmKey(string title, string year)
     {
         string t = title ?? "";
         t = Regex.Replace(t, @"(?i)\b(director'?s?\s*cut|extended(?:\s*(?:edition|cut|version))?|unrated(?:\s*(?:edition|cut|version))?|final\s*cut|ultimate\s*(?:edition|cut)|special\s*edition|theatrical(?:\s*(?:cut|edition))?|redux|uncut|open\s*matte|imax(?:\s*(?:enhanced|edition))?|criterion|remastered|uhd|hdr10\+?|dovi|4k|2160p|1080p|bluray|blu-ray|remux)\b", "");
-        t = Regex.Replace(t, @"[^a-zA-Z0-9]+", " ").Trim().ToLowerInvariant();
+        t = Regex.Replace(t.Normalize(NormalizationForm.FormKC), @"[^\p{L}\p{M}\p{N}]+", " ").Trim().ToLowerInvariant();
         return string.IsNullOrEmpty(t) ? "" : $"{t}|{year?.Trim() ?? ""}";
     }
 

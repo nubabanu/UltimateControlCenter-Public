@@ -890,19 +890,7 @@ public sealed partial class TasteDiscoveryAndSpaceService
         foreach (var f in films)
         {
             if (!imdbMap.TryGetValue(f.Id, out var im))
-            {
-                string wantKey = CinemaAndSystemService.NormalizeBaseFilmKey(f.Title, f.Year);
-                if (!string.IsNullOrEmpty(wantKey))
-                {
-                    im = imdbMap.Values.FirstOrDefault(v =>
-                    {
-                        string vt = v["title"]?.GetValue<string>() ?? "";
-                        string vy = v["year"]?.ToString() ?? "";
-                        return !string.IsNullOrEmpty(vt)
-                            && CinemaAndSystemService.NormalizeBaseFilmKey(vt, vy).Equals(wantKey, StringComparison.OrdinalIgnoreCase);
-                    });
-                }
-            }
+                im=CinemaAndSystemService.UniqueFilmMetadata(imdbMap.Values,f.Title,f.Year);
             ledger.Films.TryGetValue(f.Id, out var prog);
 
             string imdbId = im?["imdbId"]?.GetValue<string>() ?? "";
@@ -921,32 +909,18 @@ public sealed partial class TasteDiscoveryAndSpaceService
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList() ?? new List<string>();
 
-            // Match MPC-HC64 MediaHistory + mpv watch-later by normalized path or video filename!
-            var mpcEntry = CinemaAndSystemService.LookupHistoryEntry(f.FilePath, mpcHist);
-
-            bool isWatched = cinState.Watched.Contains(f.Id) || prog?.Status == "finished";
-            bool isWatchlist = cinState.Watchlist.Contains(f.Id);
-            string watchStatus = CinemaAndSystemService.ResolveWatchStatus(cinState, f.Id);
-            if (isWatched && watchStatus == "unstarted") watchStatus = "finished";
-            if (watchStatus == "unstarted" && mpcEntry != null && mpcEntry.PositionMs >= 10000)
-                watchStatus = "in_progress";
-            string manualRa = cinState.ResumeAt.TryGetValue(f.Id, out var raStr) && !string.IsNullOrWhiteSpace(raStr) ? raStr : "";
-            string resumeAt = !string.IsNullOrEmpty(manualRa)
-                ? manualRa
-                : (watchStatus != "finished" ? (mpcEntry?.ResumeFormatted ?? "") : "");
-            bool resumeFromMpc = string.IsNullOrEmpty(manualRa) && !string.IsNullOrEmpty(resumeAt);
+            var (watchStatus,resumeAt,resumeFromMpc,lastWatchedTs)=CinemaAndSystemService.DisplayProgress(
+                cinState,f.Id,CinemaAndSystemService.LookupHistoryEntry(f.FilePath,mpcHist),prog?.Status);
+            bool isWatched=watchStatus=="finished";
+            bool isWatchlist=cinState.Watchlist.Contains(f.Id);
             int wifeScore = cinState.WifeScores.TryGetValue(f.Id, out var wSc) ? wSc : 0;
             int husbandScore = cinState.HusbandScores.TryGetValue(f.Id, out var hSc) ? hSc : 0;
-            double coupleScore = CinemaAndSystemService.ComputeCoupleScore(wifeScore, husbandScore);
+            double coupleScore = isSoloNow ? husbandScore : CinemaAndSystemService.ComputeCoupleScore(wifeScore, husbandScore);
             string filmNotes = cinState.Notes.TryGetValue(f.Id, out var fnStr) ? fnStr : "";
-            long stTs = cinState.LastWatchedTs.TryGetValue(f.Id, out var wt)
-                ? wt
-                : (string.Equals(cinState.LastPlayedId, f.Id, StringComparison.OrdinalIgnoreCase) ? 1L : 0L);
-            long lastWatchedTs = Math.Max(stTs, mpcEntry?.LastOpenedTs ?? 0);
             string lastWatched = lastWatchedTs > 100000
                 ? DateTimeOffset.FromUnixTimeSeconds(lastWatchedTs).LocalDateTime.ToString("yyyy-MM-dd HH:mm")
                 : "";
-            string status = isWatched ? "finished" : (prog?.Status ?? (isWatchlist ? "in_progress" : "unstarted"));
+            string status = watchStatus;
 
             bool isSoloFilmMode = IsSoloHouseholdMode();
             var (matchPct, reasons) = ScoreFilm(
@@ -1005,7 +979,7 @@ public sealed partial class TasteDiscoveryAndSpaceService
                 externalSubLangs = extSubLangs,
                 hasExternalDub = extDubLangs.Count > 0,
                 externalDubLangs = extDubLangs,
-                hasDedicatedFolder = !string.IsNullOrWhiteSpace(f.FolderPath) && !CinemaAndSystemService.IsProtectedLibraryRoot(f.FolderPath),
+                hasDedicatedFolder = !string.IsNullOrWhiteSpace(f.FolderPath) && !UniversalPlatformResolver.ShouldSkipSleepingStorage(f.FilePath) && !CinemaAndSystemService.IsSharedMultiMovieFolder(f.FolderPath),
                 f.RecommendedProfile,
                 editions = filmEditions,
                 editionLabel = filmEditions.FirstOrDefault() ?? "",

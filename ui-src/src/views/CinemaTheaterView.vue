@@ -659,11 +659,11 @@ async function batchFetchMissingSubs() {
 }
 async function fetchSubtitleBatches(targets){
   if(batchSubBusy.value)return;
+  let saved=0, present=0, missed=0;
   batchSubBusy.value = true;
   try {
     notify(`Batch-fetching ${cinForm.value.preferredSubLang.toUpperCase()} subtitles for ${targets.length} film(s)...`);
     const lang = subTarget.value.toLowerCase();
-    let saved = 0, present = 0, missed = 0;
     for (let i=0; i<targets.length; i+=30) {
       const items = targets.slice(i,i+30);
       const r = await api('/api/cinema/subpatch-batch', { items, lang, maxCount: items.length });
@@ -673,11 +673,12 @@ async function fetchSubtitleBatches(targets){
       missed += r.missed;
     }
     notify(`${lang.toUpperCase()} · ${saved} saved · ${present} already present · ${missed} unavailable`, missed > 0);
-    if (saved > 0) await loadFilms(true, false);
   } catch (err) {
     notify(err?.message || 'Batch subtitle fetch failed.', true);
   } finally {
-    batchSubBusy.value = false;
+    try { if(saved>0) await loadFilms(true,false); }
+    catch (err) { notify(err.message,true); }
+    finally { batchSubBusy.value=false; }
   }
 }
 

@@ -1,24 +1,33 @@
 <script setup>
-import { onMounted, onUnmounted } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { confirmState, resolveConfirmModal } from '../composables/useConfirm';
 import BreezeIcon from './BreezeIcon.vue';
 
+const box=ref(null);
+let returnFocus;
+watch(()=>confirmState.open,open=>{
+  if(open){
+    returnFocus=document.activeElement;
+    const buttons=box.value?.querySelectorAll('[data-confirm-buttons] button');
+    buttons?.[confirmState.danger?0:1]?.focus({preventScroll:true});
+  } else if(returnFocus?.isConnected) returnFocus.focus({preventScroll:true});
+},{flush:'post'});
+
 function onKey(e) {
   if (!confirmState.open) return;
-  if (e.key === 'Escape') {
+  if(e.key==='Tab' && box.value){
+    const controls=[...box.value.querySelectorAll('button:enabled')];
+    const index=controls.indexOf(document.activeElement);
+    e.preventDefault();
+    e.stopPropagation();
+    controls[(index+(e.shiftKey?-1:1)+controls.length)%controls.length]?.focus();
+  } else if (e.key === 'Escape') {
     e.preventDefault();
     e.stopPropagation();
     resolveConfirmModal(false);
-  } else if (e.key === 'Enter' && confirmState.danger) {
-    // A held Enter key must never approve a destructive preview.
-    if (e.repeat || !e.target?.closest?.('[data-confirm-buttons] button')) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-  } else if (e.key === 'Enter') {
-    e.preventDefault();
+  } else if (e.key === 'Enter' || e.key===' ') {
     e.stopPropagation();
-    resolveConfirmModal(true);
+    if(e.repeat || !box.value?.contains(e.target) || !e.target?.closest?.('button')) e.preventDefault();
   }
 }
 
@@ -37,6 +46,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true));
       class="modal-box"
       :class="confirmState.danger ? 'accent-rose' : 'accent-cyan'"
       style="max-width: 490px; border-width: 1px; background: color-mix(in srgb, var(--bg-card) 92%, transparent); box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72);"
+      ref="box"
+      :aria-label="confirmState.title"
+      aria-describedby="confirmation-body"
       role="alertdialog"
       aria-modal="true"
     >
@@ -57,7 +69,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey, true));
         </button>
       </div>
 
-      <p style="font-size:13px;line-height:1.55;color:var(--text-muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;margin:0 0 16px 0;">
+      <p id="confirmation-body" style="font-size:13px;line-height:1.55;color:var(--text-muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;margin:0 0 16px 0;">
         {{ confirmState.message }}
       </p>
 

@@ -68,6 +68,61 @@ public sealed class FilmWorkspaceTests : IDisposable
         Assert.Equal("de",Assert.Single(CinemaAndSystemService.DetectFilmDubAudioFiles(video)).Lang);
     }
 
+    [Fact]
+    public void ManualDiaryWinsOverOldHistoryLedgerAndSameNameEdition()
+    {
+        var st=new CinemaUserState();
+        var video=Path.Combine(folder.FullName,"one","Feature.mkv");
+        var entry=new CinemaAndSystemService.MpcHistoryEntry(video,301000,"00:05:01",100);
+        Assert.Null(CinemaAndSystemService.LookupHistoryEntry(Path.Combine(folder.FullName,"two","Feature.mkv"),
+            new() { ["Feature.mkv"]=entry }));
+        CinemaAndSystemService.ApplyFilmStatus(st,"x","unstarted",null,110);
+        Assert.Equal(("unstarted","",false,0L),CinemaAndSystemService.DisplayProgress(st,"x",entry,"finished"));
+        CinemaAndSystemService.ApplyFilmStatus(st,"x","in_progress","",120);
+        Assert.Equal(("in_progress","",false,120L),CinemaAndSystemService.DisplayProgress(st,"x",entry,"finished"));
+        Assert.Equal(("in_progress","00:05:01",true,150L),CinemaAndSystemService.DisplayProgress(st,"x",entry with {LastOpenedTs=150}));
+    }
+
+    [Fact]
+    public void NotesOnlyUpdatesRetainProgressScoresAndLanguageChoices()
+    {
+        var service=new CinemaAndSystemService(new ProcessRunner(),Diary);
+        Assert.True(Ok(service.SaveFilmReview("notes",null,7,9,"old","finished",null,"tr","de","en")));
+        Assert.True(Ok(service.SaveFilmReview("notes",null,null,null,"new")));
+        var st=service.LoadCinemaUserState();
+        Assert.Equal("new",st.Notes["notes"]);
+        Assert.Equal("finished",st.WatchStatus["notes"]);
+        Assert.Contains("notes",st.Watched);
+        Assert.Equal(7,st.WifeScores["notes"]);
+        Assert.Equal(9,st.HusbandScores["notes"]);
+        Assert.Equal("tr",st.AudioLangOverrides["notes"]);
+        Assert.Equal("de",st.SubLangOverrides["notes"]);
+        Assert.Equal("en",st.DualSubOverrides["notes"]);
+        Assert.Equal("ger",CinemaAndSystemService.CanonicalAudioTag("DEU"));
+        Assert.Equal("ger",CinemaAndSystemService.CanonicalAudioTag("ger"));
+        Assert.Equal("tur",CinemaAndSystemService.CanonicalAudioTag("tur"));
+    }
+
+    [Fact]
+    public void AmbiguousMetadataHasNoAutomaticMatch()
+    {
+        var film=new System.Text.Json.Nodes.JsonObject { ["title"]="愛",["year"]=2015,["imdbId"]="tt1234567" };
+        var other=new System.Text.Json.Nodes.JsonObject { ["title"]="愛",["year"]=2015,["imdbId"]="tt9876543" };
+        Assert.Same(film,CinemaAndSystemService.UniqueFilmMetadata([film],"愛","2015"));
+        Assert.Null(CinemaAndSystemService.UniqueFilmMetadata([film,other],"愛","2015"));
+        Assert.Null(CinemaAndSystemService.UniqueFilmMetadata([film],"愛",""));
+    }
+
+    [Fact]
+    public async Task RepairRequiresTheReviewedVersionOfTheSelectedFile()
+    {
+        string renamed=Path.Combine(folder.FullName,"Movie.tur.srt");
+        File.WriteAllText(renamed,"edited after selection");
+        await Assert.ThrowsAsync<IOException>(()=>CinemaAndSystemService.StoreSubtitleAsync(renamed,"new",true,"stale"));
+        Assert.Equal("edited after selection",File.ReadAllText(renamed));
+        Assert.False(File.Exists(Path.Combine(folder.FullName,"Movie.tr.srt")));
+    }
+
     private readonly DirectoryInfo folder = Directory.CreateTempSubdirectory("ucc-film-");
     [Fact]
     public void RemovalPreviewTracksExactFilesAndStopsOnSharedFolders()

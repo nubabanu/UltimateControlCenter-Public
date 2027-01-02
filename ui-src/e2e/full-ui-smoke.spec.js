@@ -428,7 +428,11 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await panel.getByLabel('Notes',{exact:true}).fill('Preserve draft');
   expect(saves).toHaveLength(0);
   await page.keyboard.press('Escape');
-  await page.getByRole('button',{name:'Keep editing'}).click();
+  await expect(page.getByRole('button',{name:'Keep editing'})).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button',{name:'Discard',exact:true})).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Enter');
   await expect(panel.getByLabel('Notes',{exact:true})).toHaveValue('Preserve draft');
   await panel.getByRole('button',{name:'Save for this film'}).click();
   await expect(panel.getByText('Saved for this film',{exact:true})).toBeVisible();
@@ -449,6 +453,14 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeDisabled();
   await panel.getByLabel('Source audio').selectOption('1');
   await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeEnabled();
+  const transcripts=[];
+  await page.route('**/api/wave4/cinema/whisper-srt',r=>{
+    transcripts.push(r.request().postDataJSON());
+    return r.fulfill({json:{ok:false,message:'Transcription fixture'}});
+  });
+  await panel.getByRole('button',{name:'Transcribe locally'}).click();
+  await expect(panel.getByText('Transcription fixture')).toBeVisible();
+  expect(transcripts).toEqual([{path:film.filePath,lang:'auto',audioStreamIndex:1}]);
   if (process.env.UCC_FILM_VISUAL) await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-desktop.png'});
   await page.setViewportSize({width:390,height:820});
   for(const name of ['Overview','Playback','Subtitles','Dubbing','Files & links']) {
@@ -464,6 +476,39 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await page.getByRole('button',{name:'Move to Recycle Bin'}).click();
   await expect.poll(()=>removals.length).toBe(2);
   expect(removals[1]).toMatchObject({...removals[0],stamp:'fixture-plan'});
+});
+
+test('Film details keep the original title and require a file choice across German and Turkish', async ({page})=>{
+  await page.addInitScript(()=>localStorage.setItem('ucc_view_prefs_v1',JSON.stringify({
+    onboarding:{wizardCompletedV9:true},app:{uiMode:'cockpit',uiLang:'en'}
+  })));
+  const film={id:'fixture',title:'Love',year:'2015',filePath:'C:/Fixture/Love (2015).mp4',genres:[],directors:[],stars:[]};
+  const files=['tr','de'].map(lang=>({fileName:'Love.'+lang+'.srt',filePath:'C:/Fixture/Love.'+lang+'.srt'}));
+  await page.route('**/api/cinema/films?*',r=>r.fulfill({json:[film]}));
+  await page.route('**/api/cinema/subpatch',r=>r.abort());
+  await page.route('**/api/cinema/dubs?*',r=>r.fulfill({json:{ok:true,externalSubLangs:['TR','DE']}}));
+  await page.route('**/api/wave4/cinema/sub-files?*',r=>r.fulfill({json:{ok:true,files}}));
+  await page.route('**/api/cinema/cast/**',r=>r.fulfill({json:{ok:true,cast:[],directors:[]}}));
+  await page.route('**/api/cinema/inspect',r=>r.fulfill({json:{ok:false,message:'Inspection fixture'}}));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn',{hasText:'Movies'}).first().click();
+  const language=page.locator('.topbar-actions button.btn-teal',{hasText:/^\s*(EN|TR|DE)\s*$/}).first();
+  for(const [code,tab,close,online] of [['TR','Altyazılar','Kapat','Çevrimiçi ara'],['DE','Untertitel','Schließen','Online suchen']]){
+    await language.click();
+    await expect(language).toHaveText(code);
+    await page.locator('main.main-content .poster-card').filter({hasText:'Love'}).first().locator('.poster-wrap').click();
+    const dialog=page.getByRole('dialog',{name:/Love 2015/});
+    await dialog.getByRole('button',{name:tab,exact:true}).click();
+    await expect(dialog.getByRole('button',{name:online})).toHaveCount(1);
+    const picker=dialog.locator('select').filter({has:page.locator('option[value$=".srt"]')});
+    await expect(picker.locator('option[value$=".srt"]')).toHaveCount(2);
+    await expect(picker).toHaveValue('');
+    await picker.selectOption(files[0].filePath);
+    await expect(picker).toHaveValue(files[0].filePath);
+    if(process.env.UCC_FILM_VISUAL)await dialog.screenshot({path:process.env.UCC_FILM_VISUAL+'-'+code+'.png'});
+    await dialog.getByRole('button',{name:close,exact:true}).first().click();
+    await expect(dialog).toHaveCount(0);
+  }
 });
 
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {

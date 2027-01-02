@@ -249,6 +249,20 @@ const busy=computed(()=>revSaving.value || launching.value || deleteBusy.value |
 const selectedFile=computed(()=>alignSubFiles.value.find(f=>f.filePath===selectedAlignSub.value));
 const probeBusy=ref(false);
 const probeError=ref('');
+const supportsDual=computed(()=>String(store.cinemaSettings?.cinemaPlayer||'mpv').toLowerCase()==='mpv');
+const evidence=ref(null);
+const evidenceRows=computed(()=>{
+  const r=evidence.value;
+  if(!r)return [];
+  const missing=tx('Unverified','Ungeprüft','Doğrulanmadı');
+  return [
+    [tx('Search','Suche','Arama'),r.openedSearch?tx('Browser requested','Browser angefordert','Tarayıcı istendi'):r.source || (r.savedPath?tx('File','Datei','Dosya'):missing)],
+    [tx('Saved','Gespeichert','Kaydedildi'),r.savedPath?.split(/[\\/]/).pop() || '–'],
+    [tx('Edition','Fassung','Sürüm'),r.matchedSource?tx('Matched','Zugeordnet','Eşleşti'):missing],
+    [tx('Timing','Timing','Zamanlama'),r.timingEvidence==='embedded-timestamps'?tx('Original timestamps','Originalzeiten','Orijinal zamanlar'):
+      r.synced?tx('Measured','Gemessen','Ölçüldü'):missing]
+  ];
+});
 const spoken=ref('auto');
 const audioIndex=ref(null);
 const reference=ref(null);
@@ -368,6 +382,7 @@ async function generateWhisper(cloud) {
     const r=await api(cloud?'/api/wave5/gpu-media/subtitles':'/api/wave4/cinema/whisper-srt',
       {path:film.value.filePath,lang:spoken.value,audioStreamIndex:audioIndex.value});
     if(!current())return;
+    evidence.value={...r,savedPath:r.srtPath,source:r.provider||'Whisper'};
     subStatusBanner.value={ok:r.ok,warn:true,text:r.message};
     if(r?.ok)await loadSubAndDubState(film.value,r.srtPath);
   } catch(e){alignmentError(e);}
@@ -507,6 +522,7 @@ async function patchSub() {
   if (!film.value || alignBusy.value || subBusy.value || whisperBusy.value) return;
   const target = film.value;
   subBusy.value = true;
+  evidence.value=null;
   subStatusBanner.value = null;
   try {
 
@@ -516,6 +532,7 @@ async function patchSub() {
       imdbId: film.value.imdbId || ''
     });
     if (!current() || film.value?.id !== target.id || film.value?.filePath !== target.filePath) return;
+    evidence.value=r;
     if (r.ok && !r.openedSearch) {
       liveSubLangs.value = r.externalSubLangs || liveSubLangs.value;
       syncFilmSubDubToStore(film.value.id, liveSubLangs.value, liveDubFiles.value.map(d => String(d.lang || '').toUpperCase()));
@@ -571,6 +588,7 @@ async function onSubFilePicked(ev) {
       r=await send();
     }
     if(!current())return;
+    evidence.value=r;
     subStatusBanner.value={ok:!!r.ok,warn:!!r.ok,text:r.message};
     if(r.ok){
       archive.value=null;
@@ -928,7 +946,7 @@ function onFilmAdvisoriesUpdated(patch) {
                   </select>
                 </label>
                 <label>{{ tx('Second subtitle','Zweiter Untertitel','İkinci altyazı') }} · mpv
-                  <select v-model="filmDualSubPref" :disabled="primary==='off'">
+                  <select v-model="filmDualSubPref" :disabled="primary==='off' || !supportsDual">
                     <option value="">{{ tx('Default','Standard','Varsayılan') }}</option><option value="off">{{ off }}</option>
                     <option v-for="l in langs" :key="l.code" :value="l.code" :disabled="l.code===primary">{{ l.label }}</option>
                   </select>
@@ -953,10 +971,15 @@ function onFilmAdvisoriesUpdated(patch) {
               <div class="columns">
                 <div v-for="[name,tracks] in [[tx('Audio','Ton','Ses'),probeData.audioStreams],[tx('Embedded text','Eingebettete Untertitel','Gömülü altyazılar'),probeData.embeddedSubtitles]]" :key="name">
                   <b>{{ name }} · {{ tracks?.length||0 }}</b>
-                  <div v-for="track in tracks" :key="track.streamIndex" data-no-i18n>#{{ track.streamIndex }} · {{ track.lang }} · {{ track.codec }} {{ track.channels ? track.channels+' ch' : '' }} {{ track.title }} {{ track.partial ? '◐' : '' }} {{ track.isDefault?'★':'' }}</div>
+                  <div v-for="track in tracks" :key="track.streamIndex" data-no-i18n>#{{ track.streamIndex }} · {{ track.lang }} · {{ track.codec }} {{ track.channels ? track.channels+' ch' : '' }} {{ track.title }} {{ track.commentary?tx('Commentary','Kommentar','Yorum'):'' }} {{ track.partial ? '◐' : '' }} {{ track.isDefault?'★':'' }}</div>
                 </div>
               </div>
-              <small>★ {{ tx('Default','Standard','Varsayılan') }} · ◐ {{ tx('Partial','Teilspur','Kısmi') }} · {{ tx('Active playback track unconfirmed','Aktive Wiedergabespur unbestätigt','Etkin parça doğrulanmadı') }}</small>
+              <small>★ {{ tx('Default','Standard','Varsayılan') }} · ◐ {{ tx('Partial','Teilspur','Kısmi') }}</small>
+              <p v-if="!probeData.activeTracks?.length">{{ tx('Active playback track unconfirmed','Aktive Wiedergabespur unbestätigt','Etkin parça doğrulanmadı') }}</p>
+              <div v-else>
+                <b>{{ tx('Selected in mpv at inspection','Bei Prüfung in mpv gewählt','Kontrol sırasında mpv seçimi') }}</b>
+                <div v-for="t in probeData.activeTracks" :key="t.track" data-no-i18n>{{ t.track }} #{{ t.id }} · {{ t.lang }} {{ t.title }} {{ t.file }} {{ t.visible===false?off:'' }}</div>
+              </div>
             </div>
             <p>{{ tx('External subtitle tags','Externe Untertitel nach Dateiname','Harici altyazı etiketleri') }} · {{ liveSubLangs.map(l=>l==='SRT'?tx('Unknown','Unbekannt','Bilinmiyor'):l).join(' · ') || '0' }}</p>
           </section>
@@ -994,6 +1017,9 @@ function onFilmAdvisoriesUpdated(patch) {
                 <button @click="archive=null">{{ tx('Cancel','Abbrechen','İptal') }}</button>
               </div>
             </fieldset>
+            <div v-if="evidenceRows.length" class="columns" role="status">
+              <div v-for="[key,value] in evidenceRows" :key="key"><b>{{ key }}</b><br><span data-no-i18n>{{ value }}</span></div>
+            </div>
             <fieldset v-if="alignSubFiles.length" :disabled="busy">
               <legend>{{ tx('Review timing','Timing prüfen','Zamanlamayı kontrol et') }}</legend>
               <label>{{ tx('Subtitle file to edit','Zu bearbeitende Datei','Düzenlenecek dosya') }}
@@ -1137,7 +1163,11 @@ function onFilmAdvisoriesUpdated(patch) {
           </section>
         </div>
         <footer aria-live="polite">
-          <div v-if="subStatusBanner && bannerSection===section" :class="{warning:subStatusBanner.warn||!subStatusBanner.ok}" data-no-i18n>{{ subStatusBanner.text }}</div>
+          <div v-if="subStatusBanner && bannerSection===section" :class="{warning:subStatusBanner.warn||!subStatusBanner.ok}">
+            <b>{{ subStatusBanner.warn ? tx('Review','Prüfen','İncele') : subStatusBanner.ok ? tx('Result','Ergebnis','Sonuç') : tx('Failed','Fehler','Hata') }}</b>
+            <div v-if="uiLang==='en'" data-no-i18n>{{ subStatusBanner.text }}</div>
+            <details v-else><summary>{{ tx('Technical details','Technische Details','Teknik ayrıntılar') }}</summary><span data-no-i18n>{{ subStatusBanner.text }}</span></details>
+          </div>
           <div v-if="busy || status || dirty" class="line">
             <span>{{ busy?working+(dubBusy?' '+dubUploadPct+'%':''):status }}</span>
             <template v-if="dirty">
