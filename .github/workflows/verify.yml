@@ -29,6 +29,8 @@ jobs:
         working-directory: ui-src
       - run: npm run lint
         working-directory: ui-src
+      - run: node --test test/*.test.mjs
+        working-directory: ui-src
       - run: npm run build
         working-directory: ui-src
       - run: npm ci

@@ -4,6 +4,7 @@ import { store, api, notify, loadDashboard, navigateToFeature } from '../stores/
 import { setViewPref } from '../utils/viewPrefs';
 import { startVisibilityAwarePoll } from '../utils/visibilityPoll';
 import { askConfirm } from '../composables/useConfirm';
+import { useOverlayStatus } from '../composables/useOverlayStatus';
 import { uiLang as ramLanguage } from '../composables/useI18n';
 import BreezeIcon from './BreezeIcon.vue';
 import TuningHealthPanel from './TuningHealthPanel.vue';
@@ -71,8 +72,8 @@ const hwinfoCat = ref('all'); // all | temp | volt | power | current | fan | clo
 let hwinfoTimer = null;
 
 // v7.77 Toggleable OLED Overlay & Per-Game Performance Analyzer
-const ovStatus = ref(null);
-const ovBusy = ref(false);
+const { ovStatus, ovBusy, loadOverlayStatus, syncOverlayStatus, queueOverlayWrite } =
+  useOverlayStatus(() => api('/api/overlay/status'));
 const ovStats = ref({ summary: { totalGames: 0, totalSessions: 0, smooth: 0, minor: 0, problematic: 0 }, games: [] });
 const ovSort = ref('worst'); // worst | low1 | stutters | avg | recent
 const ovImporting = ref(false);
@@ -127,17 +128,6 @@ const sortedOvGames = computed(() => {
   return list;
 });
 
-// Ignore an older response even when its edit has already finished.
-let overlayGeneration = 0;
-async function loadOverlayStatus() {
-  if (ovBusy.value) return;
-  const generation = ++overlayGeneration;
-  try {
-    const r = await api('/api/overlay/status');
-    if (r?.ok && !ovBusy.value && generation === overlayGeneration) ovStatus.value = r;
-  } catch {}
-}
-
 async function loadGameStats() {
   try {
     const r = await api('/api/overlay/game-stats');
@@ -149,9 +139,11 @@ function broadcastOverlay(r) {
   window.dispatchEvent(new CustomEvent('ucc-overlay-changed', { detail: r }));
 }
 
-async function toggleOverlayMain(forceVisible = null, mode = null) {
-  ++overlayGeneration;
-  ovBusy.value = true;
+function toggleOverlayMain(forceVisible = null, mode = null) {
+  return queueOverlayWrite(() => saveOverlayToggle(forceVisible, mode));
+}
+
+async function saveOverlayToggle(forceVisible, mode) {
   try {
     const body = {};
     if (forceVisible !== null) body.visible = forceVisible;
@@ -164,19 +156,13 @@ async function toggleOverlayMain(forceVisible = null, mode = null) {
     }
   } catch (err) {
     notify(`Overlay toggle failed: ${err?.message || err}`, true);
-  } finally {
-    ovBusy.value = false;
   }
 }
 
-let overlaySave=Promise.resolve();
 function updateOverlayCfg(patch) {
-  overlaySave=overlaySave.then(()=>saveOverlayCfg(patch));
-  return overlaySave;
+  return queueOverlayWrite(() => saveOverlayCfg(patch));
 }
 async function saveOverlayCfg(patch) {
-  ++overlayGeneration;
-  ovBusy.value = true;
   try {
     if(!ovStatus.value?.config)throw new Error('Refresh overlay status before editing.');
     const next = { ...ovCfg.value, ...patch };
@@ -187,8 +173,6 @@ async function saveOverlayCfg(patch) {
     } else notify(r?.message || 'Overlay settings could not be updated.',true);
   } catch (err) {
     notify(`Overlay setting update failed: ${err?.message || err}`, true);
-  } finally {
-    ovBusy.value = false;
   }
 }
 
@@ -1487,7 +1471,7 @@ onMounted(async () => {
 });
 
 function onExternalOverlaySync(e) {
-  if (e?.detail?.ok) { ++overlayGeneration; ovStatus.value = e.detail; }
+  syncOverlayStatus(e?.detail);
 }
 
 function onLiveRefreshPerf() {
