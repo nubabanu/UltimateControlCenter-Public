@@ -8,6 +8,7 @@ import {
 import { playUniversalTrack } from '../composables/useJukebox';
 import { QUALITY_TIERS, estimateMbForCount, estimateMbForSeconds, formatSize } from '../utils/musicQuality';
 import BreezeIcon from '../components/BreezeIcon.vue';
+import DiscoverFilmPoster from '../components/DiscoverFilmPoster.vue';
 import IosDownloadOverlay from '../components/IosDownloadOverlay.vue';
 import DownloadsStatusStrip from '../components/DownloadsStatusStrip.vue';
 import UniversalFacetBar from '../components/UniversalFacetBar.vue';
@@ -805,7 +806,7 @@ function openDiscoverFilmQuickMenu(evt, m) {
   const saved = isInSavedLibrary('film', m.imdbId || m.title);
   showPosterQuickMenu(evt, {
     title: m.title,
-    subtitle: `${m.year || 'Film'} • ★ ${(m.rating || 0).toFixed(1)}${m.has4K ? ' • 4K UHD' : ''}`,
+    subtitle: `${m.year || 'Film'}${m.rating > 0 ? ' • ★ ' + m.rating.toFixed(1) : ''}${m.has4K ? ' • 4K UHD' : ''}`,
     actions: [
       { label: 'Choose Quality & Download Sources', icon: 'download', hue: 'emerald', run: () => openFilmModal(m) },
       m.trailerUrl ? { label: 'Stream 4K HDR Trailer in MPC-HC64', icon: 'play', hue: 'cyan', run: () => streamTrailerMpc(m.trailerUrl) } : null,
@@ -2132,11 +2133,11 @@ function stopPreview() {
         <div v-if="tmdbResults.length" class="poster-grid">
           <div v-for="tr in tmdbResults" :key="tr.tmdbId" class="poster-card">
             <div class="poster-wrap">
-              <img v-if="tr.posterUrl" class="poster-img" loading="lazy" :src="tr.posterUrl" :alt="tr.title" />
+              <DiscoverFilmPoster :film="tr" />
               <div class="poster-overlay-top"><span class="score-pill score-imdb">★ {{ tr.rating.toFixed(1) }}</span><span class="badge badge-amber">{{ tr.votes }}</span></div>
             </div>
             <div class="poster-body">
-              <div class="poster-title">{{ tr.title }} ({{ tr.year }})</div>
+              <div class="poster-title" data-no-i18n>{{ tr.title }} ({{ tr.year }})</div>
               <div class="btn-row">
                 <button class="btn btn-sm btn-indigo" style="flex:1;" @click="filmFacetState.query = tr.title; tmdbMode = false; loadDiscoverFilms(false)">Find Links</button>
               </div>
@@ -2178,10 +2179,10 @@ function stopPreview() {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="m in refinedFilms" :key="m.imdbId || m.title" style="cursor:pointer;" @click="openFilmModal(m)" @contextmenu.prevent="openDiscoverFilmQuickMenu($event, m)">
-                <td><strong>{{ m.title }}</strong> <span v-if="m.alreadyOwned" class="badge badge-emerald" style="margin-left:4px;">In Vault</span></td>
+              <tr v-for="m in refinedFilms" :key="m.imdbId || `${m.title}|${m.year}`" style="cursor:pointer;" @click="openFilmModal(m)" @contextmenu.prevent="openDiscoverFilmQuickMenu($event, m)">
+                <td><strong data-no-i18n>{{ m.title }}</strong> <span v-if="m.alreadyOwned" class="badge badge-emerald" style="margin-left:4px;">In Vault</span></td>
                 <td>{{ m.year || '–' }}</td>
-                <td>★ {{ (m.rating || 0).toFixed(1) }}</td>
+                <td>{{ m.rating > 0 ? '★ ' + m.rating.toFixed(1) : '–' }}</td>
                 <td>{{ m.metacriticScore > 0 ? m.metacriticScore : '–' }}</td>
                 <td>{{ matchPctForMode(m) }}%</td>
                 <td>{{ m.runtimeMin > 0 ? `${m.runtimeMin}m` : '–' }}</td>
@@ -2202,13 +2203,13 @@ function stopPreview() {
           <div v-for="grp in groupedFilms" :key="grp.key" style="margin-bottom:14px;">
             <div v-if="grp.label" style="font-size:13px;font-weight:800;color:var(--text-gold);margin:8px 0 8px;">{{ grp.label }}</div>
             <div class="poster-grid discover-poster-grid">
-              <div v-for="m in grp.items" :key="m.imdbId || m.title" class="poster-card" @mouseenter="setAmbientAura(m.posterUrl)" @contextmenu.prevent="openDiscoverFilmQuickMenu($event, m)">
+              <div v-for="m in grp.items" :key="m.imdbId || `${m.title}|${m.year}`" class="poster-card" @mouseenter="setAmbientAura(m.posterUrl)" @contextmenu.prevent="openDiscoverFilmQuickMenu($event, m)">
                 <div class="poster-wrap" style="cursor:pointer;" @click="openFilmModal(m)">
-                  <img class="poster-img" loading="lazy" :src="m.posterUrl" :alt="m.title" />
+                  <DiscoverFilmPoster :film="m" />
                   <IosDownloadOverlay :download="getActiveMediaDownload('film', m)" />
                   <div class="poster-overlay-top">
                     <div style="display:flex;gap:4px;align-items:center;">
-                      <span class="score-pill score-imdb">★ {{ (m.rating || 0).toFixed(1) }}</span>
+                      <span v-if="m.rating > 0" class="score-pill score-imdb">★ {{ m.rating.toFixed(1) }}</span>
                       <span v-if="m.metacriticScore > 0" class="mc-badge" :class="mcClass(m.metacriticScore)" @click.stop="m.metacriticUrl && openExternalUrl(m.metacriticUrl)" title="Official Metacritic Metascore">MC {{ m.metacriticScore }}</span>
                     </div>
                     <span
@@ -2230,7 +2231,7 @@ function stopPreview() {
                 </div>
                 <div class="poster-body">
                   <div>
-                    <div class="poster-title">{{ m.title }} ({{ m.year }})</div>
+                    <div class="poster-title" data-no-i18n>{{ m.title }}<template v-if="m.year"> ({{ m.year }})</template></div>
                     <div class="poster-sub">{{ (m.genres || []).slice(0, 3).join(' • ') }}</div>
                   </div>
                   <div class="btn-row">
@@ -2893,15 +2894,15 @@ function stopPreview() {
       <div class="modal-box wide">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
           <h3 style="font-size:17px;font-weight:800;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span>{{ selectedFilm.title }} ({{ selectedFilm.year }})</span>
-            <span class="score-pill score-imdb">★ {{ selectedFilm.rating.toFixed(1) }}</span>
+            <span data-no-i18n>{{ selectedFilm.title }}<template v-if="selectedFilm.year"> ({{ selectedFilm.year }})</template></span>
+            <span v-if="selectedFilm.rating > 0" class="score-pill score-imdb">★ {{ selectedFilm.rating.toFixed(1) }}</span>
             <span v-if="selectedFilm.metacriticScore > 0" class="mc-badge" :class="mcClass(selectedFilm.metacriticScore)">MC {{ selectedFilm.metacriticScore }}</span>
             <span class="score-pill score-match">{{ matchPctForMode(selectedFilm) }}% Match</span>
           </h3>
           <button class="btn btn-sm btn-rose" @click="selectedFilm = null" title="Close"><BreezeIcon name="x" :size="14" /></button>
         </div>
         <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap;margin-bottom:14px;">
-          <img :src="selectedFilm.posterUrl" style="width:150px;aspect-ratio:2/3;object-fit:cover;border-radius:10px;border:1px solid var(--gold);" />
+          <DiscoverFilmPoster :film="selectedFilm" style="width:150px;aspect-ratio:2/3;object-fit:cover;border-radius:10px;border:1px solid var(--gold);" />
           <div style="flex:1;min-width:250px;">
             <p style="font-size:13px;line-height:1.55;margin-bottom:10px;">{{ selectedFilm.plot || 'No plot summary.' }}</p>
             <ParentsGuidePanel

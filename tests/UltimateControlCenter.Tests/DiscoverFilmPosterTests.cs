@@ -1,0 +1,68 @@
+using System.Text.Json.Nodes;
+using UltimateControlCenter.Services;
+using Xunit;
+
+namespace UltimateControlCenter.Tests;
+
+public sealed class DiscoverFilmPosterTests
+{
+    private const string Image = "https://m.media-amazon.com/images/M/example.jpg";
+
+    private static JsonObject Row(string id, string title, int year, string kind = "movie", string image = Image) =>
+        new() { ["id"] = id, ["l"] = title, ["y"] = year, ["qid"] = kind, ["i"] = new JsonObject { ["imageUrl"] = image } };
+
+    private static JsonObject Data(params JsonObject[] items) => new() { ["d"] = new JsonArray(items) };
+
+    [Theory]
+    [InlineData("tt2224026")]
+    [InlineData("2224026")]
+    [InlineData(" TT2224026 ")]
+    public void UsesCanonicalIdEvenForTranslatedTitles(string id)
+    {
+        var film = new DiscoverFilmPoster(id, "Local title", 2015);
+        Assert.Equal("tt2224026", film.Query());
+        Assert.Empty(film.SelectImage(Data(Row("tt3333333", "Local title", 2015))));
+        Assert.Equal(Image, film.SelectImage(Data(Row("tt2224026", "Home", 2015))));
+    }
+
+    [Fact]
+    public void MissingIdRequiresOneMovieWithTheExactTitleAndYear()
+    {
+        var film = new DiscoverFilmPoster(null, "Spider-Man", 2002);
+        Assert.Equal("Spider Man 2002", film.Query());
+        var wrong = Data(Row("tt1111111", "Spider Man Returns", 2002),
+            Row("tt2222222", "Spider Man", 2001), Row("tt3333333", "Spider Man", 2002, "tvSeries"));
+        Assert.Empty(film.SelectImage(wrong));
+        var matches = wrong["d"]!.AsArray();
+        matches.Add(Row("tt0145487", "SPIDER-MAN", 2002));
+        Assert.Equal(Image, film.SelectImage(wrong));
+        matches.Add(Row("tt4444444", "Spider Man", 2002, image: ""));
+        Assert.Empty(film.SelectImage(wrong));
+    }
+
+    [Theory]
+    [InlineData("1917.2019.1080p", "1917", 2019)]
+    [InlineData("Blade.Runner.2049.2017", "Blade Runner 2049", 2017)]
+    [InlineData("2001_A_Space_Odyssey_1968", "2001 A Space Odyssey", 1968)]
+    [InlineData("Home (2015)", "Home", 2015)]
+    [InlineData("1917", "1917", 0)]
+    public void SeparatesYearFromNumericTitles(string name, string title, int year)
+    {
+        Assert.Equal((title, year), TasteDiscoveryAndSpaceService.FallbackFilmTitle(name));
+    }
+
+    [Fact]
+    public void RejectsInsufficientEvidenceAndInvalidImages()
+    {
+        Assert.Empty(DiscoverFilmPoster.NormalizeImdbId("0"));
+        Assert.Empty(DiscoverFilmPoster.NormalizeImdbId("tt0000000"));
+        Assert.Empty(new DiscoverFilmPoster(null, "Home", 0).Query());
+        Assert.Empty(new DiscoverFilmPoster(null, "", 2015).Query());
+        Assert.Equal("1917", new DiscoverFilmPoster(null, "1917", 2019).Query());
+        var film = new DiscoverFilmPoster("tt2224026", "Home", 2015);
+        Assert.Empty(film.SelectImage(new JsonObject()));
+        Assert.Empty(film.SelectImage(Data(new JsonObject())));
+        foreach (var url in new[] { "", "not a URL", "http://m.media-amazon.com/a.jpg", "https://m.media-amazon.com.example.org/a.jpg" })
+            Assert.Empty(film.SelectImage(Data(Row("tt2224026", "Home", 2015, image: url))));
+    }
+}

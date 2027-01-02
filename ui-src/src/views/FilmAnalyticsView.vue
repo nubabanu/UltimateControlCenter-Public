@@ -760,7 +760,7 @@ const leaderboard = computed(() => {
           <tbody>
             <tr v-for="(r, idx) in leaderboard" :key="r.f.id" style="cursor:pointer;" @click="openFilmById(r.f.id)">
               <td>{{ idx + 1 }}</td>
-              <td><strong>{{ r.f.title }}</strong></td>
+              <td><strong data-no-i18n>{{ r.f.title }}</strong></td>
               <td>{{ r.f.year || '–' }}</td>
               <td style="color:var(--text-muted);font-size:11.5px;">{{ (r.f.directors || []).slice(0, 1).join('') || '–' }}</td>
               <td style="color:var(--gold);font-weight:700;">{{ r.f.imdbRating || '–' }}</td>

@@ -330,6 +330,49 @@ test('Active downloads immediately appear in Games, Movies, TV Series & Music Li
   }
 });
 
+test('Film discovery preserves catalog titles across languages and recovers missing artwork', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({
+    onboarding: { wizardCompletedV9: true }, app: { uiMode: 'cockpit', uiLang: 'en' }
+  })));
+  const items = [
+    { title: 'Home', year: 2015, imdbId: 'tt2224026', posterUrl: '', rating: 0 },
+    { title: 'Music', year: 2021, imdbId: '', posterUrl: '/missing-cover', rating: 6.1 }
+  ];
+  await page.route('**/api/discover/films?*', route => route.fulfill({ json: { ok: true, items, totalCount: items.length } }));
+  await page.route('**/missing-cover', route => route.abort());
+  await page.route('**/api/discover/film-poster', route => {
+    const { imdbId } = route.request().postDataJSON();
+    return route.fulfill({ json: { posterUrl: imdbId === items[0].imdbId ? '/home-poster' : '' } });
+  });
+  await page.route('**/home-poster', route => route.fulfill({
+    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="48"><rect width="32" height="48"/></svg>'
+  }));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn', { hasText: 'Movies' }).first().click();
+  await page.locator('main.main-content button', { hasText: 'Discover & Acquire' }).first().click();
+  const grid = page.locator('.discover-poster-grid');
+  const home = grid.locator('.poster-card').filter({ hasText: '2015' }).first();
+  const music = grid.locator('.poster-card').filter({ hasText: '2021' }).first();
+  await expect(home.locator('.poster-title')).toHaveText('Home (2015)');
+  const language = page.locator('.topbar-actions button.btn-teal', { hasText: /^\s*(EN|TR|DE)\s*$/ }).first();
+  for (const lang of ['TR', 'DE']) {
+    await language.click();
+    await expect(language).toHaveText(lang);
+    await expect(home.locator('.poster-title')).toHaveText('Home (2015)');
+    await expect(music.locator('.poster-title')).toHaveText('Music (2021)');
+  }
+  await expect(home.locator('img.poster-img')).toHaveJSProperty('naturalWidth', 32);
+  await expect(home.locator('.score-imdb')).toHaveCount(0);
+  await expect(music.locator('.film-poster-placeholder')).toBeVisible();
+  await expect(music.locator('img.poster-img')).toHaveCount(0);
+  await home.click({ button: 'right' });
+  await expect(page.locator('.card-ctx-title')).toHaveText('Home');
+  await page.keyboard.press('Escape');
+  await home.locator('.poster-wrap').click();
+  await expect(page.locator('.modal-box h3').filter({ hasText: '2015' })).toContainText('Home (2015)');
+  await expect(page.locator('.modal-box img[alt="Home"]')).toHaveJSProperty('naturalWidth', 32);
+});
+
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('ucc_view_prefs_v1', JSON.stringify({

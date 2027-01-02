@@ -1721,11 +1721,8 @@ public sealed partial class TasteDiscoveryAndSpaceService
                             long bytes = long.TryParse(item.Element("size")?.Value ?? item.Element("enclosure")?.Attribute("length")?.Value, out long sz) ? sz : 0;
                             string sizeStr = bytes >= 1073741824L ? $"{bytes / 1073741824.0:F2} GB" : $"{Math.Max(1, bytes / 1048576.0):F0} MB";
                             string imdb = item.Descendants().FirstOrDefault(e => e.Name.LocalName == "attr" && (string?)e.Attribute("name") == "imdb")?.Attribute("value")?.Value ?? "";
-                            if (!string.IsNullOrEmpty(imdb) && !imdb.StartsWith("tt", StringComparison.OrdinalIgnoreCase)) imdb = "tt" + imdb;
-                            var ym = FourDigitYearRx().Match(nm);
-                            int yr = ym.Success && int.TryParse(ym.Groups[1].Value, out int py) ? py : 0;
-                            string cleanTitle = ym.Success ? nm[..ym.Index].Replace('.', ' ').Replace('_', ' ').Trim(' ', '-', '(', '[') : nm;
-                            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = nm;
+                            imdb = DiscoverFilmPoster.NormalizeImdbId(imdb);
+                            var (cleanTitle, yr) = FallbackFilmTitle(nm);
                             string qual = Uhd4kQualityRx().IsMatch(nm) ? "2160p" : (Fhd1080pQualityRx().IsMatch(nm) ? "1080p" : "720p");
                             string mag = DownloadsTrackerService.BoostMagnetTrackers(rawMag, extraTrackers);
                             string key = $"{cleanTitle.ToLowerInvariant()}|{yr}";
@@ -1767,11 +1764,8 @@ public sealed partial class TasteDiscoveryAndSpaceService
                             if (seeds <= 0) continue;
                             long bytes = long.TryParse(row["size"]?.ToString(), out long sz) ? sz : 0;
                             string sizeStr = bytes >= 1073741824L ? $"{bytes / 1073741824.0:F2} GB" : $"{Math.Max(1, bytes / 1048576.0):F0} MB";
-                            string imdb = row["imdb"]?.GetValue<string>() ?? "";
-                            var ym = FourDigitYearRx().Match(nm);
-                            int yr = ym.Success && int.TryParse(ym.Groups[1].Value, out int py) ? py : 0;
-                            string cleanTitle = ym.Success ? nm[..ym.Index].Replace('.', ' ').Replace('_', ' ').Trim(' ', '-', '(', '[') : nm;
-                            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = nm;
+                            string imdb = DiscoverFilmPoster.NormalizeImdbId(row["imdb"]?.ToString());
+                            var (cleanTitle, yr) = FallbackFilmTitle(nm);
                             string qual = Uhd4kQualityRx().IsMatch(nm) ? "2160p" : (Fhd1080pQualityRx().IsMatch(nm) ? "1080p" : "720p");
                             string rawMag = $"magnet:?xt=urn:btih:{ih}&dn={Uri.EscapeDataString(nm)}";
                             string mag = DownloadsTrackerService.BoostMagnetTrackers(rawMag, extraTrackers);
@@ -2867,6 +2861,21 @@ public sealed partial class TasteDiscoveryAndSpaceService
 
     [GeneratedRegex(@"^tt\d{6,10}$", RegexOptions.IgnoreCase)]
     private static partial Regex ImdbIdStrictRx();
+
+    internal static (string Title, int Year) FallbackFilmTitle(string name)
+    {
+        string text = name.Replace('.', ' ').Replace('_', ' ').Trim();
+        // The title can itself contain a year, as in "Blade Runner 2049 (2017)".
+        var matches = FourDigitYearRx().Matches(text);
+        if (matches.Count > 0)
+        {
+            var match = matches[^1];
+            string title = text[..match.Index].Trim(' ', '-', '(', '[');
+            if (title.Length > 0 && int.TryParse(match.Value, out int year))
+                return (title, year);
+        }
+        return (name, 0);
+    }
 
     [GeneratedRegex(@"\b(19\d{2}|20\d{2})\b")]
     private static partial Regex FourDigitYearRx();

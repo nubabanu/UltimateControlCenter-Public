@@ -6,6 +6,8 @@ UCC brings game libraries, media playback, display switching and audio controls 
 
 ## New in v11.0.4
 
+Film discovery keeps movie names in their original catalog language. If a cover is missing, UCC checks IMDb for matching artwork and shows a title card when it cannot identify a single film.
+
 Resetting a performance score keeps your A/B recordings available in Benchmark lab. The next score uses only new runs. HUD edits also keep their settings when an older status request finishes late. See the [v11.0.4 release notes](releases/v11.0.4.md).
 
 ## New in v11.0.3

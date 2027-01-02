@@ -735,7 +735,7 @@ function onFilmAdvisoriesUpdated(patch) {
   <div v-if="film" class="modal-backdrop" @click.self="store.filmDossierId = null; probeData = null">
     <div class="modal-box wide" style="max-width:980px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-        <h2 style="font-size:17px;font-weight:800;">{{ film.title }} {{ film.year ? `(${film.year})` : '' }} — Official IMDb, Cast, Scores &amp; Subtitles</h2>
+        <h2 style="font-size:17px;font-weight:800;"><span data-no-i18n>{{ film.title }} {{ film.year ? `(${film.year})` : '' }}</span> — Official IMDb, Cast, Scores &amp; Subtitles</h2>
         <button class="btn btn-sm btn-rose" @click="store.filmDossierId = null; probeData = null" title="Close"><BreezeIcon name="x" :size="14" /></button>
       </div>
 
@@ -1144,7 +1144,7 @@ function onFilmAdvisoriesUpdated(patch) {
       <!-- Safe Windows Recycle Bin Confirmation Panel -->
       <div v-if="deleteOpen" class="card" style="margin-top:10px;border-color:rgba(218,68,83,0.7);background:var(--rose-dim);">
         <div style="font-size:13px;font-weight:800;color:var(--text-rose);margin-bottom:6px;">
-          Move '{{ film.title }}' to Windows Recycle Bin (100% Recoverable — ~{{ film.sizeGb || '?' }} GB)
+          Move '<span data-no-i18n>{{ film.title }}</span>' to Windows Recycle Bin (100% Recoverable — ~{{ film.sizeGb || '?' }} GB)
         </div>
         <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;word-break:break-all;">
           <strong>Target:</strong> {{ (deleteMode === 'folder' && film.hasDedicatedFolder !== false) ? film.folderPath : film.filePath }}
