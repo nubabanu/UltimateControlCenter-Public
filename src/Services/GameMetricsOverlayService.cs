@@ -182,6 +182,10 @@ public sealed class GamePerfRecord
     public double ArchivedBaselineLow1Fps { get; set; }
     public string ArchivedAt { get; set; } = "";
     public List<GamePerfSession> ArchivedBaselineSessions { get; set; } = new();
+
+    // Benchmark review spans score resets. Only active sessions count toward the new score.
+    internal IEnumerable<GamePerfSession> BenchmarkSessions(string gameKey) =>
+        ArchivedBaselineSessions.Concat(Sessions).Where(s => s.GameKey == gameKey && s.Frames > 0);
 }
 
 public sealed class OverlayLiveSnapshot
@@ -411,7 +415,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         lock(_lock)
         {
             if(!_stats.TryGetValue(Path.GetFileName(file),out var record))return null;
-            var runs=record.Sessions.Where(x=>x.GameKey==key && x.Frames>0).ToArray();
+            var runs=record.BenchmarkSessions(key).ToArray();
             if(runs.Length==0)return null;
             return GameRunReport.Describe(runs[^1],runs.Length>1?runs[^2]:null,_cfg.HotspotWarningC);
         }
@@ -953,21 +957,9 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             prevLow1 = rec.Low1Fps;
             gameName = rec.GameName;
 
-            rec.ArchivedBaselineScore = prevScore;
-            rec.ArchivedBaselineAvgFps = prevAvg;
-            rec.ArchivedBaselineLow1Fps = prevLow1;
-            rec.ArchivedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
-            rec.ArchivedBaselineSessions = rec.Sessions.TakeLast(10).ToList();
-
-            rec.Sessions.Clear();
-            rec.TotalSessions = 0;
-            rec.TotalPlaySec = 0;
-            rec.AvgFps = rec.Low1Fps = rec.Low01Fps = rec.MinFps = rec.MaxFps = 0;
-            rec.AvgFrameMs = rec.P99Ms = rec.StuttersPerMin = 0;
-            rec.WheaTotal = 0;
-            rec.Bottleneck = "Post-Fix Ready";
+            if (!TryArchiveBaseline(_stats, clean, prevScore, WriteStatsLocked))
+                return new { ok = false, message = "Could not save the baseline. The original score and recordings are unchanged. Check storage and retry." };
         }
-        SaveStats();
         _runner.Log("Overlay", $"Archived pre-fix baseline for {gameName} ({prevScore}/100 • {prevAvg} AVG / {prevLow1} 1% Low).");
         return new
         {
@@ -977,6 +969,39 @@ public sealed partial class GameMetricsOverlayService : IDisposable
             message = $"Archived {gameName}'s pre-fix baseline ({prevScore}/100 • {F1(prevAvg)} AVG / {F1(prevLow1)} 1% Low). Your next session will score cleanly and show the Before → After gain!"
         };
     }
+
+    // Called with _lock held. Never discard an A/B recording to make room for a recent run.
+    internal static bool TryArchiveBaseline(Dictionary<string, GamePerfRecord> records, string key, int score, Action persist)
+    {
+        var current = records[key];
+        int recent = current.Sessions.Count - 10;
+        var retained = current.ArchivedBaselineSessions.Where(IsComparisonRun)
+            .Concat(current.Sessions.Where((s, i) => i >= recent || IsComparisonRun(s))).ToList();
+        records[key] = new GamePerfRecord
+        {
+            ExeName = current.ExeName, GameName = current.GameName, Api = current.Api, LastPlayed = current.LastPlayed,
+            ArchivedBaselineScore = score, ArchivedBaselineAvgFps = current.AvgFps, ArchivedBaselineLow1Fps = current.Low1Fps,
+            ArchivedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
+            ArchivedBaselineSessions = retained, Bottleneck = "Post-Fix Ready"
+        };
+        bool saved = false;
+        try
+        {
+            persist();
+            saved = true;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (!saved) records[key] = current;
+        }
+    }
+
+    private static bool IsComparisonRun(GamePerfSession run) => run.ReviewLabel is "A" or "B";
 
     public object ClearGameStats(string? exeName = null)
     {
@@ -1318,7 +1343,7 @@ public sealed partial class GameMetricsOverlayService : IDisposable
         // With 25 or more pinned runs only one unconfirmed recording is retained.
         while (rec.Sessions.Count > 25)
         {
-            int oldest=rec.Sessions.FindIndex(x=>x.ReviewLabel is not ("A" or "B"));
+            int oldest=rec.Sessions.FindIndex(x=>!IsComparisonRun(x));
             if(oldest<0 || oldest==rec.Sessions.Count-1)break;
             rec.Sessions.RemoveAt(oldest);
         }

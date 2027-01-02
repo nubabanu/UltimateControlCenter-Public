@@ -4,6 +4,10 @@
 
 UCC brings game libraries, media playback, display switching and audio controls into one Windows desktop app. Set up a desk or couch profile, choose the right display and audio output, and open a game or film. The interface supports English, German and Turkish.
 
+## New in v11.0.4
+
+Resetting a performance score keeps your A/B recordings available in Benchmark lab. The next score uses only new runs. HUD edits also keep their settings when an older status request finishes late. See the [v11.0.4 release notes](releases/v11.0.4.md).
+
 ## New in v11.0.3
 
 The performance overview stays available while UCC saves a snapshot on a busy drive. A newer refresh or a change to the RAM comparison target cancels publication of an older snapshot. See the [v11.0.3 release notes](releases/v11.0.3.md).

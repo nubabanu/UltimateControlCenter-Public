@@ -213,6 +213,77 @@ public sealed class GameLearningTests
     }
 
     [Fact]
+    public void ScoreResetsKeepLabeledRunsReviewableWithoutCountingThemInTheNewScore()
+    {
+        const string exe = "example.exe";
+        var original = new GamePerfRecord { ExeName = exe };
+        var records = new Dictionary<string, GamePerfRecord> { [exe] = original };
+        var pins = Enumerable.Range(0, 25).Select(n => Run(n % 2 == 0 ? "A" : "B")).ToArray();
+        foreach (var run in pins) GameMetricsOverlayService.MergeSession(original, run);
+        var latest = Run();
+        GameMetricsOverlayService.MergeSession(original, latest);
+        string json = "";
+        void Save() => json = JsonSerializer.Serialize(records[exe]);
+        Assert.True(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 82, Save));
+        var archived = JsonSerializer.Deserialize<GamePerfRecord>(json)!;
+        records[exe] = archived;
+        Assert.Equal(82, archived.ArchivedBaselineScore);
+        Assert.Equal(100, archived.ArchivedBaselineAvgFps);
+        Assert.Equal(0, archived.TotalSessions);
+        Assert.Empty(archived.Sessions);
+        Assert.Equal(pins.Append(latest).Select(s => s.SessionId), archived.BenchmarkSessions("game").Select(s => s.SessionId));
+
+        var next = Run("B", true);
+        GameMetricsOverlayService.MergeSession(archived, next);
+        Assert.Single(archived.Sessions);
+        Assert.Equal(1, archived.TotalSessions);
+        Assert.Equal(next.AvgFps, archived.AvgFps);
+        Assert.Same(next, archived.BenchmarkSessions("game").Last());
+        Assert.Null(GameMetricsOverlayService.SetReviewLabel(archived.BenchmarkSessions("game"), "game",
+            pins[0].SessionId, "clear", 98, Save));
+        Assert.True(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 90, Save));
+        var reloaded = JsonSerializer.Deserialize<GamePerfRecord>(json)!;
+        Assert.Equal(pins.Skip(1).Append(next).Select(s => s.SessionId), reloaded.BenchmarkSessions("game").Select(s => s.SessionId));
+    }
+
+    [Fact]
+    public void ArchiveKeepsRecentHistoryOnceAndRestoresTheWholeRecordOnSaveFailure()
+    {
+        const string exe = "example.exe";
+        var before = new GamePerfRecord { ExeName = exe };
+        var records = new Dictionary<string, GamePerfRecord> { [exe] = before };
+        var runs = Enumerable.Range(0, 14).Select(i => Run(i is 0 or 13 ? "A" : "")).ToArray();
+        foreach (var run in runs) GameMetricsOverlayService.MergeSession(before, run);
+        Assert.False(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 83, () => throw new IOException("Full disk")));
+        Assert.Same(before, records[exe]);
+        Assert.Equal(runs, before.Sessions);
+        Assert.Equal(runs.Length, before.TotalSessions);
+        Assert.Null(before.ArchivedBaselineScore);
+        Assert.True(GameMetricsOverlayService.TryArchiveBaseline(records, exe, 83, () => { }));
+        Assert.Equal(runs.TakeLast(10).Prepend(runs[0]), records[exe].BenchmarkSessions("game"));
+    }
+
+    [Fact]
+    public void ArchivedDisplayEvidenceStaysScopedToTheInstallationAndYieldsToNewerRuns()
+    {
+        var record = new GamePerfRecord { ArchivedBaselineSessions = [Run("A"), Run("B", true), Run("A"), Run("B", true)] };
+        foreach (var run in record.ArchivedBaselineSessions) run.OutputKey = "tv";
+        var other = Run();
+        other.GameKey = "another-installation";
+        GameMetricsOverlayService.MergeSession(record, other);
+        string Review()
+        {
+            var history = record.BenchmarkSessions("game").Reverse().ToArray();
+            var (key, source) = GameLearning.DisplayFor("game", null, history.First(), 10000);
+            return JsonSerializer.SerializeToElement(GameLearning.Build(history, "installation", "machine", key, 98, source))
+                .GetProperty("status").GetString()!;
+        }
+        Assert.Equal("suggestion", Review());
+        GameMetricsOverlayService.MergeSession(record, Run());
+        Assert.Equal("incompatible", Review());
+    }
+
+    [Fact]
     public void SecondaryDisplayUsesGameOutputDuringPlaybackAndAfterExit()
     {
         var primary=new AvScreen("Monitor",144,500,true,1920,1080,true,"desk","screen","DISPLAY1");
