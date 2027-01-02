@@ -26,6 +26,7 @@ function lazyLoopbackComponent(loader) {
 const AutoTuneModal = lazyLoopbackComponent(() => import('./components/AutoTuneModal.vue'));
 const OmniboxModal = lazyLoopbackComponent(() => import('./components/OmniboxModal.vue'));
 const GameStudioModal = lazyLoopbackComponent(() => import('./components/GameStudioModal.vue'));
+const dossier = ref(null);
 const FilmDossierModal = lazyLoopbackComponent(() => import('./components/FilmDossierModal.vue'));
 const CollectionPickerModal = lazyLoopbackComponent(() => import('./components/CollectionPickerModal.vue'));
 const PlayniteManagerModal = lazyLoopbackComponent(() => import('./components/PlayniteManagerModal.vue'));
@@ -209,7 +210,7 @@ function onKeyDown(e) {
     else if (store.autoTuneModal.open) store.autoTuneModal.open = false;
     else if (store.omniboxOpen) store.omniboxOpen = false;
     else if (store.gameStudioId) store.gameStudioId = null;
-    else if (store.filmDossierId) store.filmDossierId = null;
+    else if (store.filmDossierId) dossier.value?.requestClose();
   }
 }
 
@@ -286,7 +287,7 @@ onUnmounted(() => {
     <AutoTuneModal v-if="store.autoTuneModal?.open" />
     <OmniboxModal v-if="store.omniboxOpen" />
     <GameStudioModal v-if="store.gameStudioId" />
-    <FilmDossierModal v-if="store.filmDossierId" />
+    <FilmDossierModal v-if="store.filmDossierId" :key="store.filmDossierId" ref="dossier" />
     <CollectionPickerModal v-if="store.collectionModal?.open" />
     <PlayniteManagerModal v-if="store.playniteModal?.open" />
     <HydraManagerModal v-if="store.hydraModal?.open" />

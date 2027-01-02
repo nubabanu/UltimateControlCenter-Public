@@ -85,7 +85,7 @@ export function closeTopModal() {
   if (store.updatesModal?.open) { store.updatesModal.open = false; return true; }
   if (store.steamParityModal?.open) { store.steamParityModal.open = false; return true; }
   if (store.gameStudioId) { store.gameStudioId = null; return true; }
-  if (store.filmDossierId) { store.filmDossierId = null; return true; }
+  if (store.filmDossierId) { document.querySelector('[data-film-close]')?.click(); return true; }
   if (store.openTvSeriesId) { store.openTvSeriesId = null; return true; }
   if (jukebox.queueModalOpen) { jukebox.queueModalOpen = false; return true; }
   if (store.tvMode) { store.tvMode = false; return true; }

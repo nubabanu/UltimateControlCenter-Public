@@ -15,6 +15,15 @@ public sealed record LibraryPlayRequest(string Kind, string Id, string? EpisodeC
 
 public static class LibraryAndModsEndpoints
 {
+    internal static bool OptionalIndex(JsonElement body,string name,out int? result, bool signed=false)
+    {
+        result=null;
+        if(!body.TryGetProperty(name,out var prop) || prop.ValueKind==JsonValueKind.Null)return true;
+        if(prop.ValueKind!=JsonValueKind.Number || !prop.TryGetInt32(out int value) || (!signed && value<0))return false;
+        result=value;
+        return true;
+    }
+
     public static void MapLibraryAndModsEndpoints(this IEndpointRouteBuilder app)
     {
         // Play resolves the current catalog entry by ID. An install, a persistent
@@ -354,7 +363,8 @@ public static class LibraryAndModsEndpoints
             int subDelayMs = body.TryGetProperty("subDelayMs", out var sdm) && sdm.ValueKind == JsonValueKind.Number ? sdm.GetInt32() : 0;
             int audioDelayMs = body.TryGetProperty("audioDelayMs", out var adm) && adm.ValueKind == JsonValueKind.Number ? adm.GetInt32() : 0;
             return Results.Json(await cinemaSys.PlayFilmAsync(path, prof, player, resumeAt, startFromZero, audioLang, subLang, true, dualSubLang, subDelayMs, audioDelayMs,
-                confirmWindowsMix: body.TryGetProperty("confirmWindowsMix",out var confirmation) && confirmation.ValueKind==JsonValueKind.True));
+                confirmWindowsMix: body.TryGetProperty("confirmWindowsMix",out var confirmation) && confirmation.ValueKind==JsonValueKind.True,
+                selectedDubPath:body.TryGetProperty("dubPath",out var chosenDub) ? chosenDub.GetString() : null));
         });
 
         app.MapPost("/api/cinema/open-folder", (JsonElement body, ProcessRunner runner) =>
@@ -391,6 +401,9 @@ public static class LibraryAndModsEndpoints
             return Results.Json(cinemaSys.GetFilmSubAndDubState(path));
         });
 
+        app.MapPost("/api/cinema/restore-subtitle", (JsonElement body,CinemaAndSystemService cinemaSys) =>
+            Results.Json(cinemaSys.RestoreSubtitle(body.GetProperty("path").GetString()??"",body.GetProperty("subPath").GetString()??"")));
+
         app.MapPost("/api/cinema/import-subtitle", async (HttpContext ctx, CinemaAndSystemService cinemaSys) =>
         {
             var maxBody = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
@@ -403,7 +416,14 @@ public static class LibraryAndModsEndpoints
                 string? qFile = ctx.Request.Query["fileName"].FirstOrDefault();
                 using var ms = new MemoryStream();
                 await ctx.Request.Body.CopyToAsync(ms);
-                return Results.Json(await cinemaSys.ImportFilmSubtitleAsync(qPath, qLang, qFile, ms.ToArray()));
+                int? selection=null;
+                if(ctx.Request.Query.TryGetValue("entry",out var raw))
+                {
+                    if(!int.TryParse(raw,out int index) || index<0)return Results.BadRequest(new {ok=false,message="Invalid subtitle index."});
+                    selection=index;
+                }
+                return Results.Json(await cinemaSys.ImportFilmSubtitleAsync(qPath,qLang,qFile,ms.ToArray(),
+                    entryIndex:selection,replace:ctx.Request.Query["replace"]=="true"));
             }
 
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
@@ -426,7 +446,9 @@ public static class LibraryAndModsEndpoints
             {
                 rawBytes = Encoding.UTF8.GetBytes(txtEl.GetString() ?? "");
             }
-            return Results.Json(await cinemaSys.ImportFilmSubtitleAsync(path, lang, fileName, rawBytes, sourcePath));
+            if(!OptionalIndex(body,"entry",out var entry))return Results.BadRequest(new {ok=false,message="Invalid subtitle index."});
+            return Results.Json(await cinemaSys.ImportFilmSubtitleAsync(path, lang, fileName, rawBytes, sourcePath,
+                entry,body.TryGetProperty("replace",out var replaceEl)&&replaceEl.ValueKind==JsonValueKind.True));
         });
 
         app.MapPost("/api/cinema/import-dub-audio", async (HttpContext ctx, CinemaAndSystemService cinemaSys) =>
@@ -439,7 +461,13 @@ public static class LibraryAndModsEndpoints
             {
                 string? qLang = ctx.Request.Query["lang"].FirstOrDefault();
                 string? qFile = ctx.Request.Query["fileName"].FirstOrDefault();
-                return Results.Json(await cinemaSys.ImportFilmDubAudioAsync(qPath, qLang, qFile, ctx.Request.Body, null));
+                int? selected=null;
+                if(ctx.Request.Query.TryGetValue("audioIndex",out var raw))
+                {
+                    if(!int.TryParse(raw,out int index) || index<0)return Results.BadRequest(new {ok=false,message="Invalid audio index."});
+                    selected=index;
+                }
+                return Results.Json(await cinemaSys.ImportFilmDubAudioAsync(qPath,qLang,qFile,ctx.Request.Body,null,selected));
             }
 
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
@@ -450,7 +478,8 @@ public static class LibraryAndModsEndpoints
             string? lang = body.TryGetProperty("lang", out var lEl) ? lEl.GetString() : null;
             string? sourcePath = body.TryGetProperty("sourcePath", out var spEl) ? spEl.GetString() : null;
             string? fileName = body.TryGetProperty("fileName", out var fnEl) ? fnEl.GetString() : Path.GetFileName(sourcePath ?? "");
-            return Results.Json(await cinemaSys.ImportFilmDubAudioAsync(path, lang, fileName, null, sourcePath));
+            if(!OptionalIndex(body,"audioIndex",out var audioIndex))return Results.BadRequest(new {ok=false,message="Invalid audio index."});
+            return Results.Json(await cinemaSys.ImportFilmDubAudioAsync(path,lang,fileName,null,sourcePath,audioIndex));
         });
 
         app.MapPost("/api/cinema/mux-dub-audio", async (JsonElement body, CinemaAndSystemService cinemaSys) =>
@@ -460,7 +489,7 @@ public static class LibraryAndModsEndpoints
                        ?? "";
             string? dubPath = body.TryGetProperty("dubPath", out var dpEl) ? dpEl.GetString() : null;
             string? lang = body.TryGetProperty("lang", out var lEl) ? lEl.GetString() : null;
-            return Results.Json(await cinemaSys.MuxFilmDubAudioToMkvAsync(path, dubPath, lang));
+            return Results.Json(await cinemaSys.MuxFilmDubAudioToMkvAsync(path, dubPath, lang, body.TryGetProperty("confirmed",out var yes) && yes.ValueKind==JsonValueKind.True));
         });
 
         app.MapPost("/api/cinema/remove-dub-audio", (JsonElement body, CinemaAndSystemService cinemaSys) =>
@@ -523,12 +552,13 @@ public static class LibraryAndModsEndpoints
             return Results.Json(await cinemaSys.HealLibrarySubtitlesAsync(srtPath, videoPath, lang, healAll, domain, maxHeal));
         });
 
-        app.MapPost("/api/cinema/review", (JsonElement body, CinemaAndSystemService cinemaSys) =>
+        app.MapPost("/api/cinema/review", async (JsonElement body, CinemaAndSystemService cinemaSys) =>
         {
             string id = body.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
             bool? isWatched = body.TryGetProperty("isWatched", out var wEl) && wEl.ValueKind is JsonValueKind.True or JsonValueKind.False ? wEl.GetBoolean() : null;
-            int? wifeScore = body.TryGetProperty("wifeScore", out var wfEl) && wfEl.ValueKind == JsonValueKind.Number ? wfEl.GetInt32() : null;
-            int? husbandScore = body.TryGetProperty("husbandScore", out var hbEl) && hbEl.ValueKind == JsonValueKind.Number ? hbEl.GetInt32() : null;
+            if (!CinemaAndSystemService.ReadFilmRating(body, "wifeScore", out int? wifeScore) ||
+                !CinemaAndSystemService.ReadFilmRating(body, "husbandScore", out int? husbandScore))
+                return Results.Json(new { ok = false, message = "Use whole ratings from 1 to 10 or clear the rating." });
             string? notes = body.TryGetProperty("notes", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() : null;
             string? watchStatus = body.TryGetProperty("watchStatus", out var wsEl) && wsEl.ValueKind == JsonValueKind.String ? wsEl.GetString() : null;
             string? resumeAt = body.TryGetProperty("resumeAt", out var raEl) && raEl.ValueKind == JsonValueKind.String ? raEl.GetString() : null;
@@ -536,6 +566,8 @@ public static class LibraryAndModsEndpoints
             string? subLang = body.TryGetProperty("preferredSubLang", out var pslEl) && pslEl.ValueKind == JsonValueKind.String ? pslEl.GetString() : null;
             string? dualSubLang = body.TryGetProperty("preferredDualSubLang", out var pdslEl) && pdslEl.ValueKind == JsonValueKind.String ? pdslEl.GetString()
                 : (body.TryGetProperty("secondarySubLang", out var sslEl) && sslEl.ValueKind == JsonValueKind.String ? sslEl.GetString() : null);
+            if (!await cinemaSys.PositionFitsFilmAsync(id, watchStatus, resumeAt))
+                return Results.Json(new { ok = false, message = "Choose a position within the film in HH:MM:SS format. Check that the film and duration are available." });
             return Results.Json(cinemaSys.SaveFilmReview(id, isWatched, wifeScore, husbandScore, notes, watchStatus, resumeAt, audioLang, subLang, dualSubLang));
         });
 
@@ -613,7 +645,7 @@ public static class LibraryAndModsEndpoints
             string path = body.TryGetProperty("path", out var pEl) ? (pEl.GetString() ?? "") : "";
             string mode = body.TryGetProperty("mode", out var mEl) ? (mEl.GetString() ?? "fileOnly") : "fileOnly";
             string? filePath = body.TryGetProperty("filePath", out var fpEl) ? fpEl.GetString() : null;
-            return Results.Json(cinemaSys.DeleteFilmSafely(id, path, mode, filePath));
+            return Results.Json(cinemaSys.DeleteFilmSafely(id, path, mode, filePath, body.TryGetProperty("stamp",out var stamp) ? stamp.GetString() : null));
         });
 
         app.MapPost("/api/cinema/move-to-library", (JsonElement body, CinemaAndSystemService cinemaSys) =>

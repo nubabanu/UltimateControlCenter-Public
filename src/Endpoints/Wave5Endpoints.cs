@@ -98,7 +98,8 @@ public static class Wave5Endpoints
         {
             string path = body.TryGetProperty("path", out var p) ? (p.GetString() ?? "") : "";
             string? lang = body.TryGetProperty("lang", out var l) ? l.GetString() : "auto";
-            int? audIdx = body.TryGetProperty("audioStreamIndex", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetInt32() : null;
+            if(!LibraryAndModsEndpoints.OptionalIndex(body,"audioStreamIndex",out var audIdx))
+                return Results.BadRequest(new {ok=false,message="Invalid source audio index."});
             return Results.Json(await wave5.RunTurboSubtitleGenerationAsync(path, lang, audIdx, ct));
         });
 

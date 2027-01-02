@@ -9,7 +9,7 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
     private sealed record SubtitleReview(string Video, string Path, string Stamp, int? Requested,
         int Offset, double Scale, string Result, DateTime Until);
 
-    private static readonly Lock SubtitleGate = new();
+    private static readonly Lock SubtitleGate = CinemaAndSystemService.SubtitleWriteGate;
     private static readonly Dictionary<string, SubtitleReview> SubtitleReviews = [];
 
     internal static bool ExactSubtitleStem(string video, string sub)
@@ -137,8 +137,21 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
         }
     }
 
+    // Each pair is [cue seconds, dialogue seconds]. A held-out middle pair
+    // guards against different edits, which a linear stretch cannot correct.
+    internal static (double Scale,int Offset)? DialogueFit(double[][] pairs,double start,double end)
+    {
+        if(pairs.Length!=3 || pairs.Any(p=>p is not {Length:2} || p.Any(v=>!double.IsFinite(v)||v<0||v>86400)))return null;
+        var a=pairs[0];var b=pairs[1];var c=pairs[2];
+        if(end<=start || a[0]<start-1 || c[0]>end+1 || c[0]-a[0]<Math.Max(5,(end-start)*0.60)
+            || b[0]-a[0]<(end-start)*0.15 || c[0]-b[0]<(end-start)*0.15)return null;
+        double scale=(c[1]-a[1])/(c[0]-a[0]), offset=a[1]-scale*a[0];
+        if(scale is <0.9 or >1.1 || Math.Abs(offset)>120 || Math.Abs(scale*b[0]+offset-b[1])>0.35)return null;
+        return (scale,(int)Math.Round(offset*1000));
+    }
+
     public async Task<object> AutoAlignSubtitleAsync(string videoPathOrFolder,string? subPath=null,int? manualShiftMs=null,
-        bool dryRun=true,CancellationToken ct=default,string? reviewId=null)
+        bool dryRun=true,CancellationToken ct=default,string? reviewId=null,int? referenceIndex=null,double[][]? anchors=null)
     {
         string video=ResolveVideoFile(videoPathOrFolder);
         if (string.IsNullOrWhiteSpace(video) || !File.Exists(video)) return new {ok=false,message="Select the video to align."};
@@ -159,16 +172,25 @@ public sealed partial class Wave4SemanticMediaAndHardwareService
         int offset=manualShiftMs??0;
         double scale=1;
         string method="Manual offset";
-        if (manualShiftMs is null)
+        if (anchors!=null)
+        {
+            if(manualShiftMs!=null || DialogueFit(anchors,cues[0].StartMs/1000d,cues[^1].EndMs/1000d) is not {} correction)
+                return new {ok=false,message="Use three widely spaced dialogue checks. Inconsistent timing may mean a different edit. No changes made."};
+            (scale,offset)=correction;
+            method="Three dialogue checks. Check scenes between the markers before saving.";
+        }
+        else if (manualShiftMs is null)
         {
             if (_cinema==null) return new {ok=false,message="The cinema service is unavailable."};
             var media=await _cinema.ProbeAvAsync(video);
-            var track=CinemaAndSystemService.TimingReference(media.Subs);
+            var track=referenceIndex.HasValue?media.Subs.FirstOrDefault(t=>!t.Partial && t.Index==referenceIndex):
+                CinemaAndSystemService.TimingReference(media.Subs,CinemaAndSystemService.SidecarLanguage(video,path));
             if (track==null) return new {ok=false,message="No full embedded timing reference. Use a manual offset after checking dialogue."};
+            method=$"{track.Language} {track.Codec} #{track.Index}";
             var marks=await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(
                 _runner,video,track.Index,track.Codec=="hdmv_pgs_subtitle");
             fit=CinemaTiming.MeasureWithCoverage(cues.Select(c=>c.StartMs),marks,media.DurationSeconds);
-            if (!fit.Reliable) return new {ok=fit.Reason=="already-aligned",hasChange=false,dryRun,fit,subPath=path,
+            if (!fit.Reliable) return new {ok=fit.Reason=="already-aligned",hasChange=false,dryRun,fit,subPath=path,method,
                 message=fit.Reason=="already-aligned"?"Already aligned on the tested cues. No change needed.":
                 $"Timing could not be verified ({fit.Reason}). Keep the existing timing or preview a manual offset."};
             offset=fit.DelayMs;

@@ -389,7 +389,7 @@ test('One playable film card replaces the matching saved entry and subtitle tool
     files: fetched ? [{ filePath: 'C:/Fixture/title.de.srt', fileName: 'title.de.srt' }] : [] } }));
   await page.route('**/api/cinema/subpatch', r => {
     fetched = true;
-    return r.fulfill({ json: { ok: true, synced: false, externalSubLangs: ['DE'], message: 'Timing is unverified' } });
+    return r.fulfill({ json: { ok: true, synced: false, externalSubLangs: ['DE'], message: 'Timing is unverified', source:'Fixture provider', savedPath:'C:/Fixture/title.de.srt' } });
   });
   await page.route('**/api/discover/film-poster', r => r.fulfill({ json: { posterUrl: '' } }));
   await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
@@ -400,10 +400,118 @@ test('One playable film card replaces the matching saved entry and subtitle tool
   await grid.locator('.poster-wrap').click();
   await expect(page.getByRole('button', { name: 'IMDb', exact: true })).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Fetch .SRT', exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Auto-Fetch .SRT Online' }).click();
-  await expect(page.getByText('Sync .SRT:', { exact: true })).toBeVisible();
+  const panel=page.getByRole('dialog',{name:/A B C D/});
+  const saves=[], launches=[], removals=[];
+  await page.route('**/api/cinema/review',r=>{
+    const change=r.request().postDataJSON();
+    saves.push(change);
+    return r.fulfill({ json:{ ok:true, ...change } });
+  });
+  await page.route('**/api/cinema/play',r=>{
+    launches.push(r.request().postDataJSON());
+    return r.fulfill({json:{ok:false,message:'Fixture launch rejected'}});
+  });
+  await page.route('**/api/cinema/delete',r=>{
+    const data=r.request().postDataJSON();
+    removals.push(data);
+    return r.fulfill({json:data.stamp?{ok:false,message:'Files changed'}:
+      {ok:true,preview:true,files:[film.filePath,'C:/Fixture/title.en.srt'],stamp:'fixture-plan'}});
+  });
+  await page.route('**/api/cinema/inspect',r=>r.fulfill({json:{ok:true,durationMin:110,resolution:'1920x1080',
+    videoCodec:'H264',pixelFormat:'yuv420p',dynamicRange:'SDR',bitrateMbps:9.2,
+    audioStreams:[{index:0,streamIndex:1,lang:'eng',codec:'aac',channels:2},{index:1,streamIndex:2,lang:'tur',codec:'ac3',channels:6}],
+    embeddedSubtitles:[{streamIndex:3,lang:'eng',codec:'srt'}]}}));
+  await expect(panel.getByRole('button',{name:'Unseen'})).toHaveAttribute('aria-pressed','true');
+  await expect(panel.getByPlaceholder('HH:MM:SS')).toHaveCount(0);
+  await panel.getByRole('button',{name:'In progress'}).click();
+  await panel.getByPlaceholder('HH:MM:SS').fill('00:02:13');
+  await panel.getByLabel('Notes',{exact:true}).fill('Preserve draft');
+  expect(saves).toHaveLength(0);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button',{name:'Keep editing'})).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button',{name:'Discard',exact:true})).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Enter');
+  await expect(panel.getByLabel('Notes',{exact:true})).toHaveValue('Preserve draft');
+  await panel.getByRole('button',{name:'Save for this film'}).click();
+  await expect(panel.getByText('Saved for this film',{exact:true})).toBeVisible();
+  expect(saves).toEqual([{id:'local',watchStatus:'in_progress',resumeAt:'00:02:13',notes:'Preserve draft'}]);
+  await panel.getByRole('button',{name:'Playback',exact:true}).click();
+  await panel.getByRole('combobox',{name:'Subtitles',exact:true}).selectOption('tr');
+  await expect(panel.getByLabel(/Second subtitle/).locator('option[value="tr"]')).toBeDisabled();
+  await panel.getByRole('button',{name:'Start over'}).click();
+  await expect(panel.getByText(/Fixture launch rejected/)).toBeVisible();
+  expect(launches[0]).toMatchObject({startFromZero:true,subLang:'tr',resumeAt:''});
+  await panel.getByRole('combobox',{name:'Subtitles',exact:true}).selectOption('');
+  await panel.getByRole('button',{name:'Subtitles',exact:true}).click();
+  await panel.getByRole('button',{name:'Search online'}).click();
+  await expect(panel.getByLabel('Subtitle file to edit')).toHaveValue('C:/Fixture/title.de.srt');
   await expect(page.locator('option', { hasText: 'title.de.srt' })).toHaveCount(1);
   await expect(page.locator('.modal-box').getByText('Timing is unverified', { exact: true })).toBeVisible();
+  await expect(panel.getByText('Fixture provider')).toBeVisible();
+  await panel.getByText('Transcribe audio with Whisper').click();
+  await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeDisabled();
+  await panel.getByLabel('Source audio').selectOption('1');
+  await expect(panel.getByRole('button',{name:'Transcribe locally'})).toBeEnabled();
+  const transcripts=[];
+  await page.route('**/api/wave4/cinema/whisper-srt',r=>{
+    transcripts.push(r.request().postDataJSON());
+    return r.fulfill({json:{ok:false,message:'Transcription fixture'}});
+  });
+  await panel.getByRole('button',{name:'Transcribe locally'}).click();
+  await expect(panel.getByText('Transcription fixture')).toBeVisible();
+  await expect(panel.getByText('Fixture provider')).toHaveCount(0);
+  await expect(panel.getByText('Whisper',{exact:true})).toHaveCount(0);
+  expect(transcripts).toEqual([{path:film.filePath,lang:'auto',audioStreamIndex:1}]);
+  if (process.env.UCC_FILM_VISUAL) await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-desktop.png'});
+  await page.setViewportSize({width:390,height:820});
+  for(const name of ['Overview','Playback','Subtitles','Dubbing','Files & links']) {
+    await panel.getByRole('button',{name,exact:true}).click();
+    expect(await panel.locator('.film-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThan(3);
+    if(name==='Overview' && process.env.UCC_FILM_VISUAL)await panel.screenshot({path:process.env.UCC_FILM_VISUAL+'-narrow.png'});
+  }
+  await panel.getByText('Remove files from disk').click();
+  await panel.getByLabel('Files to review').selectOption('fileAndSidecars');
+  await panel.getByRole('button',{name:'Review affected files'}).click();
+  await expect(page.getByText(/title.en.srt/)).toBeVisible();
+  expect(removals).toHaveLength(1);
+  await page.getByRole('button',{name:'Move to Recycle Bin'}).click();
+  await expect.poll(()=>removals.length).toBe(2);
+  expect(removals[1]).toMatchObject({...removals[0],stamp:'fixture-plan'});
+});
+
+test('Film details keep the original title and require a file choice across German and Turkish', async ({page})=>{
+  await page.addInitScript(()=>localStorage.setItem('ucc_view_prefs_v1',JSON.stringify({
+    onboarding:{wizardCompletedV9:true},app:{uiMode:'cockpit',uiLang:'en'}
+  })));
+  const film={id:'fixture',title:'Love',year:'2015',filePath:'C:/Fixture/Love (2015).mp4',genres:[],directors:[],stars:[]};
+  const files=['tr','de'].map(lang=>({fileName:'Love.'+lang+'.srt',filePath:'C:/Fixture/Love.'+lang+'.srt'}));
+  await page.route('**/api/cinema/films?*',r=>r.fulfill({json:[film]}));
+  await page.route('**/api/cinema/subpatch',r=>r.abort());
+  await page.route('**/api/cinema/dubs?*',r=>r.fulfill({json:{ok:true,externalSubLangs:['TR','DE']}}));
+  await page.route('**/api/wave4/cinema/sub-files?*',r=>r.fulfill({json:{ok:true,files}}));
+  await page.route('**/api/cinema/cast/**',r=>r.fulfill({json:{ok:true,cast:[],directors:[]}}));
+  await page.route('**/api/cinema/inspect',r=>r.fulfill({json:{ok:false,message:'Inspection fixture'}}));
+  await page.goto(`${baseUrl}/?token=${encodeURIComponent(sessionToken)}`);
+  await page.locator('aside.sidebar button.nav-btn',{hasText:'Movies'}).first().click();
+  const language=page.locator('.topbar-actions button.btn-teal',{hasText:/^\s*(EN|TR|DE)\s*$/}).first();
+  for(const [code,tab,close,online] of [['TR','Altyazılar','Kapat','Çevrimiçi ara'],['DE','Untertitel','Schließen','Online suchen']]){
+    await language.click();
+    await expect(language).toHaveText(code);
+    await page.locator('main.main-content .poster-card').filter({hasText:'Love'}).first().locator('.poster-wrap').click();
+    const dialog=page.getByRole('dialog',{name:/Love 2015/});
+    await dialog.getByRole('button',{name:tab,exact:true}).click();
+    await expect(dialog.getByRole('button',{name:online})).toHaveCount(1);
+    const picker=dialog.locator('select').filter({has:page.locator('option[value$=".srt"]')});
+    await expect(picker.locator('option[value$=".srt"]')).toHaveCount(2);
+    await expect(picker).toHaveValue('');
+    await picker.selectOption(files[0].filePath);
+    await expect(picker).toHaveValue(files[0].filePath);
+    if(process.env.UCC_FILM_VISUAL)await dialog.screenshot({path:process.env.UCC_FILM_VISUAL+'-'+code+'.png'});
+    await dialog.getByRole('button',{name:close,exact:true}).first().click();
+    await expect(dialog).toHaveCount(0);
+  }
 });
 
 test('Full Trilingual (TR & DE) localization covers Customization & Portability 1-File Friend .EXE Builder and Friends & Party controls live', async ({ page }) => {

@@ -1343,7 +1343,11 @@ public sealed class SingleSourceOfTruthRegressionTests
             using var dubMs = new MemoryStream(fakeAc3);
             var dubRes = await cinemaSvc.ImportFilmDubAudioAsync(movieB, "tr", "novecento_turkce_dublaj.ac3", dubMs);
             string dubJson = System.Text.Json.JsonSerializer.Serialize(dubRes);
-            Assert.Contains("\"ok\":true", dubJson);
+            // Headerless bytes must not pass as audio or persist a preference.
+            Assert.Contains("\"ok\":false", dubJson);
+            Assert.Empty(CinemaAndSystemService.DetectFilmDubAudioFiles(movieB));
+            // Exercise the file scanner separately from the stream verifier.
+            File.WriteAllBytes(Path.ChangeExtension(movieB, "tr.dub.ac3"), fakeAc3);
             var dubsB = CinemaAndSystemService.DetectFilmDubAudioFiles(movieB);
             Assert.Single(dubsB);
             Assert.Equal("tr", dubsB[0].Lang);

@@ -415,10 +415,10 @@ public sealed partial class CinemaAndSystemService
         var media=video?await ProbeAvAsync(file,r.Action=="sample"):null;
         var snap=metrics.GetLiveSnapshot();
         bool gameLive=game!=null && snap.IsGameActive && MatchingProcesses(file).Contains(snap.ActiveProcessId);
-        var sidecar=video?GermanSidecar(file):null;
-        if(r.Action=="align" && (media==null || sidecar==null))return Error("Select video with a matching German SRT.");
+        var sidecar=video?ProfileSidecar(file,profile):null;
+        if(r.Action=="align" && (media==null || sidecar==null))return Error("Select video with a matching SRT in your preferred language.");
         var timing=sidecar!=null && r.Action=="align" && media!=null?
-            await MeasureGermanAsync(file,media,key):sidecar!=null?KnownTiming(key,file,sidecar):null;
+            await MeasureSidecarAsync(file,media,sidecar,key):sidecar!=null?KnownTiming(key,file,sidecar):null;
         string[] playbackIssues=player==null?[]:VideoIssues(player,key,stamp,profile,screen);
         if(video && playbackIssues.Length!=0)needsRestart=true;
         int trackPid=r.Kind=="music"?MusicPid(key):0;

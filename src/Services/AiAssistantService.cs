@@ -6519,8 +6519,10 @@ public sealed class AiAssistantService : IDisposable
                         var notes = new List<string>();
                         if (!string.IsNullOrEmpty(status) && status is "in_progress" or "finished" or "unstarted")
                         {
-                            _cinema.SaveFilmReview(film.Id, status == "finished", null, null, null, status);
-                            _tasteSpace.UpdateItemStatusOrRating("film", film.Id, status, null, status == "finished" ? 100 : null, null, null);
+                            var saved=JsonSerializer.SerializeToElement(_tasteSpace.UpdateItemStatusOrRating(
+                                "film",film.Id,status,null,status=="finished"?100:null,null,null));
+                            if(!saved.GetProperty("ok").GetBoolean())
+                                return (false,saved.GetProperty("message").GetString()??"Could not update this film.",null);
                             notes.Add($"status -> {status}");
                         }
                         if (hasWl)

@@ -314,15 +314,24 @@ public sealed partial class CinemaAndSystemService
         var v=new FileInfo(file);
         return $"{v.Length}:{v.LastWriteTimeUtc.Ticks}:"+AtomicJsonStore.ComputeSha256Hex(File.ReadAllBytes(sub));
     }
-    public static string? GermanSidecar(string video)
+    public static string? GermanSidecar(string video) => PreferredSidecar(video,"de");
+    internal static string? PreferredSidecar(string video,string language)
     {
-        foreach(string tag in new[]{"de","deu","ger","german"})
+        if(!SubLangMap.TryGetValue(language,out var info))return null;
+        foreach(string tag in new[]{language,info.Iso3,info.Label.ToLowerInvariant(),language switch{"de"=>"deu","fr"=>"fra","nl"=>"nld","zh"=>"zho",_=>language}})
         {
             string sub=Path.ChangeExtension(video,tag+".srt");
-            if (new FileInfo(sub) is {Exists:true,Length:>0 and <= 8388608})return sub;
+            if (new FileInfo(sub) is {Exists:true,Length:>0 and <= 8388608} f && !f.Attributes.HasFlag(FileAttributes.ReparsePoint))return sub;
         }
         return null;
     }
+    private string? ProfileSidecar(string video,AvProfile profile)
+    {
+        var state=LoadCinemaUserState();
+        string fallback=profile.Captions!="inherit"?profile.Captions:state.SubtitlesMode=="off"?"off":state.PreferredSubLang;
+        return PreferredSidecar(video,ResolveEffectiveLang(null,state.SubLangOverrides,FilmPathId(video),fallback,true));
+    }
+
     private static CinemaTiming.Fit? KnownTiming(string key,string file,string? sub)
     {
         if(sub==null)return null;
@@ -332,17 +341,18 @@ public sealed partial class CinemaAndSystemService
     internal static bool PartialTrackTitle(string? title) => !string.IsNullOrWhiteSpace(title) &&
         new[]{"forced","signs only","songs only","erzwungen","nur fremd","commentary","kommentar","zorunlu"}
             .Any(token=>title.Contains(token,StringComparison.OrdinalIgnoreCase));
-    internal static AvTrack? TimingReference(IEnumerable<AvTrack> tracks)=>tracks.Where(t=>!t.Partial)
-        .OrderBy(t=>t.Language.ToLowerInvariant() switch { "de" or "ger" or "deu"=>0,"en" or "eng"=>1,_=>2 })
+    internal static string SidecarLanguage(string video,string sub) =>
+        ExtractLangBadgeFromTokens(Path.GetFileNameWithoutExtension(sub)[Path.GetFileNameWithoutExtension(video).Length..],"und").ToLowerInvariant();
+    internal static AvTrack? TimingReference(IEnumerable<AvTrack> tracks,string language="de")=>tracks.Where(t=>!t.Partial)
+        .OrderBy(t=>LanguageMatches(t.Language,language)?0:LanguageMatches(t.Language,"en")?1:2)
         .ThenBy(t=>t.Index).FirstOrDefault();
 
-    public async Task<CinemaTiming.Fit?> MeasureGermanAsync(string file,AvMedia media,string? selectedKey=null)
+    public async Task<CinemaTiming.Fit?> MeasureSidecarAsync(string file,AvMedia media,string? sidecar,string? selectedKey=null)
     {
-        var sidecar=GermanSidecar(file);
         if(sidecar==null || media.Subs.Length==0)return null;
         string stamp=SidecarStamp(file,sidecar);
         var cues=Wave4SemanticMediaAndHardwareService.ParseSrtCues(await File.ReadAllTextAsync(sidecar));
-        var track=TimingReference(media.Subs);
+        var track=TimingReference(media.Subs,SidecarLanguage(file,sidecar));
         if(track==null)return null;
         var reference=await UniversalSubtitleMatchAndSyncEngine.ExtractEmbeddedSubtitlePacketTimestampsMsAsync(_runner,file,track.Index,track.Codec=="hdmv_pgs_subtitle");
         if(reference.Count==0)return null;

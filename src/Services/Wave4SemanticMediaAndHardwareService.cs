@@ -1323,8 +1323,10 @@ public sealed partial class Wave4SemanticMediaAndHardwareService : IDisposable
             {
                 fileName = name,
                 filePath = fp,
+                language = CinemaAndSystemService.SidecarLanguage(video,fp),
                 sizeKb = Math.Round(new FileInfo(fp).Length / 1024.0, 1),
-                hasAlignBackup = File.Exists(fp + ".ucc_align_bak")
+                hasContentBackup = CinemaAndSystemService.VerifiedSubtitleBackup(fp)!=null,
+                hasAlignBackup = MatchesReceipt(fp,fp+".ucc_align_bak",fp+".ucc_align_bak.sha256")
             });
         }
         return result;
@@ -1383,16 +1385,12 @@ public sealed partial class Wave4SemanticMediaAndHardwareService : IDisposable
 
             var wRes = await _runner.RunProcessAsync(whisperExe, wArgs, 1_200_000, logActivity: true, logTitle: $"Offline Whisper .SRT ({effLang.ToUpperInvariant()}): {Path.GetFileName(video)}");
             string generatedSrt = tmpOutPrefix + ".srt";
-            if (!File.Exists(generatedSrt))
+            if (!wRes.Ok || !File.Exists(generatedSrt))
                 return new { ok = false, message = $"Whisper transcription did not produce an .SRT output: {wRes.Combined}" };
 
             string srtContent = await File.ReadAllTextAsync(generatedSrt, Encoding.UTF8, ct);
-            string langSuffix = effLang == "auto" ? "whisper" : effLang;
-            string destSrt = Path.Combine(Path.GetDirectoryName(video)!, $"{Path.GetFileNameWithoutExtension(video)}.{langSuffix}.srt");
-            if (File.Exists(destSrt))
-                File.Copy(destSrt, destSrt + ".ucc_whisper_bak", overwrite: true);
-
-            await File.WriteAllTextAsync(destSrt, srtContent, new UTF8Encoding(false), ct);
+            string langSuffix=effLang=="auto"?"whisper":effLang;
+            string destSrt = await CinemaAndSystemService.SaveGeneratedSubtitleAsync(video,effLang,srtContent);
             _cinema?.InvalidateFilmsCache();
 
             LiveEventBus.Emit(

@@ -4,6 +4,12 @@
 
 UCC brings game libraries, media playback, display switching and audio controls into one Windows desktop app. Set up a desk or couch profile, choose the right display and audio output, and open a game or film. The interface supports English, German and Turkish.
 
+## New in v11.0.5
+
+Open a local film to edit your viewing diary, check its audio and subtitle tracks, or review subtitle timing. Language choices can be used once or saved for that film. Creating a dubbed MKV keeps the source files. File removal shows the affected paths before confirmation.
+
+See the [v11.0.5 release notes](releases/v11.0.5.md) for subtitle matching, backups and player limitations.
+
 ## New in v11.0.4
 
 Film discovery keeps movie names in their original catalog language. If a cover is missing, UCC checks IMDb for matching artwork and shows a title card when it cannot identify a single film.

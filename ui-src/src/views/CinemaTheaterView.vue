@@ -1,4 +1,5 @@
 <script setup>
+import { reviewFilmRemoval, filmText as tx } from '../composables/filmRemoval';
 import { confirmPlayback, needsWindowsMix } from '../composables/confirmPlayback';
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
 import {
@@ -329,18 +330,7 @@ async function runBulkFilmAddToCol() {
 async function runBulkFilmSubs() {
   const targets = store.films.filter(f => selectedFilmIds.value.includes(f.id) && f.filePath);
   if (!targets.length) { notify('Select at least 1 local film first.', true); return; }
-  batchSubBusy.value = true;
-  try {
-    const r = await api('/api/cinema/subpatch-batch', {
-      items: targets.map(f => ({ filePath: f.filePath, imdbId: f.imdbId || '' })),
-      lang: cinForm.value.preferredSubLang,
-      maxCount: targets.length
-    });
-    notify(r?.message || 'Batch subtitle fetch complete.', !r?.ok);
-    if (r?.downloaded > 0) loadFilms(true, false);
-  } finally {
-    batchSubBusy.value = false;
-  }
+  await fetchSubtitleBatches(targets.map(f=>({ filePath:f.filePath,imdbId:f.imdbId||'' })));
 }
 
 async function runBulkFilmMoveToVault() {
@@ -363,23 +353,13 @@ async function runBulkFilmMoveToVault() {
 async function runBulkFilmRecycle() {
   const targets = store.films.filter(f => selectedFilmIds.value.includes(f.id));
   if (!targets.length) return;
-  if (!(await askConfirm({
-    title: 'Move Selected Films to Recycle Bin',
-    message: `Move ${targets.length} selected film video file(s) to Windows Recycle Bin?`,
-    confirmLabel: 'Move to Recycle Bin',
-    hue: 'rose',
-    icon: 'trash'
-  }))) return;
   bulkFilmBusy.value = true;
-  let del = 0;
   try {
-    for (const f of targets) {
-      const r = await api('/api/cinema/delete', { id: f.id, path: f.filePath, mode: 'fileOnly' });
-      if (r?.ok) del++;
-    }
-    notify(`Moved ${del}/${targets.length} film(s) to Recycle Bin.`);
-    selectedFilmIds.value = [];
-    if (del > 0) await loadFilms(true, false);
+    const r = await reviewFilmRemoval(targets);
+    if (!r.cancelled) notify(r.message, !r.ok);
+    if (r.ok) selectedFilmIds.value = [];
+  } catch (err) {
+    notify(err.message, true);
   } finally {
     bulkFilmBusy.value = false;
   }
@@ -434,10 +414,12 @@ const SUB_LANGS = [
 const watchedFilmsList = computed(() => {
   return [...store.films]
     .filter(f => f.isWatched)
-    .sort((a, b) => (b.coupleScore || 0) - (a.coupleScore || 0) || (b.lastWatchedTs || 0) - (a.lastWatchedTs || 0));
+    .sort((a, b) => diaryScore(b) - diaryScore(a) || (b.lastWatchedTs || 0) - (a.lastWatchedTs || 0));
 });
 
-const missingSubCount = computed(() => store.films.filter(f => !f.hasExternalSub).length);
+const subTarget = computed(() => (cinForm.value.preferredSubLang || 'de').toUpperCase());
+const missingExternal = f => !!f.filePath && !f.externalSubLangs?.some(lang => lang.toUpperCase() === subTarget.value);
+const missingSubCount = computed(() => store.films.filter(missingExternal).length);
 
 watch([search, genreSel, runtimeSel, collectionSel, labelSel, sortSel, filter], () => {
   shownLimit.value = 60;
@@ -592,7 +574,7 @@ const filteredFilms = computed(() => {
     if (filter.value === 'hdr' && !f.isHdrOrDoVi) return false;
     if (filter.value === '35mm' && !f.isArchivalMaster) return false;
     if (filter.value === 'alt_cuts' && !f.isAlternateCut && !(f.editions || []).length) return false;
-    if (filter.value === 'nosub' && (!f.filePath || f.hasExternalSub)) return false;
+    if (filter.value === 'nosub' && !missingExternal(f)) return false;
     return true;
   });
 
@@ -671,35 +653,37 @@ async function saveEngine() {
 }
 
 async function batchFetchMissingSubs() {
-  const missing = store.films.filter(f => !f.hasExternalSub && f.filePath);
+  const missing = store.films.filter(missingExternal);
   if (!missing.length) { notify('All films already have external .SRT subtitles!'); return; }
-  const targets = missing.map(f => ({ filePath: f.filePath, imdbId: f.imdbId || '' }));
+  await fetchSubtitleBatches(missing.map(f=>({ filePath:f.filePath,imdbId:f.imdbId||'' })));
+}
+async function fetchSubtitleBatches(targets){
+  if(batchSubBusy.value)return;
+  let saved=0, present=0, missed=0;
   batchSubBusy.value = true;
   try {
     notify(`Batch-fetching ${cinForm.value.preferredSubLang.toUpperCase()} subtitles for ${targets.length} film(s)...`);
-    const r = await api('/api/cinema/subpatch-batch', { items: targets, lang: cinForm.value.preferredSubLang, maxCount: targets.length });
-    notify(r.message, !r.ok);
-    if (r?.downloaded > 0) loadFilms(true, false);
+    const lang = subTarget.value.toLowerCase();
+    for (let i=0; i<targets.length; i+=30) {
+      const items = targets.slice(i,i+30);
+      const r = await api('/api/cinema/subpatch-batch', { items, lang, maxCount: items.length });
+      if (!r?.ok) throw new Error(r?.message || 'Batch failed');
+      saved += r.downloaded;
+      present += r.present;
+      missed += r.missed;
+    }
+    notify(`${lang.toUpperCase()} · ${saved} saved · ${present} already present · ${missed} unavailable`, missed > 0);
   } catch (err) {
     notify(err?.message || 'Batch subtitle fetch failed.', true);
   } finally {
-    batchSubBusy.value = false;
+    try { if(saved>0) await loadFilms(true,false); }
+    catch (err) { notify(err.message,true); }
+    finally { batchSubBusy.value=false; }
   }
 }
 
-async function saveDiaryRow(f) {
-  const r = await api('/api/cinema/review', {
-    id: f.id,
-    isWatched: !!f.isWatched,
-    wifeScore: Number(f.wifeScore) || 0,
-    husbandScore: Number(f.husbandScore) || 0,
-    notes: f.notes || ''
-  });
-  if (r?.ok) {
-    f.coupleScore = r.coupleScore;
-    f.lastWatched = r.lastWatched;
-  }
-  notify(r.message, !r.ok);
+function diaryScore(film) {
+  return (store.customization?.state?.profile?.householdMode==='solo' ? film.husbandScore : film.coupleScore) || 0;
 }
 
 async function confirmQuickDelete(mode) {
@@ -707,12 +691,8 @@ async function confirmQuickDelete(mode) {
   if (!f) return;
   quickDeleteBusy.value = true;
   try {
-    const r = await api('/api/cinema/delete', {
-      id: f.id,
-      path: mode === 'folder' ? f.folderPath : f.filePath,
-      filePath: f.filePath,
-      mode
-    });
+    const r = await reviewFilmRemoval([f], mode);
+    if (r.cancelled) return;
     notify(r.message, !r.ok);
     if (r?.ok) {
       store.films = store.films.filter(x => x.id !== f.id);
@@ -1055,15 +1035,13 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
           <div style="flex:1;min-width:210px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <strong data-no-i18n style="font-size:13.5px;color: var(--text-main);cursor:pointer;" @click="store.filmDossierId = wf.id">{{ wf.title }} {{ wf.year ? `(${wf.year})` : '' }}</strong>
-              <span v-if="wf.coupleScore > 0" class="badge badge-purple">Couple {{ wf.coupleScore }}/10</span>
+              <span v-if="diaryScore(wf)" class="badge badge-purple">{{ diaryScore(wf) }}/10</span>
               <span v-if="wf.lastWatched" style="font-size:10.5px;color:var(--text-muted);">{{ wf.lastWatched }}</span>
             </div>
-            <input type="text" class="input" v-model="wf.notes" placeholder="Film notes..." style="width:100%;margin-top:5px;padding:4px 8px;font-size:12px;" />
+            <p v-if="wf.notes" data-no-i18n>{{ wf.notes }}</p>
           </div>
           <div class="btn-row" style="gap:6px;">
-            <label style="font-size:11.5px;">W <input type="number" min="0" max="10" class="input" v-model.number="wf.wifeScore" style="width:46px;padding:3px 5px;" /></label>
-            <label style="font-size:11.5px;">H <input type="number" min="0" max="10" class="input" v-model.number="wf.husbandScore" style="width:46px;padding:3px 5px;" /></label>
-            <button class="btn btn-sm btn-emerald" @click="saveDiaryRow(wf)">Save</button>
+            <button class="btn btn-sm btn-emerald" @click="store.filmDossierId=wf.id">{{ tx('Edit diary','Tagebuch bearbeiten','Günlüğü düzenle') }}</button>
             <button class="btn btn-sm btn-rose" title="Delete film to Recycle Bin" @click="quickDeleteFilm = wf">Del</button>
           </div>
         </div>
@@ -1085,7 +1063,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
     />
 
     <div class="btn-row" style="margin-bottom:13px;">
-      <button v-for="[val, lbl] in [['all',`All (${filmFacetPool.length})`],['added_only',`Added (${addedOnlyFilms.length})`],['last_watched','Last Watched'],['in_progress','Started'],['unstarted','Not Started'],['watched','Finished'],['watchlist','♥ Watchlist'],['mc_must','Metacritic 81+'],['top_imdb','IMDb 8.0+'],['4k','4K UHD'],['hdr','DoVi / HDR'],['35mm','35mm / Criterion'],['alt_cuts',`Editions / Cuts (${altCutCount})`],['nosub','Missing .SRT']]" :key="val" class="chip" :class="[val === 'added_only' || val === 'alt_cuts' ? 'indigo' : 'gold', { active: filter === val }]" @click="filter = val">
+      <button v-for="[val, lbl] in [['all',`All (${filmFacetPool.length})`],['added_only',`Added (${addedOnlyFilms.length})`],['last_watched','Last Watched'],['in_progress','Started'],['unstarted','Not Started'],['watched','Finished'],['watchlist','♥ Watchlist'],['mc_must','Metacritic 81+'],['top_imdb','IMDb 8.0+'],['4k','4K UHD'],['hdr','DoVi / HDR'],['35mm','35mm / Criterion'],['alt_cuts',`Editions / Cuts (${altCutCount})`],['nosub',tx('Missing external','Extern fehlt','Harici eksik')+' '+subTarget]]" :key="val" class="chip" :class="[val === 'added_only' || val === 'alt_cuts' ? 'indigo' : 'gold', { active: filter === val }]" @click="filter = val">
         {{ lbl }}
       </button>
       <button
@@ -1098,7 +1076,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
         <BreezeIcon name="x" :size="11" /> Clear All Filters{{ cinemaTotalFilterCount > 0 ? ` (${cinemaTotalFilterCount})` : '' }}
       </button>
       <button class="btn btn-sm btn-cyan" :disabled="batchSubBusy" @click="batchFetchMissingSubs">
-        {{ batchSubBusy ? 'Fetching...' : `Batch Fetch ${cinForm.preferredSubLang.toUpperCase()} .SRT (${missingSubCount})` }}
+        {{ batchSubBusy ? 'Fetching...' : tx('Check & fetch','Prüfen und laden','Kontrol et ve indir')+' '+subTarget+' ('+missingSubCount+')' }}
       </button>
       <button class="btn btn-sm btn-teal" :class="subAuditOpen ? 'tab-active' : 'tab-idle'" :disabled="subAuditBusy" title="Audit all movie subtitles for wrong movie/TV episode matches (e.g. 48m sub on 162m film), 4-cue forced tracks, 25<->23.976 FPS speed drift &amp; ad spam" @click="scanFilmSubtitleHealth(false)">
         <BreezeIcon name="subtitles" :size="11" /> {{ subAuditBusy ? 'Scanning Subs...' : `Scan & Heal Subtitles${subAuditData?.issueCount ? ` (${subAuditData.issueCount})` : ''}` }}
@@ -1259,7 +1237,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             <span v-if="matchPctForMode(f)" class="score-pill score-match" :title="(f.matchReasons || []).join(' • ')">{{ matchPctForMode(f) }}%</span>
             <span v-if="f.runtimeMin > 0" class="badge badge-cyan">{{ f.runtimeMin }}m</span>
             <span v-if="f.watchStatus === 'in_progress'" class="badge badge-amber">In Progress{{ f.resumeAt ? ' ' + f.resumeAt : '' }}</span>
-            <span v-if="f.coupleScore > 0" class="badge badge-purple" :title="`Wife: ${f.wifeScore || '-'}/10 • Husband: ${f.husbandScore || '-'}/10`">C {{ f.coupleScore }}</span>
+            <span v-if="diaryScore(f)" class="badge badge-purple">{{ diaryScore(f) }}/10</span>
             <span v-if="f.notes" class="badge badge-emerald" :title="f.notes">Note</span>
             <span v-if="f.is4K" class="badge badge-gold">4K</span>
             <span v-if="f.isHdrOrDoVi" class="badge badge-gold">HDR</span>
@@ -1320,18 +1298,18 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
           <p style="font-size:13px;margin-bottom:8px;"><strong data-no-i18n>{{ quickDeleteFilm.title }}</strong> ({{ quickDeleteFilm.sizeGb || '?' }} GB)</p>
         <p style="font-size:11.5px;color:var(--text-muted);word-break:break-all;margin-bottom:10px;">{{ quickDeleteFilm.filePath }}</p>
         <div v-if="quickDeleteFilm.hasDedicatedFolder === false" style="font-size:11.5px;color:var(--text-amber);background:var(--amber-dim);border:1px solid var(--amber-border);border-radius:8px;padding:7px 10px;margin-bottom:12px;">
-          Standalone file inside shared folder <strong>{{ quickDeleteFilm.folderPath }}</strong> — only this film (and optional matching <code>.srt</code> sidecars) will be moved to Recycle Bin; your library folder stays intact.
+          Shared folder. Review all affected files before confirming.
         </div>
         <div class="btn-row" style="justify-content:flex-end;flex-wrap:wrap;">
           <button class="btn btn-sm btn-teal" @click="quickDeleteFilm = null">Cancel</button>
-          <button class="btn btn-sm btn-amber" :disabled="quickDeleteBusy" @click="confirmQuickDelete('fileOnly')">Delete Video Only</button>
+          <button class="btn btn-sm btn-amber" :disabled="quickDeleteBusy" @click="confirmQuickDelete('fileOnly')">Review Video Only</button>
           <button
             v-if="quickDeleteFilm.hasDedicatedFolder === false"
             class="btn btn-sm btn-rose"
             :disabled="quickDeleteBusy"
             @click="confirmQuickDelete('fileAndSidecars')"
           >
-            Delete Video + Subtitles
+            Review Video + Related Files
           </button>
           <button
             v-else
@@ -1339,7 +1317,7 @@ const AvDesk = defineAsyncComponent(() => import('../components/AvDesk.vue'));
             :disabled="quickDeleteBusy"
             @click="confirmQuickDelete('folder')"
           >
-            Delete Whole Folder
+            Review Folder Contents
           </button>
         </div>
       </div>
