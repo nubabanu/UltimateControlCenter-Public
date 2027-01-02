@@ -2865,17 +2865,23 @@ public sealed partial class TasteDiscoveryAndSpaceService
     internal static (string Title, int Year) FallbackFilmTitle(string name)
     {
         string text = name.Replace('.', ' ').Replace('_', ' ').Trim();
-        // The title can itself contain a year, as in "Blade Runner 2049 (2017)".
+        // A year can be part of the title. Stop at edition metadata so the
+        // date of a restoration does not replace the original release year.
         var matches = FourDigitYearRx().Matches(text);
-        if (matches.Count > 0)
+        for (int i = 0; i < matches.Count; i++)
         {
-            var match = matches[^1];
+            var match = matches[i];
+            if (i + 1 < matches.Count && !FilmEditionRx().IsMatch(text.AsSpan()[(match.Index + match.Length)..matches[i + 1].Index]))
+                continue;
             string title = text[..match.Index].Trim(' ', '-', '(', '[');
             if (title.Length > 0 && int.TryParse(match.Value, out int year))
                 return (title, year);
         }
         return (name, 0);
     }
+
+    [GeneratedRegex(@"\b(?:remaster(?:ed)?|restor(?:ed|ation)|re[ -]?release|anniversary|edition|extended|director'?s? cut|criterion|blu[ -]?ray|uhd|4k|2160p|1080p|720p|web[ -]?(?:dl|rip)|remux)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FilmEditionRx();
 
     [GeneratedRegex(@"\b(19\d{2}|20\d{2})\b")]
     private static partial Regex FourDigitYearRx();
